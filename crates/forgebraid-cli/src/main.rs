@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use forgebraid_core::agents::Agent;
+use forgebraid_core::create;
 use forgebraid_core::git::GitState;
 use forgebraid_core::git_ops::{self, DiffScope, PushRequest};
 use forgebraid_core::references;
@@ -47,6 +48,27 @@ enum Command {
         /// Also list references from inside the project itself
         #[arg(long)]
         inside: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a project in a group: folder, git, agent instruction files
+    New {
+        /// Path under the projects root, e.g. `group/name`
+        path: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Initialise a git repository
+        #[arg(long, conflicts_with = "clone")]
+        init: bool,
+        /// Clone this URL instead of starting empty
+        #[arg(long, value_name = "URL")]
+        clone: Option<String>,
+        /// Agents to prepare instruction files for: claude, codex, antigravity
+        #[arg(long, value_delimiter = ',', default_value = "claude,codex")]
+        agents: Vec<String>,
+        /// Add this URL as `origin`
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -191,6 +213,55 @@ fn main() -> Result<()> {
         }
         Command::Git { project, action } => run_git(&project, &config, action)?,
         Command::Move { action } => moving::run(action, &config)?,
+        Command::New {
+            path,
+            root,
+            init,
+            clone,
+            agents,
+            remote,
+            json,
+        } => {
+            let root = root
+                .or_else(|| config.resolved_projects_root())
+                .context("no projects root: pass --root or set projects_root in the config")?;
+            let agents = agents
+                .iter()
+                .filter(|name| !name.is_empty() && name.as_str() != "none")
+                .map(|name| match name.as_str() {
+                    "claude" => Ok(Agent::ClaudeCode),
+                    "codex" => Ok(Agent::Codex),
+                    "antigravity" => Ok(Agent::Antigravity),
+                    other => anyhow::bail!("unknown agent {other}"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let source = match (clone, init) {
+                (Some(url), _) => create::Source::Clone(url),
+                (None, true) => create::Source::Init,
+                (None, false) => create::Source::Empty,
+            };
+            let created = create::create(&create::NewProject {
+                root,
+                relative: path,
+                source,
+                agents,
+                remote,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&created)?);
+            } else {
+                println!("created {}", created.path.display());
+                if let Some(git) = &created.git {
+                    println!("git: {git}");
+                }
+                for file in &created.files {
+                    println!("wrote {}", file.display());
+                }
+                for file in &created.kept {
+                    println!("kept existing {}", file.display());
+                }
+            }
+        }
     }
     Ok(())
 }

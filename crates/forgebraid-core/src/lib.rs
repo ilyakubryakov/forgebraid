@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod config;
+pub mod create;
 pub mod discovery;
 pub mod git;
 pub mod git_ops;
