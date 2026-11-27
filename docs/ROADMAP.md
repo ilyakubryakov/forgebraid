@@ -7,14 +7,14 @@ second agent has reviewed it, and the CLI exposes it. GUI parts are checked by a
 | # | Milestone | State |
 |---|---|---|
 | 1 | Discovery and `fbraid list` | done |
-| 2 | GUI: catalogue, filters, project card, theming | first version done; actions in progress |
-| 3 | Agent hub: instruction files and drift, sessions, memory, terminals | in progress |
+| 2 | GUI: catalogue, filters, project card, theming | git actions and references done; hub, move, new and self screens in progress |
+| 3 | Agent hub: instruction files and drift, sessions, memory, terminals | core and CLI done; review fixes in progress |
 | 4 | Git actions: diff, commit, fetch, `pull --ff-only`, explicit push | core and CLI done |
 | 5 | Reference index: who points at a project | core and CLI done |
-| 6 | Safe move: plan, apply, verify, rollback, adopt a manual move | core and CLI done for one machine; agent data and adopt pending |
-| 7 | New project | planned |
-| 8 | The app as its own project: rebuild, restart, rollback | planned |
-| 9 | Release: docs, packaging, licence (chosen at publication) | planned |
+| 6 | Safe move: plan, apply, verify, rollback, adopt a manual move | core and CLI done, incl. adopt (other machines) and Claude Code data |
+| 7 | New project | core and CLI done |
+| 8 | The app as its own project: rebuild, restart, rollback | core and CLI done |
+| 9 | Release: docs, packaging, licence (chosen at publication) | README done |
 
 ## 1. Discovery
 

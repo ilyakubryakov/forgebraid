@@ -1,0 +1,111 @@
+# ForgeBraid
+
+A desktop project manager for people who keep many repositories and work in them with
+coding agents. ForgeBraid finds every project under your projects root and shows, for each
+one, its git state, where it pushes (your own hosting or a work remote), which coding agents
+are set up (Claude Code, Codex, Antigravity), their sessions and memory. It creates
+projects and moves them so that every path, link and reference that points at them is
+updated, verified, and can be rolled back.
+
+The app ships with its own source as your first project: extend it with your own coding
+agent, and it rebuilds and restarts itself.
+
+Linux first. Windows and macOS later.
+
+- `fbraid`: the command line, for scripts, launchers and agents
+- `forgebraid`: the desktop app (Iced)
+
+Both use the same library, `forgebraid-core`.
+
+## Build
+
+You need a Rust toolchain (stable, edition 2024) and `git`.
+
+```sh
+cargo build --release
+./target/release/fbraid --help
+./target/release/forgebraid
+```
+
+Run the checks:
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+## Configure
+
+`$XDG_CONFIG_HOME/forgebraid/config.toml` (usually `~/.config/forgebraid/config.toml`).
+Every key is optional.
+
+```toml
+projects_root = "~/Projects"
+
+# Remotes you own. Everything else counts as work: actions on it ask first.
+# "host" matches every owner on that host, "host/owner" one owner.
+personal_remotes = ["github.com/alice", "git.example.org"]
+
+# Files and folders searched for references to a project, besides the projects root.
+# Default: shell rc files, ~/.config, desktop entries, ~/.local/bin, agent config files.
+# reference_roots = ["~/.config", "~/.zshrc"]
+
+# Agent terminals: kitty with tmux by default.
+# tmux_socket = "agents"
+# launch_via_shell = true
+
+# Where the app's own source lives, if not where it was built from.
+# source_dir = "~/Projects/forgebraid"
+```
+
+## Use
+
+```sh
+fbraid list [--json]                      # every project: branch, state, remote, agents
+fbraid refs ~/Projects/group/tool         # who references this project
+fbraid git -p ~/Projects/group/tool diff|stage|unstage|commit|fetch|pull|push
+fbraid agents|sessions|memory [DIR]       # agent hub (read-only)
+fbraid open claude|codex|antigravity [DIR] [--resume ID | --continue] [--dry-run]
+fbraid new group/name --init --agents claude,codex [--remote URL]
+fbraid self status|rebuild|rollback
+```
+
+### Moving a project
+
+```sh
+fbraid move plan ~/Projects/old/tool ~/Projects/new/tool   # changes nothing
+fbraid move apply <plan.json>
+fbraid move verify <plan.json>
+fbraid move rollback <plan id>
+fbraid move adopt <old path> <new path>   # the folder was already moved, by hand or by sync
+```
+
+The plan lists every file edit (old and new text), link change, worktree repair and agent
+data step, every blocker, and everything it will not touch so you can check it by hand.
+You may delete steps from a plan before applying it; you cannot add or change them.
+
+## Safety
+
+ForgeBraid works on real projects, including your employer's code.
+
+- Reading never writes: git runs with `--no-optional-locks` and without fsmonitor; agent
+  data folders and transcripts are only read.
+- Nothing is pushed automatically. A push to a work remote asks twice and names the real
+  destination, including `pushurl` and `insteadOf` rewrites.
+- A move has a plan, a journal and a rollback. History (git history, agent transcripts,
+  logs, shell history) is never rewritten. Files edited after the move stop the rollback
+  instead of being overwritten.
+- Credentials are never stored in config files or command arguments, and are removed from
+  URLs and error messages before they are shown.
+
+## Develop
+
+The repository is generic and public. Personal agent instructions live outside git:
+`CLAUDE.local.md`, `AGENTS.override.md` and `docs/local/` are ignored. Agent instructions:
+[AGENTS.md](AGENTS.md). Design and decisions: [docs/DESIGN.md](docs/DESIGN.md). Progress:
+[docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Licence
+
+Permissive (MIT or Apache-2.0); chosen at publication.
