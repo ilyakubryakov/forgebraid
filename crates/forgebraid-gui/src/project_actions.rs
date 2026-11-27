@@ -306,7 +306,12 @@ fn push(
         .branch
         .as_deref()
         .ok_or("HEAD is detached.")?;
-    git_ops::push_checked(
+    let head = target
+        .revision
+        .head
+        .as_deref()
+        .ok_or("HEAD has no commit.")?;
+    git_ops::push_confirmed(
         path,
         config,
         &PushRequest {
@@ -316,6 +321,7 @@ fn push(
             confirm_work: confirmation.is_work(),
         },
         &confirmation.destinations,
+        head,
     )
     .map_err(display_error)?;
     Ok(GitOutcome::Done(format!(

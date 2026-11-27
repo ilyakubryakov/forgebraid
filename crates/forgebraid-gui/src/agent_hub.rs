@@ -9,7 +9,7 @@ use forgebraid_core::hub::instructions::{self, InstructionReport};
 use forgebraid_core::hub::launch::{self, LaunchOptions, LaunchPlan, Mode};
 use forgebraid_core::hub::live::{self, ProcTable};
 use forgebraid_core::hub::memory::{self, MemoryReport};
-use forgebraid_core::hub::{self, AgentHomes, SessionOptions, SessionReport};
+use forgebraid_core::hub::{self, AgentHomes, SessionOptions, SessionReport, claude};
 
 use crate::project_actions::{self, OpenAction, display_error};
 
@@ -27,7 +27,7 @@ impl OpenRequest {
                     let homes = AgentHomes::from_env()
                         .ok_or("Cannot check if the agent session is still running.")?;
                     let procs = ProcTable::read(&homes.proc_root);
-                    let report = hub::sessions(
+                    let mut report = hub::sessions(
                         &homes,
                         project,
                         &procs,
@@ -36,6 +36,8 @@ impl OpenRequest {
                             include_non_interactive: true,
                         },
                     );
+                    report.retain_running(&procs);
+                    unverified_pids(&homes, &mut report, &procs);
                     if let Some(session) = report.sessions.iter().find(|session| session.id == *id)
                     {
                         if session.live.is_some() || session.live_unverified {
@@ -63,13 +65,72 @@ impl OpenRequest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HubReport {
     pub instructions: InstructionReport,
     pub sessions: SessionReport,
     pub memory: MemoryReport,
     pub new_sessions: HashMap<Agent, Result<Arc<LaunchPlan>, String>>,
-    pub resume: Vec<Result<Arc<LaunchPlan>, String>>,
+    resume: Vec<Result<Arc<LaunchPlan>, String>>,
+    procs: Arc<ProcTable>,
+    unverified: Vec<(usize, u32, u64)>,
+}
+
+impl HubReport {
+    pub fn has_live_sessions(&self) -> bool {
+        !self.sessions.live.is_empty()
+            || !self.unverified.is_empty()
+            || self.sessions.sessions.iter().any(|s| s.live.is_some())
+    }
+
+    pub fn retain_running(&mut self) {
+        self.sessions.retain_running(&self.procs);
+        self.unverified.retain(|&(index, pid, start_time)| {
+            let running = self.procs.still_running(pid, Some(start_time));
+            self.sessions.sessions[index].live_unverified = running;
+            running
+        });
+    }
+
+    pub fn resume_plan(&self, index: usize) -> Option<Result<&Arc<LaunchPlan>, &str>> {
+        let session = self.sessions.sessions.get(index)?;
+        if session.live.is_some() || session.live_unverified {
+            return Some(Err(
+                "This session may be running. Return to its terminal to continue.",
+            ));
+        }
+        self.resume
+            .get(index)
+            .map(|plan| plan.as_ref().map_err(String::as_str))
+    }
+}
+
+fn unverified_pids(
+    homes: &AgentHomes,
+    report: &mut SessionReport,
+    procs: &ProcTable,
+) -> Vec<(usize, u32, u64)> {
+    if !report
+        .sessions
+        .iter()
+        .any(|session| session.live_unverified)
+    {
+        return Vec::new();
+    }
+    let registry = claude::live_registry(homes, procs);
+    report
+        .sessions
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(index, session)| {
+            if !session.live_unverified {
+                return None;
+            }
+            let entry = registry.iter().find(|entry| entry.session_id == session.id);
+            session.live_unverified = entry.is_some();
+            entry.map(|entry| (index, entry.pid, entry.start_time))
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -94,6 +155,8 @@ pub fn load(path: &Path, config: &Config) -> Result<Arc<HubReport>, String> {
         },
     );
     sessions.annotate_panes(&live::tmux_panes(config.tmux_socket.as_deref()), &procs);
+    let procs = ProcTable::read(&homes.proc_root);
+    sessions.retain_running(&procs);
     let options = LaunchOptions {
         tmux_socket: config.tmux_socket.clone(),
         shell: config
@@ -104,8 +167,19 @@ pub fn load(path: &Path, config: &Config) -> Result<Arc<HubReport>, String> {
             .filter(|shell| launch::usable_shell(shell)),
         terminal: config.terminal.clone(),
     };
+    Ok(Arc::new(build_report(&homes, sessions, procs, &options)))
+}
+
+fn build_report(
+    homes: &AgentHomes,
+    mut sessions: SessionReport,
+    procs: ProcTable,
+    options: &LaunchOptions,
+) -> HubReport {
+    let unverified = unverified_pids(homes, &mut sessions, &procs);
+    let path = sessions.project.as_path();
     let plan = |agent, dir, mode| {
-        launch::plan(agent, dir, mode, &options)
+        launch::plan(agent, dir, mode, options)
             .map(Arc::new)
             .map_err(display_error)
     };
@@ -117,11 +191,6 @@ pub fn load(path: &Path, config: &Config) -> Result<Arc<HubReport>, String> {
         .sessions
         .iter()
         .map(|session| {
-            if session.live.is_some() || session.live_unverified {
-                return Err(
-                    "This session may be running. Return to its terminal to continue.".into(),
-                );
-            }
             let dir = session
                 .cwd
                 .as_deref()
@@ -130,11 +199,109 @@ pub fn load(path: &Path, config: &Config) -> Result<Arc<HubReport>, String> {
             plan(session.agent, dir, Mode::Resume(session.id.clone()))
         })
         .collect();
-    Ok(Arc::new(HubReport {
-        instructions: instructions::report(&homes, path),
+    HubReport {
+        instructions: instructions::report(homes, path),
+        memory: memory::report(homes, path),
         sessions,
-        memory: memory::report(&homes, path),
         new_sessions,
         resume,
-    }))
+        procs: Arc::new(procs),
+        unverified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use forgebraid_core::hub::{Attribution, Live, LiveProcess, Session};
+
+    use super::*;
+
+    #[test]
+    fn an_exited_pid_disappears_from_live_sessions_and_enables_resume() {
+        check_exited_pid(false);
+    }
+
+    #[test]
+    fn an_exited_pid_releases_claude_sessions_with_an_unverified_registry() {
+        check_exited_pid(true);
+    }
+
+    fn check_exited_pid(live_unverified: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let homes =
+            AgentHomes::under(&temp.path().join("home")).with_proc_root(&temp.path().join("proc"));
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let pid_dir = homes.proc_root.join("42");
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::write(pid_dir.join("cmdline"), b"claude\0").unwrap();
+        fs::write(
+            pid_dir.join("stat"),
+            "42 (claude) S 7 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 98765 0 0",
+        )
+        .unwrap();
+        let registry = homes.claude.join("sessions");
+        fs::create_dir_all(&registry).unwrap();
+        fs::write(
+            registry.join("42.json"),
+            r#"{"pid":42,"sessionId":"session-id"}"#,
+        )
+        .unwrap();
+        let procs = ProcTable::read(&homes.proc_root);
+        let session = Session {
+            agent: Agent::ClaudeCode,
+            id: "session-id".into(),
+            title: None,
+            first_prompt: None,
+            started: None,
+            updated: None,
+            cwd: Some(project.clone()),
+            attribution: Attribution::Exact,
+            interactive: true,
+            branch: None,
+            file: None,
+            parent: None,
+            subagents: Vec::new(),
+            live: (!live_unverified).then_some(Live {
+                pid: 42,
+                status: None,
+                tmux: None,
+                attached: None,
+                start_time: Some(98765),
+            }),
+            live_unverified,
+        };
+        let sessions = SessionReport {
+            project: project.clone(),
+            sessions: vec![session],
+            live: vec![LiveProcess {
+                agent: Agent::ClaudeCode,
+                pid: 42,
+                cwd: Some(project),
+                session_id: Some("session-id".into()),
+                status: None,
+                tmux: None,
+                attached: None,
+                start_time: Some(98765),
+            }],
+            ambiguous_with: Vec::new(),
+            hidden_non_interactive: 0,
+        };
+        let mut report = build_report(&homes, sessions, procs, &LaunchOptions::default());
+        assert!(report.has_live_sessions());
+        assert!(report.resume_plan(0).unwrap().is_err());
+
+        fs::remove_dir_all(pid_dir).unwrap();
+        report.retain_running();
+        assert!(!report.has_live_sessions());
+        assert!(report.sessions.live.is_empty());
+        assert!(report.sessions.sessions[0].live.is_none());
+        assert!(!report.sessions.sessions[0].live_unverified);
+        assert_eq!(
+            report.resume_plan(0).unwrap().unwrap().mode,
+            Mode::Resume("session-id".into())
+        );
+    }
 }

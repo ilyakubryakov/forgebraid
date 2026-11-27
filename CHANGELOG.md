@@ -1,0 +1,50 @@
+# Changelog
+
+## 1.0.0-rc.1
+
+First release candidate. The command line and the library are complete for the first
+release; the desktop app is waiting for a hands-on check.
+
+### Catalogue and git
+
+- `fbraid list`: every project under the projects root, found by git, agent and build
+  markers; groups, nested repositories, worktrees and submodules; remotes classified as
+  personal, work or local by their effective fetch and push URLs.
+- `fbraid git`: diff, stage, unstage, commit, fetch, fast-forward pull and push. Pushes to
+  work remotes need a confirmation that names the real destination; the confirmed commit is
+  what gets pushed.
+- Reading never writes: git runs without optional locks and fsmonitor; credentials are
+  removed from URLs and error messages.
+
+### Agent hub
+
+- `fbraid agents`, `sessions`, `memory`, `open` for Claude Code, Codex and Antigravity:
+  instruction files and drift, past and live sessions with titles, memory with lint, new and
+  resumed sessions in kitty with tmux.
+- `fbraid review`: a second agent reviews a change in a disposable copy of the repository,
+  up to three cycles per series, with reports kept per project.
+- Agent data is only read; secrets, `/proc` and non-document files behind symlinks are
+  refused.
+
+### Safe move
+
+- `fbraid move plan|apply|verify|rollback`: every reference (absolute, home, `$HOME`,
+  relative, file URLs, symlinks, outgoing relative paths), worktree repair and the Claude
+  Code data folder, with a journal, backups, atomic edits and a rollback that stops at newer
+  edits. History is never edited; Codex trust, lock files, hard links, files of other users
+  and synced folders become manual checks.
+- `fbraid move adopt`: finish a move made by hand or on another machine through file sync.
+
+### Projects and the app itself
+
+- `fbraid new`: a project with git or a clone, agent instruction files, the Claude memory
+  folder and an optional remote; `--dry-run` shows what it would create.
+- `fbraid self status|rebuild|rollback|update`: rebuild the app from its own source with
+  tests and a start check, keep the previous build, roll back automatically when a new build
+  never confirms its start, fast-forward the source from upstream.
+
+### Desktop app
+
+- Catalogue with search and filters, project card with git actions and references, the
+  agent hub, move and adopt dialogs, new project, build management, system and custom
+  themes with a live palette file.

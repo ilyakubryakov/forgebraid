@@ -7,14 +7,14 @@ second agent has reviewed it, and the CLI exposes it. GUI parts are checked by a
 | # | Milestone | State |
 |---|---|---|
 | 1 | Discovery and `fbraid list` | done |
-| 2 | GUI: catalogue, filters, project card, theming | git actions and references done; hub, move, new and self screens in progress |
-| 3 | Agent hub: instruction files and drift, sessions, memory, terminals, cross-review | core and CLI done (`agents`, `sessions`, `memory`, `open`, `review`); second review cycle fixes in progress |
-| 4 | Git actions: diff, commit, fetch, `pull --ff-only`, explicit push | core and CLI done |
-| 5 | Reference index: who points at a project | core and CLI done |
-| 6 | Safe move: plan, apply, verify, rollback, adopt a manual move | core and CLI done, incl. adopt (other machines) and Claude Code data |
-| 7 | New project | core and CLI done, incl. Claude memory folder and `--dry-run` |
-| 8 | The app as its own project: rebuild, restart, rollback | core and CLI done (`self status|rebuild|rollback|update`, rollback after an unconfirmed start); GUI must confirm its start |
-| 9 | Release: docs, packaging, licence (chosen at publication) | README done |
+| 2 | GUI: catalogue, filters, project card, theming, hub, move, new, builds | done in four rounds with reviews; waiting for the owner's hands-on check |
+| 3 | Agent hub: instruction files and drift, sessions, memory, terminals, cross-review | done; three review cycles |
+| 4 | Git actions: diff, commit, fetch, `pull --ff-only`, explicit push | done |
+| 5 | Reference index: who points at a project | done |
+| 6 | Safe move: plan, apply, verify, rollback, adopt a manual move | done; three review cycles |
+| 7 | New project | done |
+| 8 | The app as its own project: rebuild, restart, rollback | done |
+| 9 | Release: docs, packaging, licence (chosen at publication) | 1.0.0-rc.1: README, CHANGELOG, desktop entry; licence and final tag by the owner |
 
 ## 1. Discovery
 

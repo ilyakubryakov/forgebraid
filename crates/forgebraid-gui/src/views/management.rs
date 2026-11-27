@@ -3,9 +3,9 @@ use std::path::Path;
 use forgebraid_core::agents::Agent;
 use forgebraid_core::moves::Step;
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, rule, scrollable, text_input,
+    button, checkbox, column, container, pick_list, row, rule, scrollable, text, text_input,
 };
-use iced::{Element, Fill};
+use iced::{Element, Fill, Font};
 
 use crate::app::{App, Message, OPERATION_SCROLL};
 use crate::management::{
@@ -419,7 +419,7 @@ fn move_result<'a>(
         rollback_status(rollback, could_write),
         (!rolled_back).then(|| action(
             "Roll back this move…",
-            (!rollback.busy && rollback.confirmation.is_none() && could_write)
+            (!rollback.locked() && could_write)
                 .then(|| Manage::ReviewRollback(result.journal.dir.clone()))
         )),
         (!rolled_back).then_some(problems),
@@ -430,32 +430,45 @@ fn move_result<'a>(
 }
 
 fn journal(dialog: &JournalDialog, could_write: bool) -> Element<'_, Message> {
-    let lock = dialog.loading || dialog.rollback.busy || dialog.rollback.confirmation.is_some();
+    let lock = dialog.loading || dialog.rollback.locked();
     let list = dialog.list.as_ref().map(|result| match result {
         Ok(list) => {
             let rows = column(list.entries.iter().map(|entry| {
-                let label = if entry.adopt { "Adopted move" } else { "Move" };
-                let id = entry
-                    .journal
-                    .dir
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
+                let summary = &entry.summary;
+                let label = if summary.adopt {
+                    "Adopted move"
+                } else {
+                    "Move"
+                };
                 column![
-                    heading(format!("{label} {id}"), 15),
+                    heading(format!("{label} {}", summary.id), 15),
                     caption(
-                        display_error(format!("{} → {}", entry.from.display(), entry.to.display())),
+                        display_error(format!(
+                            "{} → {}",
+                            summary.from.display(),
+                            summary.to.display()
+                        )),
                         14
                     ),
-                    action(
-                        "Roll back…",
-                        (!lock && could_write && entry.can_rollback)
-                            .then(|| Manage::ReviewRollback(entry.journal.dir.clone()))
-                    ),
-                    (!entry.can_rollback).then(|| caption(
-                        "Rollback unavailable for incomplete or already rolled-back moves.",
+                    caption(
+                        format!(
+                            "{} of {} steps recorded as applied · {} recorded as rolled back",
+                            summary.applied_steps, summary.total_steps, summary.rolled_back_steps
+                        ),
                         12
-                    )),
+                    ),
+                    action(
+                        if entry.can_retry_worktree_repair {
+                            "Retry rollback…"
+                        } else {
+                            "Roll back…"
+                        },
+                        (!lock && could_write && entry.can_rollback)
+                            .then(|| Manage::ReviewRollback(summary.dir.clone()))
+                    ),
+                    entry
+                        .can_retry_worktree_repair
+                        .then(|| caption("Retry if worktree repair did not finish.", 12)),
                     rule::horizontal(1),
                 ]
                 .spacing(5)
@@ -498,12 +511,13 @@ fn journal(dialog: &JournalDialog, could_write: bool) -> Element<'_, Message> {
 }
 
 fn rollback_status(rollback: &Rollback, could_write: bool) -> Element<'_, Message> {
-    let confirmation = rollback.confirmation.as_ref().map(|(path, _)| {
+    let confirmation = rollback.confirmation.as_ref().map(|(target, _)| {
         column![
             notice(
                 "Confirm rollback",
-                format!("Restore the changes recorded in {}?", path.display())
+                format!("Restore the changes recorded in {}?", target.dir.display())
             ),
+            target.work.then(|| notice("Work project", "This rollback affects a checkout with work remotes or unavailable remote information.")),
             row![
                 action("Confirm rollback", could_write.then_some(Manage::Rollback))
                     .style(button::danger),
@@ -527,6 +541,9 @@ fn rollback_status(rollback: &Rollback, could_write: bool) -> Element<'_, Messag
             13
         )),
         confirmation,
+        rollback
+            .reviewing
+            .then(|| caption("Checking which projects the rollback affects…", 14)),
         rollback.busy.then(|| caption("Rolling back the move…", 14)),
         result,
     ]
@@ -537,8 +554,7 @@ fn rollback_status(rollback: &Rollback, could_write: bool) -> Element<'_, Messag
 fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
     let info = dialog.info.as_ref().map(|result| match result {
         Ok(info) => {
-            let ready =
-                !dialog.loading && dialog.busy.is_none() && !dialog.restarting && could_write;
+            let ready = dialog.ready(could_write) && dialog.confirmation.is_none();
             let shown = |label: &str, value: Option<&Path>| {
                 caption(
                     display_error(format!(
@@ -585,12 +601,14 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
                 )),
                 row![
                     action(
-                        "Rebuild and restart…",
-                        (ready && info.can_rebuild()).then_some(Manage::Rebuild)
+                        "Rebuild…",
+                        (ready && info.supports(BuildAction::Rebuild))
+                            .then_some(Manage::ReviewBuild(BuildAction::Rebuild))
                     ),
                     action(
                         "Roll back to previous build",
-                        (ready && status.previous.is_some()).then_some(Manage::RollbackBuild)
+                        (ready && info.supports(BuildAction::Rollback))
+                            .then_some(Manage::ReviewBuild(BuildAction::Rollback))
                     )
                     .style(button::secondary),
                 ]
@@ -615,7 +633,36 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
         Ok(message) => caption(message.as_str(), 14).into(),
         Err(error) => danger("Build operation failed", error),
     });
+    let confirmation = dialog.confirmation.map(|(build, _)| {
+        let (title, detail, label) = match build {
+            BuildAction::Rebuild => (
+                "Confirm rebuild",
+                "Build from the configured source, run the tests, and install the new build?",
+                "Confirm rebuild",
+            ),
+            BuildAction::Rollback => (
+                "Confirm build rollback",
+                "Restore the previous build as the active installation?",
+                "Confirm rollback",
+            ),
+        };
+        column![
+            notice(title, detail),
+            row![
+                action(
+                    label,
+                    dialog
+                        .ready(could_write)
+                        .then_some(Manage::ConfirmBuild(build))
+                ),
+                action("Cancel", Some(Manage::CancelBuild)).style(button::secondary),
+            ]
+            .spacing(7),
+        ]
+        .spacing(6)
+    });
     column![
+        confirmation,
         info,
         (!could_write).then(|| caption(
             "Wait for active project operations before changing builds or restarting.",
@@ -625,8 +672,15 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
         result,
         dialog.restart.as_ref().map(|_| action(
             "Restart now",
-            (could_write && !dialog.restarting).then_some(Manage::Restart)
+            dialog.can_restart(could_write).then_some(Manage::Restart)
         )),
+        dialog.log.as_deref().map(|log| column![
+            heading("Cargo log", 15),
+            scrollable(text(log).font(Font::MONOSPACE).size(12))
+                .width(Fill)
+                .height(220),
+        ]
+        .spacing(6)),
     ]
     .spacing(12)
     .width(Fill)

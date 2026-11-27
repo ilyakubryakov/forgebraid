@@ -235,7 +235,7 @@ fn agent_panel<'a>(
             ]
             .spacing(3)
             .width(Fill),
-            launch_button(path, "Resume", report.resume.get(index), enabled),
+            launch_button(path, "Resume", report.resume_plan(index), enabled),
         ]
         .spacing(8)
         .wrap()
@@ -253,7 +253,10 @@ fn agent_panel<'a>(
             launch_button(
                 path,
                 "New session",
-                report.new_sessions.get(&agent),
+                report
+                    .new_sessions
+                    .get(&agent)
+                    .map(|plan| plan.as_ref().map_err(String::as_str)),
                 enabled
             ),
         ]
@@ -305,11 +308,11 @@ fn live_status(status: Option<&str>, attached: Option<bool>) -> String {
 fn launch_button(
     path: &Path,
     label: &'static str,
-    plan: Option<&Result<Arc<LaunchPlan>, String>>,
+    plan: Option<Result<&Arc<LaunchPlan>, &str>>,
     enabled: bool,
 ) -> Element<'static, Message> {
     let request = plan
-        .and_then(|plan| plan.as_ref().ok())
+        .and_then(Result::ok)
         .filter(|_| enabled)
         .map(|plan| ProjectMessage::HubOpen(OpenRequest::Launch(Arc::clone(plan))));
     let button = action_button(path, label, request);

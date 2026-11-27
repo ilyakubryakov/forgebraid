@@ -54,7 +54,9 @@ pub enum Message {
     ReferencesFound(PathBuf, Result<Arc<Report>, String>),
     OpenFinished(PathBuf, Result<(), String>),
     HubLoaded(PathBuf, Result<Arc<HubReport>, String>),
+    CheckLiveSessions,
     Manage(management::Message),
+    DismissCreateNotice,
     CloseRequested(window::Id),
     WaitForOperations,
     CloseAnyway(window::Id),
@@ -185,7 +187,10 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let sorting = matches!(message, Message::Sort(_));
         match message {
-            Message::Refresh => return self.refresh(),
+            Message::Refresh => {
+                self.create_notice = None;
+                return self.refresh();
+            }
             Message::Scanned(result) => {
                 return self.finish_scan(result);
             }
@@ -255,7 +260,17 @@ impl App {
                 }
                 return Task::none();
             }
+            Message::CheckLiveSessions => {
+                if let Some(report) = self.selected_hub_report() {
+                    Arc::make_mut(report).retain_running();
+                }
+                return Task::none();
+            }
             Message::Manage(message) => return self.update_management(message),
+            Message::DismissCreateNotice => {
+                self.create_notice = None;
+                return Task::none();
+            }
             Message::CloseRequested(id) => {
                 if self.running_operations().is_empty() {
                     return window::close(id);
@@ -267,16 +282,20 @@ impl App {
                 self.close_warning = None;
                 return Task::none();
             }
-            Message::CloseAnyway(id) if self.close_warning == Some(id) => {
+            Message::CloseAnyway(id) if self.close_warning == Some(id) && !self.blocks_close() => {
                 return window::close(id);
             }
             Message::CloseAnyway(_) => return Task::none(),
-            Message::RestartReady => return iced::exit(),
+            Message::RestartReady => {
+                return if matches!(&self.management, Some(management::Screen::Builds(dialog)) if dialog.restarting)
+                {
+                    iced::exit()
+                } else {
+                    Task::none()
+                };
+            }
             Message::WindowOpened => {
-                return Task::perform(
-                    worker::run("confirm startup", management::confirm_started),
-                    |result| Message::StartupChecked(result.and_then(|result| result)),
-                );
+                return Task::future(startup_checked(management::confirm_started));
             }
             Message::StartupChecked(result) => {
                 self.startup_notice = result.unwrap_or_else(|error| Some(display_error(error)));
@@ -325,6 +344,17 @@ impl App {
 
     pub fn activity(&self, path: &Path) -> &ProjectActivity {
         self.activity.get(path).unwrap_or(&self.empty_activity)
+    }
+
+    fn selected_hub_report(&mut self) -> Option<&mut Arc<HubReport>> {
+        let path = self.selected()?.path.clone();
+        self.activity
+            .get_mut(&path)?
+            .hub
+            .report
+            .as_mut()?
+            .as_mut()
+            .ok()
     }
 
     pub fn can_refresh(&self) -> bool {
@@ -523,6 +553,7 @@ impl App {
         if project.path != path {
             return Task::none();
         }
+        self.create_notice = None;
         let id = match message {
             ProjectMessage::PrepareCommit | ProjectMessage::HubOpen(_) => self.confirmation_id(),
             _ => 0,
@@ -775,12 +806,28 @@ impl App {
                 Subscription::run_with(path.clone(), |path| theme::watch(path))
                     .map(Message::ThemeLoaded)
             });
+        let hub = self
+            .selected()
+            .and_then(|project| self.activity(&project.path).hub.report.as_ref())
+            .and_then(|report| report.as_ref().ok())
+            .filter(|report| report.has_live_sessions())
+            .map_or_else(Subscription::none, |_| {
+                iced::time::every(Duration::from_secs(2)).map(|_| Message::CheckLiveSessions)
+            });
         Subscription::batch([
             theme,
+            hub,
             window::close_requests().map(Message::CloseRequested),
             window::open_events().map(|_| Message::WindowOpened),
         ])
     }
+}
+
+async fn startup_checked(
+    confirm: impl FnOnce() -> Result<Option<String>, String> + Send + 'static,
+) -> Message {
+    let result = worker::run("confirm startup", confirm).await;
+    Message::StartupChecked(result.and_then(|result| result))
 }
 
 fn start_open(
@@ -887,6 +934,101 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    #[test]
+    fn opening_the_window_schedules_startup_confirmation_and_shows_its_result() {
+        use forgebraid_core::selfbuild;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let active = root.join("builds/active");
+        let previous = root.join("builds/previous");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        let exe = previous.join("forgebraid");
+        fs::write(&exe, "").unwrap();
+        symlink(&active, selfbuild::current_link(&root)).unwrap();
+        symlink(&previous, selfbuild::previous_link(&root)).unwrap();
+        fs::write(selfbuild::pending_marker(&root), "active\n0\n").unwrap();
+        let (mut app, _task) = App::new(Args::try_parse_from(["forgebraid"]).unwrap(), None);
+        assert!(app.startup_notice.is_none());
+        assert_eq!(app.update(Message::WindowOpened).units(), 1);
+        assert!(app.startup_notice.is_none());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let message = runtime.block_on(startup_checked(move || {
+            management::confirm_installed_start(&root, &exe)
+        }));
+        let _ = app.update(message);
+        assert!(
+            app.startup_notice
+                .unwrap()
+                .contains("restored the previous build")
+        );
+        assert_eq!(
+            fs::read_link(selfbuild::current_link(temp.path())).unwrap(),
+            previous
+        );
+    }
+
+    #[test]
+    fn close_anyway_waits_for_move_and_create_workers() {
+        use management::{JournalDialog, MoveDialog, NewDialog, Rollback, Screen};
+
+        let (mut app, _task) = App::new(Args::try_parse_from(["forgebraid"]).unwrap(), None);
+        let id = window::Id::unique();
+        for screen in [
+            Screen::Move(MoveDialog {
+                applying: true,
+                ..MoveDialog::default()
+            }),
+            Screen::Move(MoveDialog {
+                rollback: Rollback {
+                    busy: true,
+                    ..Rollback::default()
+                },
+                ..MoveDialog::default()
+            }),
+            Screen::Journal(JournalDialog {
+                rollback: Rollback {
+                    busy: true,
+                    ..Rollback::default()
+                },
+                ..JournalDialog::default()
+            }),
+            Screen::New(NewDialog {
+                busy: true,
+                ..NewDialog::default()
+            }),
+        ] {
+            app.management = Some(screen);
+            assert_eq!(app.update(Message::CloseRequested(id)).units(), 0);
+            assert_eq!(app.close_warning, Some(id));
+            assert_eq!(app.running_operations().len(), 1);
+            assert_eq!(app.update(Message::CloseAnyway(id)).units(), 0);
+            let _ = app.update(Message::WaitForOperations);
+            assert!(app.close_warning.is_none());
+        }
+        let _ = app.update(Message::CloseRequested(id));
+        app.management = None;
+        assert_eq!(app.update(Message::CloseAnyway(id)).units(), 1);
+    }
+
+    #[test]
+    fn create_notice_clears_on_dismiss_or_the_next_action() {
+        let (mut app, _task) = App::new(Args::try_parse_from(["forgebraid"]).unwrap(), None);
+        for message in [
+            Message::DismissCreateNotice,
+            Message::Refresh,
+            Message::Manage(management::Message::Journal),
+        ] {
+            app.create_notice = Some("Memory could not be initialized".into());
+            let _ = app.update(message);
+            assert!(app.create_notice.is_none());
+        }
+    }
 
     #[test]
     fn loads_explicit_config_and_prefers_the_root_override() {

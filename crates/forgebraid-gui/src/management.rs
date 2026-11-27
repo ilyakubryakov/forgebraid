@@ -1,7 +1,9 @@
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -11,7 +13,9 @@ use forgebraid_core::agents::Agent;
 use forgebraid_core::config::home_dir;
 use forgebraid_core::create::{self, NewProject, Source};
 use forgebraid_core::discovery::PROJECT_FILE;
-use forgebraid_core::moves::{self, Journal, Plan, PlanRequest, Step, Verification};
+use forgebraid_core::moves::{
+    self, Journal, JournalSummary, Plan, PlanRequest, Step, Verification,
+};
 use forgebraid_core::remote::{Ownership, RemoteLocation, redact_url};
 use forgebraid_core::selfbuild::{self, Builder, Status};
 use forgebraid_core::{Config, git};
@@ -100,12 +104,14 @@ pub enum Message {
     Created(Result<CreatedProject, String>),
     JournalsLoaded(Result<Arc<JournalList>, String>),
     ReviewRollback(PathBuf),
+    RollbackReviewed(Result<RollbackTarget, String>),
     CancelRollback,
     Rollback,
     RolledBack(Result<PathBuf, String>),
     BuildStatus(Result<Arc<BuildInfo>, String>),
-    Rebuild,
-    RollbackBuild,
+    ReviewBuild(BuildAction),
+    CancelBuild,
+    ConfirmBuild(BuildAction),
     Restart,
     BuildFinished(Arc<BuildCompletion>),
     RestartFailed(String),
@@ -147,12 +153,7 @@ impl MoveDialog {
         self.rollback = Rollback::default();
     }
 
-    pub fn request(
-        &self,
-        root: &Path,
-        written_root: &Path,
-        config: &Config,
-    ) -> Result<PlanRequest, String> {
+    pub fn request(&self, root: &Path, written_root: &Path) -> Result<PlanRequest, String> {
         let from = match &self.from {
             Some(path) => path.clone(),
             None => absolute_input(&self.old_path, "Enter the former project's absolute path.")?,
@@ -169,9 +170,7 @@ impl MoveDialog {
         Ok(PlanRequest {
             from,
             to,
-            search_roots: std::iter::once(root.to_owned())
-                .chain(config.resolved_reference_roots())
-                .collect(),
+            search_roots: vec![root.to_owned()],
             projects_root: Some(written_root.to_owned()),
             home: home_dir(),
             agent_homes: forgebraid_core::hub::AgentHomes::from_env(),
@@ -198,22 +197,21 @@ pub struct PlannedMove {
 
 impl PlannedMove {
     pub fn load(
-        request: PlanRequest,
+        mut request: PlanRequest,
         config: &Config,
         known_work: &[PathBuf],
         group_root: Option<&Path>,
     ) -> Result<Arc<Self>, String> {
+        request
+            .search_roots
+            .extend(config.resolved_reference_roots());
         let mut plan = moves::plan(&request).map_err(display_error)?;
         if let Some(root) = group_root
             && (!plan.to.starts_with(root) || plan.to == root)
         {
             plan.blockers.push("This group resolves outside the projects root. Choose a group inside it or use an absolute destination.".into());
         }
-        let work = known_work.iter().any(|work| {
-            work.starts_with(&plan.from)
-                || work.starts_with(&plan.to)
-                || plan.steps.iter().any(|step| touches_checkout(step, work))
-        }) || has_work_checkout(&plan, config);
+        let work = touches_known_work(&plan, known_work) || has_work_checkout(&plan, config);
         Ok(Arc::new(Self {
             plan,
             request,
@@ -222,19 +220,34 @@ impl PlannedMove {
     }
 }
 
+fn touches_known_work(plan: &Plan, known_work: &[PathBuf]) -> bool {
+    known_work.iter().any(|work| {
+        work.starts_with(&plan.from)
+            || work.starts_with(&plan.to)
+            || plan.steps.iter().any(|step| touches_checkout(step, work))
+    })
+}
+
 fn touches_checkout(step: &Step, root: &Path) -> bool {
     match step {
         Step::MoveDirectory { from, to } | Step::MoveAgentData { from, to, .. } => [from, to]
             .iter()
             .any(|path| path.starts_with(root) || root.starts_with(path)),
-        Step::EditFile { file, .. } => file.starts_with(root),
-        Step::Relink { link, .. } => link.starts_with(root),
+        Step::EditFile {
+            file, file_after, ..
+        } => [file, file_after].iter().any(|path| path.starts_with(root)),
+        Step::Relink {
+            link, link_after, ..
+        } => [link, link_after].iter().any(|path| path.starts_with(root)),
         Step::RepairWorktrees {
+            repository,
             repository_before,
+            worktrees,
             worktrees_before,
-            ..
-        } => std::iter::once(repository_before)
+        } => [repository_before, repository]
+            .into_iter()
             .chain(worktrees_before)
+            .chain(worktrees)
             .any(|path| path.starts_with(root)),
     }
 }
@@ -251,14 +264,16 @@ fn has_work_checkout(plan: &Plan, config: &Config) -> bool {
             }
         })
         .chain(std::iter::once(source).filter(|path| git::checkout_kind(path).is_some()))
-        .any(|path| {
-            git::remotes(path).map_or(true, |remotes| {
-                remotes
-                    .iter()
-                    .flat_map(|remote| remote.locations())
-                    .any(|location| config.ownership(location) == Ownership::Work)
-            })
-        })
+        .any(|path| work_remotes(path, config))
+}
+
+fn work_remotes(path: &Path, config: &Config) -> bool {
+    git::remotes(path).map_or(true, |remotes| {
+        remotes
+            .iter()
+            .flat_map(|remote| remote.locations())
+            .any(|location| config.ownership(location) == Ownership::Work)
+    })
 }
 
 pub struct MoveDraft {
@@ -330,19 +345,17 @@ pub fn apply(
     }))
 }
 
-#[derive(Debug)]
-pub struct JournalEntry {
-    pub journal: Journal,
-    pub from: PathBuf,
-    pub to: PathBuf,
-    pub adopt: bool,
-    pub can_rollback: bool,
-}
-
 #[derive(Debug, Default)]
 pub struct JournalList {
     pub entries: Vec<JournalEntry>,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct JournalEntry {
+    pub summary: JournalSummary,
+    pub can_rollback: bool,
+    pub can_retry_worktree_repair: bool,
 }
 
 #[derive(Default)]
@@ -354,15 +367,135 @@ pub struct JournalDialog {
 
 #[derive(Default)]
 pub struct Rollback {
-    pub confirmation: Option<(PathBuf, Instant)>,
+    pub reviewing: bool,
+    pub confirmation: Option<(RollbackTarget, Instant)>,
     pub busy: bool,
     pub result: Option<Result<PathBuf, String>>,
+}
+
+impl Rollback {
+    pub fn locked(&self) -> bool {
+        self.reviewing || self.confirmation.is_some() || self.busy
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RollbackTarget {
+    pub dir: PathBuf,
+    pub work: bool,
+}
+
+impl RollbackTarget {
+    pub fn review(dir: PathBuf, config: &Config, known_work: &[PathBuf]) -> Result<Self, String> {
+        let plan = Journal { dir: dir.clone() }.plan().map_err(display_error)?;
+        let work = rollback_affects_work(&plan, config, known_work);
+        Ok(Self { dir, work })
+    }
+
+    pub fn run(self, config: &Config, known_work: &[PathBuf]) -> Result<PathBuf, String> {
+        let journal = Journal { dir: self.dir };
+        if !journal_has_log(&journal)? {
+            return Err("This move journal has no recorded steps.".into());
+        }
+        let plan = journal.plan().map_err(display_error)?;
+        let summary = journal.summary().map_err(display_error)?;
+        if summary.rolled_back_steps >= summary.total_steps && !can_retry_worktree_repair(&plan) {
+            return Err("This move journal has no remaining rollback steps.".into());
+        }
+        if !self.work && rollback_affects_work(&plan, config, known_work) {
+            return Err("Work remotes are now configured. Review the rollback again to see the work-project warning.".into());
+        }
+        moves::rollback(&journal).map_err(display_error)?;
+        Ok(if plan.adopt { plan.to } else { plan.from })
+    }
+}
+
+fn can_retry_worktree_repair(plan: &Plan) -> bool {
+    // Core repairs worktrees after writing all rollback records.
+    !plan.adopt
+        && plan.from.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_dir() && plan.from_identity == Some((metadata.dev(), metadata.ino()))
+        })
+        && plan
+            .to
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        && plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::RepairWorktrees { .. }))
+}
+
+fn rollback_affects_work(plan: &Plan, config: &Config, known_work: &[PathBuf]) -> bool {
+    touches_known_work(plan, known_work)
+        || rollback_checkouts(plan)
+            .iter()
+            .any(|path| work_remotes(path, config))
+}
+
+fn rollback_checkouts(plan: &Plan) -> BTreeSet<&Path> {
+    let mut checkouts: BTreeSet<_> = plan
+        .git_before
+        .iter()
+        .flat_map(|snapshot| [&snapshot.path, &snapshot.path_after])
+        .chain([&plan.from, &plan.to])
+        .map(PathBuf::as_path)
+        .filter(|path| git::checkout_kind(path).is_some())
+        .collect();
+    for step in &plan.steps {
+        match step {
+            Step::EditFile {
+                file, file_after, ..
+            }
+            | Step::Relink {
+                link: file,
+                link_after: file_after,
+                ..
+            } => {
+                checkouts.extend([file, file_after].into_iter().filter_map(|path| {
+                    path.parent()?
+                        .ancestors()
+                        .find(|ancestor| git::checkout_kind(ancestor).is_some())
+                }));
+            }
+            Step::RepairWorktrees {
+                repository,
+                repository_before,
+                worktrees,
+                worktrees_before,
+            } => {
+                checkouts.extend(
+                    [repository, repository_before]
+                        .into_iter()
+                        .chain(worktrees)
+                        .chain(worktrees_before)
+                        .map(PathBuf::as_path)
+                        .filter(|path| git::checkout_kind(path).is_some()),
+                );
+            }
+            _ => {}
+        }
+    }
+    checkouts
 }
 
 pub fn journal_root() -> Result<PathBuf, String> {
     Config::state_dir()
         .map(|path| path.join("journal"))
         .ok_or_else(|| "Cannot find the ForgeBraid state directory.".into())
+}
+
+fn journal_has_log(journal: &Journal) -> Result<bool, String> {
+    let log = journal.dir.join("log.jsonl");
+    match log.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(metadata.len() != 0),
+        Ok(_) => Err(display_error(format!(
+            "Journal log {} is not a regular file.",
+            log.display()
+        ))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(display_error(error)),
+    }
 }
 
 pub fn list_journals(root: &Path) -> Result<Arc<JournalList>, String> {
@@ -400,14 +533,28 @@ pub fn list_journals(root: &Path) -> Result<Arc<JournalList>, String> {
             continue;
         }
         let journal = Journal { dir: entry.path() };
-        match journal.plan() {
-            Ok(plan) if name == OsStr::new(&plan.id) => list.entries.push(JournalEntry {
-                can_rollback: journal_is_fully_applied(&journal, &plan),
-                journal,
-                from: plan.from,
-                to: plan.to,
-                adopt: plan.adopt,
-            }),
+        let has_log = match journal_has_log(&journal) {
+            Ok(has_log) => has_log,
+            Err(error) => {
+                list.errors.push(error);
+                continue;
+            }
+        };
+        match journal.summary() {
+            Ok(summary) if name == OsStr::new(&summary.id) => {
+                let can_retry_worktree_repair = has_log
+                    && summary.rolled_back_steps == summary.total_steps
+                    && journal
+                        .plan()
+                        .is_ok_and(|plan| can_retry_worktree_repair(&plan));
+                let can_rollback = has_log && summary.rolled_back_steps < summary.total_steps
+                    || can_retry_worktree_repair;
+                list.entries.push(JournalEntry {
+                    summary,
+                    can_rollback,
+                    can_retry_worktree_repair,
+                });
+            }
             Ok(_) => list.errors.push(display_error(format!(
                 "Journal {} has a mismatched plan ID.",
                 journal.dir.display()
@@ -416,47 +563,8 @@ pub fn list_journals(root: &Path) -> Result<Arc<JournalList>, String> {
         }
     }
     list.entries
-        .sort_by(|left, right| right.journal.dir.cmp(&left.journal.dir));
+        .sort_by(|left, right| right.summary.id.cmp(&left.summary.id));
     Ok(Arc::new(list))
-}
-
-pub fn journal_is_fully_applied(journal: &Journal, plan: &Plan) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        step: usize,
-        status: Status,
-    }
-
-    #[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq)]
-    #[serde(rename_all = "snake_case")]
-    enum Status {
-        Started,
-        Applied,
-        RolledBack,
-    }
-
-    // Core rollback currently walks the entire plan, so it is unsafe to call it on unstarted steps.
-    let log = journal.dir.join("log.jsonl");
-    if !log.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
-        return false;
-    }
-    let Ok(log) = fs::read_to_string(log) else {
-        return false;
-    };
-    let mut steps = vec![None; plan.steps.len()];
-    for line in log.lines().filter(|line| !line.is_empty()) {
-        let Ok(entry) = serde_json::from_str::<Entry>(line) else {
-            return false;
-        };
-        let Some(status) = steps.get_mut(entry.step) else {
-            return false;
-        };
-        *status = Some(entry.status);
-    }
-    !steps.is_empty()
-        && steps
-            .into_iter()
-            .all(|status| status == Some(Status::Applied))
 }
 
 #[derive(Default)]
@@ -760,12 +868,24 @@ pub struct BuildDialog {
     pub loading: bool,
     pub info: Option<Result<Arc<BuildInfo>, String>>,
     pub busy: Option<BuildAction>,
+    pub confirmation: Option<(BuildAction, Instant)>,
     pub result: Option<Result<String, String>>,
+    pub log: Option<String>,
     pub restart: Option<RestartTarget>,
     pub restarting: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl BuildDialog {
+    pub fn ready(&self, could_write: bool) -> bool {
+        could_write && !self.loading && self.busy.is_none() && !self.restarting
+    }
+
+    pub fn can_restart(&self, could_write: bool) -> bool {
+        self.ready(could_write) && self.confirmation.is_none() && self.restart.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildAction {
     Rebuild,
     Rollback,
@@ -774,7 +894,14 @@ pub enum BuildAction {
 #[derive(Debug)]
 pub struct BuildCompletion {
     pub info: Result<Arc<BuildInfo>, String>,
-    pub result: Result<(String, RestartTarget), String>,
+    pub result: Result<BuildSuccess, String>,
+}
+
+#[derive(Debug)]
+pub struct BuildSuccess {
+    pub message: String,
+    pub restart: RestartTarget,
+    pub log: Option<String>,
 }
 
 pub fn built_from() -> &'static Path {
@@ -805,25 +932,51 @@ impl BuildInfo {
             && self.status.toolchain.rustc.is_some()
     }
 
+    pub fn supports(&self, action: BuildAction) -> bool {
+        match action {
+            BuildAction::Rebuild => self.can_rebuild(),
+            BuildAction::Rollback => self.status.previous.is_some(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_info(root: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            source: root.join("source"),
+            source_exists: true,
+            status: Status {
+                current: Some(root.join("builds/current")),
+                previous: Some(root.join("builds/previous")),
+                builds: Vec::new(),
+                pending: None,
+                toolchain: selfbuild::Toolchain {
+                    cargo: Some("cargo".into()),
+                    rustc: Some("rustc".into()),
+                },
+            },
+            install_root: root.to_owned(),
+            cargo: root.join("cargo"),
+        })
+    }
+
     pub fn run(&self, action: BuildAction, config: &Config) -> BuildCompletion {
         let result = match action {
             BuildAction::Rebuild => self.rebuild(),
-            BuildAction::Rollback => selfbuild::rollback(&self.install_root)
-                .map(|path| (format!("Restored build at {}.", path.display()), path))
-                .map_err(display_error),
+            BuildAction::Rollback => self.rollback(),
         }
-        .and_then(|(message, build)| {
+        .and_then(|(message, build, log)| {
             let exe = selfbuild::current_binary(&self.install_root, "forgebraid");
             if !exe.is_file() {
                 return Err("The active build has no ForgeBraid GUI executable.".into());
             }
-            Ok((
+            Ok(BuildSuccess {
                 message,
-                RestartTarget {
+                restart: RestartTarget {
                     install_root: self.install_root.clone(),
                     build,
                 },
-            ))
+                log,
+            })
         });
         BuildCompletion {
             info: Self::load(config),
@@ -831,7 +984,7 @@ impl BuildInfo {
         }
     }
 
-    fn rebuild(&self) -> Result<(String, PathBuf), String> {
+    fn rebuild(&self) -> Result<(String, PathBuf, Option<String>), String> {
         let builder = Builder {
             source: self.source.clone(),
             install_root: self.install_root.clone(),
@@ -853,7 +1006,21 @@ impl BuildInfo {
                 installed.dir.display()
             ),
             installed.dir,
+            Some(display_error(installed.log)),
         ))
+    }
+
+    fn rollback(&self) -> Result<(String, PathBuf, Option<String>), String> {
+        let previous =
+            fs::read_link(selfbuild::previous_link(&self.install_root)).map_err(display_error)?;
+        if self.status.previous.as_ref() != Some(&previous) {
+            return Err(
+                "The previous build changed. Review the updated build status and confirm again."
+                    .into(),
+            );
+        }
+        let path = selfbuild::rollback(&self.install_root).map_err(display_error)?;
+        Ok((format!("Restored build at {}.", path.display()), path, None))
     }
 }
 
@@ -864,6 +1031,14 @@ pub struct RestartTarget {
 }
 
 impl RestartTarget {
+    #[cfg(test)]
+    pub fn test_target(root: &Path) -> Self {
+        Self {
+            install_root: root.to_owned(),
+            build: root.join("builds/current"),
+        }
+    }
+
     pub fn restart(&self) -> Result<(), String> {
         let current = selfbuild::current_link(&self.install_root)
             .canonicalize()
@@ -893,11 +1068,25 @@ pub fn confirm_started() -> Result<Option<String>, String> {
         return Ok(None);
     };
     let exe = std::env::current_exe().map_err(display_error)?;
-    if let Some(dir) = exe.parent() {
-        selfbuild::mark_started(&install_root, dir).map_err(display_error)?;
-    }
+    confirm_installed_start(&install_root, &exe)
+}
+
+pub(super) fn confirm_installed_start(
+    install_root: &Path,
+    exe: &Path,
+) -> Result<Option<String>, String> {
+    let (Ok(builds), Ok(exe)) = (
+        install_root.join("builds").canonicalize(),
+        exe.canonicalize(),
+    ) else {
+        return Ok(None);
+    };
+    let Some(dir) = exe.parent().filter(|dir| dir.starts_with(&builds)) else {
+        return Ok(None);
+    };
+    selfbuild::mark_started(install_root, dir).map_err(display_error)?;
     Ok(
-        selfbuild::recover(&install_root, selfbuild::RESTART_GRACE).map(|previous| {
+        selfbuild::recover(install_root, selfbuild::RESTART_GRACE).map(|previous| {
             format!(
                 "ForgeBraid restored the previous build at {}.",
                 previous.display()
@@ -915,6 +1104,46 @@ mod tests {
             reference_roots: Some(Vec::new()),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn only_an_installed_gui_start_can_confirm_or_recover_a_build() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let install_root = temp.path().join("installation");
+        let active = install_root.join("builds/active");
+        let previous = install_root.join("builds/previous");
+        let dev = install_root.join("builds-dev");
+        for dir in [&active, &previous, &dev] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("forgebraid"), "").unwrap();
+        }
+        let current = selfbuild::current_link(&install_root);
+        symlink(&active, &current).unwrap();
+        symlink(&previous, selfbuild::previous_link(&install_root)).unwrap();
+        let pending = selfbuild::pending_marker(&install_root);
+        fs::write(&pending, "active\n0\n").unwrap();
+
+        assert_eq!(
+            confirm_installed_start(&install_root, &dev.join("forgebraid")).unwrap(),
+            None
+        );
+        assert_eq!(fs::read_link(&current).unwrap(), active);
+        assert!(pending.is_file());
+
+        assert_eq!(
+            confirm_installed_start(&install_root, &current.join("forgebraid")).unwrap(),
+            None
+        );
+        assert_eq!(fs::read_link(&current).unwrap(), active);
+        assert!(!pending.exists());
+
+        fs::write(&pending, "active\n0\n").unwrap();
+        let notice = confirm_installed_start(&install_root, &previous.join("forgebraid")).unwrap();
+        assert!(notice.unwrap().contains("restored the previous build"));
+        assert_eq!(fs::read_link(current).unwrap(), previous);
+        assert!(!pending.exists());
     }
 
     fn move_request(root: &Path) -> PlanRequest {
@@ -986,10 +1215,7 @@ mod tests {
         )
         .unwrap();
         assert!(result.to.is_dir());
-        assert!(journal_is_fully_applied(
-            &result.journal,
-            &result.journal.plan().unwrap()
-        ));
+        assert!(result.journal.summary().unwrap().fully_applied());
         assert!(
             result
                 .verification
@@ -1004,10 +1230,8 @@ mod tests {
                 .contains(result.to.to_str().unwrap())
         );
         moves::rollback(&result.journal).unwrap();
-        assert!(!journal_is_fully_applied(
-            &result.journal,
-            &result.journal.plan().unwrap()
-        ));
+        let summary = result.journal.summary().unwrap();
+        assert_eq!(summary.rolled_back_steps, summary.total_steps);
         assert!(result.from.is_dir());
         assert_eq!(fs::read_to_string(included).unwrap(), before);
     }
@@ -1017,7 +1241,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let request = move_request(&root);
-        let config = config();
         let mut dialog = MoveDialog {
             from: Some(request.from.clone()),
             name: "source".into(),
@@ -1025,15 +1248,15 @@ mod tests {
         };
         assert!(
             dialog
-                .request(&root, &root, &config)
+                .request(&root, &root)
                 .unwrap_err()
                 .contains("different")
         );
         dialog.set_text(TextField::Name, "../escape".into());
-        assert!(dialog.request(&root, &root, &config).is_err());
+        assert!(dialog.request(&root, &root).is_err());
         dialog.set_text(TextField::Name, "new name".into());
         dialog.set_text(TextField::Group, "team/sub".into());
-        let request = dialog.request(&root, &root, &config).unwrap();
+        let request = dialog.request(&root, &root).unwrap();
         assert_eq!(request.to, root.join("team/sub/new name"));
         assert!(!request.adopt);
 
@@ -1044,12 +1267,12 @@ mod tests {
             destination: "relative/destination".into(),
             ..MoveDialog::default()
         };
-        assert!(adopted.request(&root, &root, &config).is_err());
+        assert!(adopted.request(&root, &root).is_err());
         adopted.set_text(
             TextField::Destination,
             root.join("source").display().to_string(),
         );
-        assert!(adopted.request(&root, &root, &config).unwrap().adopt);
+        assert!(adopted.request(&root, &root).unwrap().adopt);
     }
 
     #[cfg(unix)]
@@ -1088,7 +1311,7 @@ mod tests {
         let mut plan = moves::plan(&request).unwrap();
         let root = temp.path().join("journal");
         assert!(list_journals(&root).unwrap().entries.is_empty());
-        for id in ["100-1", "200-1", "400-1"] {
+        for id in ["050-1", "100-1", "200-1", "400-1"] {
             let journal = root.join(id);
             fs::create_dir_all(&journal).unwrap();
             plan.id = if id == "400-1" { "999-1" } else { id }.into();
@@ -1107,14 +1330,84 @@ mod tests {
         fs::create_dir(root.join("300-1")).unwrap();
         fs::create_dir(root.join("plans")).unwrap();
         let listed = list_journals(&root).unwrap();
-        assert_eq!(listed.entries.len(), 2);
-        assert_eq!(listed.entries[0].journal.dir, root.join("200-1"));
-        assert_eq!(listed.entries[1].journal.dir, root.join("100-1"));
-        assert!(listed.entries[0].can_rollback);
-        assert!(!listed.entries[1].can_rollback);
-        assert_eq!(listed.entries[0].from, plan.from);
-        assert_eq!(listed.entries[0].to, plan.to);
+        assert_eq!(listed.entries.len(), 3);
+        assert_eq!(listed.entries[0].summary.dir, root.join("200-1"));
+        assert_eq!(listed.entries[1].summary.dir, root.join("100-1"));
+        assert!(listed.entries[0].summary.fully_applied());
+        let partial = &listed.entries[1];
+        assert_eq!(partial.summary.applied_steps, 0);
+        assert!(partial.can_rollback);
+        assert!(!listed.entries[2].can_rollback);
+        assert_eq!(listed.entries[0].summary.from, plan.from);
+        assert_eq!(listed.entries[0].summary.to, plan.to);
         assert_eq!(listed.errors.len(), 2);
+
+        fs::rename(&plan.from, &plan.to).unwrap();
+        let target = RollbackTarget::review(partial.summary.dir.clone(), &config(), &[]).unwrap();
+        assert!(!target.work);
+        assert_eq!(target.run(&config(), &[]).unwrap(), plan.from);
+        assert!(plan.from.is_dir());
+        assert!(!plan.to.exists());
+        assert!(!list_journals(&root).unwrap().entries[1].can_rollback);
+    }
+
+    #[test]
+    fn rollback_checks_for_work_remotes_at_the_moved_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = move_request(&root);
+        let plan = moves::plan(&request).unwrap();
+        let journal = Journal::for_plan(&root.join("journal"), &plan);
+        fs::create_dir_all(&journal.dir).unwrap();
+        moves::write_plan(&plan, &journal.dir.join("plan.json")).unwrap();
+        fs::write(
+            journal.dir.join("log.jsonl"),
+            "{\"step\":0,\"status\":\"started\"}\n",
+        )
+        .unwrap();
+        fs::rename(&plan.from, &plan.to).unwrap();
+
+        let old_review = RollbackTarget::review(journal.dir.clone(), &config(), &[]).unwrap();
+        assert!(!old_review.work);
+        let dot_git = plan.to.join(".git");
+        fs::create_dir_all(dot_git.join("objects")).unwrap();
+        fs::create_dir(dot_git.join("refs")).unwrap();
+        fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            dot_git.join("config"),
+            "[remote \"origin\"]\nurl = https://example.invalid/team/repo.git\n",
+        )
+        .unwrap();
+        assert!(
+            old_review
+                .run(&config(), &[])
+                .unwrap_err()
+                .contains("Work remotes")
+        );
+        assert!(plan.to.exists());
+        let review = RollbackTarget::review(journal.dir, &config(), &[]).unwrap();
+        assert!(review.work);
+        assert_eq!(review.run(&config(), &[]).unwrap(), plan.from);
+    }
+
+    #[test]
+    fn a_worktree_repair_retry_requires_the_original_source_and_no_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = move_request(&root);
+        let mut plan = moves::plan(&request).unwrap();
+        plan.steps.push(Step::RepairWorktrees {
+            repository: plan.to.clone(),
+            repository_before: plan.from.clone(),
+            worktrees: Vec::new(),
+            worktrees_before: Vec::new(),
+        });
+        assert!(can_retry_worktree_repair(&plan));
+        fs::rename(&plan.from, &plan.to).unwrap();
+        assert!(!can_retry_worktree_repair(&plan));
+        fs::rename(&plan.to, root.join("different-path")).unwrap();
+        fs::create_dir(&plan.from).unwrap();
+        assert!(!can_retry_worktree_repair(&plan));
     }
 
     #[test]

@@ -1,16 +1,24 @@
 use super::*;
 
-use forgebraid_core::moves::{self, Journal};
 use forgebraid_core::remote::Ownership;
 
 use crate::management::{
     BuildAction, BuildCompletion, BuildDialog, BuildInfo, DestinationMode, JournalDialog,
-    Message as Operation, MoveDialog, MoveDraft, NewDialog, Screen, TextField,
+    Message as Operation, MoveDialog, MoveDraft, NewDialog, RollbackTarget, Screen, TextField,
 };
 
 pub const OPERATION_SCROLL: &str = "operation";
 
 impl App {
+    pub fn blocks_close(&self) -> bool {
+        match self.management.as_ref() {
+            Some(Screen::Move(dialog)) => dialog.applying || dialog.rollback.busy,
+            Some(Screen::Journal(dialog)) => dialog.rollback.busy,
+            Some(Screen::New(dialog)) => dialog.busy,
+            _ => false,
+        }
+    }
+
     pub fn management_operation(&self) -> Option<&'static str> {
         match self.management.as_ref()? {
             Screen::Move(dialog) if dialog.applying => Some("Applying and verifying a move"),
@@ -30,14 +38,15 @@ impl App {
     pub fn can_leave_management(&self) -> bool {
         self.management_operation().is_none()
             && !match &self.management {
-                Some(Screen::Move(dialog)) => dialog.planning,
-                Some(Screen::Journal(dialog)) => dialog.loading,
+                Some(Screen::Move(dialog)) => dialog.planning || dialog.rollback.reviewing,
+                Some(Screen::Journal(dialog)) => dialog.loading || dialog.rollback.reviewing,
                 Some(Screen::Builds(dialog)) => dialog.loading,
                 _ => false,
             }
     }
 
     fn open_management(&mut self, screen: Screen) -> Task<Message> {
+        self.create_notice = None;
         self.selection_changed();
         self.management = Some(screen);
         scroll_to_top()
@@ -100,11 +109,12 @@ impl App {
         if matches!(
             message,
             Operation::ReviewRollback(_)
+                | Operation::RollbackReviewed(_)
                 | Operation::CancelRollback
                 | Operation::Rollback
                 | Operation::RolledBack(_)
         ) {
-            return self.update_rollback(message);
+            return self.update_rollback(message, config);
         }
         let could_write = !self.has_project_operations();
         match self.management.as_mut() {
@@ -115,7 +125,7 @@ impl App {
                         _ => None,
                     };
                     let apply_completed = matches!(message, Operation::Applied(_));
-                    let task = update_move(dialog, message, snapshot, could_write);
+                    let task = update_move(dialog, message, snapshot, could_write, Instant::now());
                     if let Some(path) = path {
                         return Task::batch([task, self.rescan_and_select(path)]);
                     }
@@ -186,18 +196,21 @@ impl App {
                     dialog.loading = false;
                     dialog.list = Some(result);
                 }
-                Operation::Journal
-                    if !dialog.loading
-                        && !dialog.rollback.busy
-                        && dialog.rollback.confirmation.is_none() =>
-                {
+                Operation::Journal if !dialog.loading && !dialog.rollback.locked() => {
                     dialog.loading = true;
                     return load_journals();
                 }
                 _ => {}
             },
             Some(Screen::Builds(dialog)) => {
-                return update_builds(dialog, message, self.args.clone(), config, could_write);
+                return update_builds(
+                    dialog,
+                    message,
+                    self.args.clone(),
+                    config,
+                    could_write,
+                    Instant::now(),
+                );
             }
             None => {}
         }
@@ -220,8 +233,10 @@ impl App {
         }))
     }
 
-    fn update_rollback(&mut self, message: Operation) -> Task<Message> {
+    fn update_rollback(&mut self, message: Operation, config: Option<Config>) -> Task<Message> {
         let could_write = !self.has_project_operations();
+        let args = self.args.clone();
+        let snapshot = self.snapshot.clone();
         let (rollback, target) = match self.management.as_mut() {
             Some(Screen::Move(dialog)) => {
                 let target = dialog
@@ -235,18 +250,40 @@ impl App {
                     (Operation::ReviewRollback(path), Some(Ok(list))) => list
                         .entries
                         .iter()
-                        .find(|entry| entry.can_rollback && entry.journal.dir == *path)
-                        .map(|entry| entry.journal.dir.as_path()),
+                        .find(|entry| entry.can_rollback && entry.summary.dir == *path)
+                        .map(|entry| entry.summary.dir.as_path()),
                     _ => None,
                 };
                 (&mut dialog.rollback, target)
             }
             _ => return Task::none(),
         };
+        let context = move || {
+            let config = config.map_or_else(|| load_config(&args).map_err(display_error), Ok)?;
+            let known_work = snapshot.as_deref().map_or_else(Vec::new, known_work);
+            Ok::<_, String>((config, known_work))
+        };
         match message {
-            Operation::ReviewRollback(path) if !rollback.busy && target == Some(path.as_path()) => {
-                rollback.confirmation = Some((path, Instant::now()));
+            Operation::ReviewRollback(path)
+                if could_write && !rollback.locked() && target == Some(path.as_path()) =>
+            {
+                rollback.reviewing = true;
                 rollback.result = None;
+                return run(
+                    "review move rollback",
+                    move || {
+                        let (config, known_work) = context()?;
+                        RollbackTarget::review(path, &config, &known_work)
+                    },
+                    Operation::RollbackReviewed,
+                );
+            }
+            Operation::RollbackReviewed(result) if rollback.reviewing => {
+                rollback.reviewing = false;
+                match result {
+                    Ok(target) => rollback.confirmation = Some((target, Instant::now())),
+                    Err(error) => rollback.result = Some(Err(error)),
+                }
                 return scroll_to_top();
             }
             Operation::CancelRollback if !rollback.busy => rollback.confirmation = None,
@@ -255,25 +292,20 @@ impl App {
                     .confirmation
                     .as_ref()
                     .is_some_and(|(_, shown)| project_actions::prompt_ready(*shown, Instant::now()))
-                    && let Some((dir, _)) = rollback.confirmation.take()
+                    && let Some((target, _)) = rollback.confirmation.take()
                 {
                     rollback.busy = true;
                     return run(
                         "rollback move",
                         move || {
-                            let journal = Journal { dir };
-                            let plan = journal.plan().map_err(display_error)?;
-                            if !management::journal_is_fully_applied(&journal, &plan) {
-                                return Err("Rollback requires a journal with every step still recorded as applied.".into());
-                            }
-                            moves::rollback(&journal).map_err(display_error)?;
-                            Ok(if plan.adopt { plan.to } else { plan.from })
+                            let (config, known_work) = context()?;
+                            target.run(&config, &known_work)
                         },
                         Operation::RolledBack,
                     );
                 }
             }
-            Operation::RolledBack(result) => {
+            Operation::RolledBack(result) if rollback.busy => {
                 rollback.busy = false;
                 let path = result.as_ref().ok().cloned();
                 rollback.result = Some(result);
@@ -296,16 +328,25 @@ impl App {
     }
 }
 
+fn known_work(snapshot: &Snapshot) -> Vec<PathBuf> {
+    snapshot
+        .projects
+        .iter()
+        .filter(|project| project.ownership == Some(Ownership::Work))
+        .map(|project| project.path.clone())
+        .collect()
+}
+
 fn update_move(
     dialog: &mut MoveDialog,
     message: Operation,
     snapshot: &Snapshot,
     could_write: bool,
+    now: Instant,
 ) -> Task<Message> {
     let editing = !dialog.planning
         && !dialog.applying
-        && !dialog.rollback.busy
-        && dialog.rollback.confirmation.is_none()
+        && !dialog.rollback.locked()
         && dialog.result.is_none()
         && !dialog
             .draft
@@ -318,19 +359,14 @@ fn update_move(
             dialog.invalidate();
         }
         Operation::Plan if editing => {
-            match dialog.request(&snapshot.root, &snapshot.written_root, &snapshot.config) {
+            match dialog.request(&snapshot.root, &snapshot.written_root) {
                 Ok(request) => {
                     dialog.invalidate();
                     dialog.planning = true;
                     let config = snapshot.config.clone();
                     let group_root = (dialog.mode == DestinationMode::GroupAndName)
                         .then(|| snapshot.root.clone());
-                    let known_work = snapshot
-                        .projects
-                        .iter()
-                        .filter(|project| project.ownership == Some(Ownership::Work))
-                        .map(|project| project.path.clone())
-                        .collect::<Vec<_>>();
+                    let known_work = known_work(snapshot);
                     return run(
                         "plan move",
                         move || {
@@ -361,7 +397,7 @@ fn update_move(
         }
         Operation::ReviewApply if editing && could_write => {
             if let Some(draft) = dialog.draft.as_mut().filter(|draft| draft.applicable()) {
-                draft.confirmation = Some(Instant::now());
+                draft.confirmation = Some(now);
                 return scroll_to_top();
             }
         }
@@ -374,27 +410,23 @@ fn update_move(
             if let Some(draft) = dialog.draft.as_mut().filter(|draft| {
                 draft
                     .confirmation
-                    .is_some_and(|shown| project_actions::prompt_ready(shown, Instant::now()))
+                    .is_some_and(|shown| project_actions::prompt_ready(shown, now))
                     && draft.applicable()
             }) {
-                match management::journal_root() {
-                    Ok(root) => {
-                        dialog.applying = true;
-                        dialog.error = None;
-                        draft.confirmation = None;
-                        let plan = draft.selected_plan();
-                        let data = Arc::clone(&draft.data);
-                        let config = snapshot.config.clone();
-                        return run(
-                            "apply move",
-                            move || {
-                                management::apply(&plan, &data.request, &root, &config, data.work)
-                            },
-                            Operation::Applied,
-                        );
-                    }
-                    Err(error) => dialog.error = Some(error),
-                }
+                dialog.applying = true;
+                dialog.error = None;
+                draft.confirmation = None;
+                let plan = draft.selected_plan();
+                let data = Arc::clone(&draft.data);
+                let config = snapshot.config.clone();
+                return run(
+                    "apply move",
+                    move || {
+                        let root = management::journal_root()?;
+                        management::apply(&plan, &data.request, &root, &config, data.work)
+                    },
+                    Operation::Applied,
+                );
             }
         }
         Operation::Applied(result) => {
@@ -416,27 +448,34 @@ fn update_builds(
     args: Args,
     config: Option<Config>,
     could_write: bool,
+    now: Instant,
 ) -> Task<Message> {
     match message {
-        Operation::BuildStatus(result) => {
+        Operation::BuildStatus(result) if dialog.loading => {
             dialog.loading = false;
             dialog.info = Some(result);
         }
-        Operation::Rebuild | Operation::RollbackBuild
-            if could_write && !dialog.loading && dialog.busy.is_none() && !dialog.restarting =>
+        Operation::ReviewBuild(action)
+            if dialog.ready(could_write) && dialog.confirmation.is_none() =>
         {
-            let rebuild = matches!(message, Operation::Rebuild);
+            if matches!(&dialog.info, Some(Ok(info)) if info.supports(action)) {
+                dialog.confirmation = Some((action, now));
+                return scroll_to_top();
+            }
+        }
+        Operation::CancelBuild => dialog.confirmation = None,
+        Operation::ConfirmBuild(action) if dialog.ready(could_write) => {
             if let Some(Ok(info)) = &dialog.info
-                && (rebuild && info.can_rebuild() || !rebuild && info.status.previous.is_some())
+                && info.supports(action)
+                && dialog.confirmation.is_some_and(|(confirmed, shown)| {
+                    confirmed == action && project_actions::prompt_ready(shown, now)
+                })
             {
                 let info = Arc::clone(info);
-                let action = if rebuild {
-                    BuildAction::Rebuild
-                } else {
-                    BuildAction::Rollback
-                };
+                dialog.confirmation = None;
                 dialog.busy = Some(action);
                 dialog.result = None;
+                dialog.log = None;
                 dialog.restart = None;
                 return run(
                     "self build action",
@@ -458,18 +497,19 @@ fn update_builds(
                 );
             }
         }
-        Operation::BuildFinished(completion) => {
+        Operation::BuildFinished(completion) if dialog.busy.is_some() => {
             dialog.busy = None;
             dialog.info = Some(completion.info.clone());
             match &completion.result {
-                Ok((message, path)) => {
-                    dialog.result = Some(Ok(display_error(message)));
-                    dialog.restart = Some(path.clone());
+                Ok(result) => {
+                    dialog.result = Some(Ok(display_error(&result.message)));
+                    dialog.log.clone_from(&result.log);
+                    dialog.restart = Some(result.restart.clone());
                 }
                 Err(error) => dialog.result = Some(Err(display_error(error))),
             }
         }
-        Operation::Restart if could_write && !dialog.restarting && dialog.busy.is_none() => {
+        Operation::Restart if dialog.can_restart(could_write) => {
             if let Some(path) = dialog.restart.clone() {
                 dialog.restarting = true;
                 return Task::perform(worker::run("restart", move || path.restart()), |result| {
@@ -482,7 +522,7 @@ fn update_builds(
                 });
             }
         }
-        Operation::RestartFailed(error) => {
+        Operation::RestartFailed(error) if dialog.restarting => {
             dialog.restarting = false;
             dialog.restart = None;
             dialog.loading = true;
@@ -526,4 +566,223 @@ fn run<T: Send + 'static>(
 
 fn scroll_to_top() -> Task<Message> {
     snap_to(OPERATION_SCROLL, RelativeOffset::START)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use forgebraid_core::moves::Step;
+
+    use super::*;
+    use crate::management::{BuildSuccess, RestartTarget};
+
+    #[test]
+    fn apply_requires_a_review_of_the_unchanged_selection_and_starts_only_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            root.join("reference.md"),
+            format!("See {}\n", source.display()),
+        )
+        .unwrap();
+        let snapshot = Snapshot {
+            root: root.clone(),
+            written_root: root.clone(),
+            projects: Vec::new(),
+            unreadable: Vec::new(),
+            config: Config {
+                reference_roots: Some(Vec::new()),
+                ..Config::default()
+            },
+            self_source: None,
+        };
+        let mut dialog = MoveDialog {
+            from: Some(source),
+            name: "destination".into(),
+            ..MoveDialog::default()
+        };
+        let mut request = dialog.request(&root, &root).unwrap();
+        request.home = None;
+        request.agent_homes = None;
+        let plan =
+            management::PlannedMove::load(request, &snapshot.config, &[], Some(&root)).unwrap();
+        let edit = plan
+            .plan
+            .steps
+            .iter()
+            .position(|step| matches!(step, Step::EditFile { .. }))
+            .unwrap();
+        let now = Instant::now();
+
+        let _ = update_move(&mut dialog, Operation::Plan, &snapshot, true, now);
+        let _ = update_move(
+            &mut dialog,
+            Operation::Planned(Ok(plan)),
+            &snapshot,
+            true,
+            now,
+        );
+        assert_eq!(
+            update_move(&mut dialog, Operation::Apply, &snapshot, true, now).units(),
+            0
+        );
+        let _ = update_move(&mut dialog, Operation::ReviewApply, &snapshot, true, now);
+        assert_eq!(dialog.draft.as_ref().unwrap().confirmation, Some(now));
+        let early = now + Duration::from_millis(499);
+        assert_eq!(
+            update_move(&mut dialog, Operation::Apply, &snapshot, true, early).units(),
+            0
+        );
+        let _ = update_move(
+            &mut dialog,
+            Operation::ToggleFile(edit, false),
+            &snapshot,
+            true,
+            early,
+        );
+        assert!(dialog.draft.as_ref().unwrap().included[edit]);
+
+        let _ = update_move(&mut dialog, Operation::CancelApply, &snapshot, true, early);
+        let ready = now + Duration::from_millis(500);
+        assert_eq!(
+            update_move(&mut dialog, Operation::Apply, &snapshot, true, ready).units(),
+            0
+        );
+        let _ = update_move(
+            &mut dialog,
+            Operation::ToggleFile(edit, false),
+            &snapshot,
+            true,
+            ready,
+        );
+        assert!(!dialog.draft.as_ref().unwrap().included[edit]);
+        let _ = update_move(&mut dialog, Operation::ReviewApply, &snapshot, true, ready);
+        let ready = ready + Duration::from_millis(500);
+        assert_eq!(
+            update_move(&mut dialog, Operation::Apply, &snapshot, false, ready).units(),
+            0
+        );
+        assert_eq!(
+            update_move(&mut dialog, Operation::Apply, &snapshot, true, ready).units(),
+            1
+        );
+        assert!(dialog.applying);
+        assert!(dialog.draft.as_ref().unwrap().confirmation.is_none());
+        assert_eq!(
+            update_move(&mut dialog, Operation::Apply, &snapshot, true, ready).units(),
+            0
+        );
+    }
+
+    #[test]
+    fn build_confirmation_and_restart_are_gated_by_dialog_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let args = Args {
+            root: Some(temp.path().into()),
+            config: None,
+            theme_file: None,
+            scan_timeout_secs: 120,
+        };
+        let mut dialog = BuildDialog {
+            loading: true,
+            ..BuildDialog::default()
+        };
+        let now = Instant::now();
+        let send = |dialog: &mut BuildDialog, operation, could_write, now| {
+            update_builds(dialog, operation, args.clone(), None, could_write, now).units()
+        };
+        let info = BuildInfo::test_info(temp.path());
+        let action = BuildAction::Rebuild;
+        assert_eq!(
+            send(&mut dialog, Operation::ReviewBuild(action), true, now),
+            0
+        );
+        let _ = send(
+            &mut dialog,
+            Operation::BuildStatus(Ok(info.clone())),
+            true,
+            now,
+        );
+        assert_eq!(send(&mut dialog, Operation::Restart, true, now), 0);
+        assert_eq!(
+            send(&mut dialog, Operation::ConfirmBuild(action), true, now),
+            0
+        );
+        let _ = send(&mut dialog, Operation::ReviewBuild(action), true, now);
+        assert_eq!(
+            send(&mut dialog, Operation::ConfirmBuild(action), true, now),
+            0
+        );
+        let ready = now + Duration::from_millis(500);
+        assert_eq!(
+            send(
+                &mut dialog,
+                Operation::ConfirmBuild(BuildAction::Rollback),
+                true,
+                ready
+            ),
+            0
+        );
+        assert_eq!(
+            send(&mut dialog, Operation::ConfirmBuild(action), false, ready),
+            0
+        );
+        assert_eq!(
+            send(&mut dialog, Operation::ConfirmBuild(action), true, ready),
+            1
+        );
+        assert_eq!(dialog.busy, Some(action));
+        assert_eq!(
+            send(&mut dialog, Operation::ConfirmBuild(action), true, ready),
+            0
+        );
+        assert_eq!(send(&mut dialog, Operation::Restart, true, ready), 0);
+
+        let log = "First line\nSecond line\n";
+        let _ = send(
+            &mut dialog,
+            Operation::BuildFinished(Arc::new(BuildCompletion {
+                info: Ok(info),
+                result: Ok(BuildSuccess {
+                    message: "Installed".into(),
+                    restart: RestartTarget::test_target(temp.path()),
+                    log: Some(log.into()),
+                }),
+            })),
+            true,
+            ready,
+        );
+        assert_eq!(dialog.log.as_deref(), Some(log));
+        let rollback = BuildAction::Rollback;
+        let _ = send(&mut dialog, Operation::ReviewBuild(rollback), true, ready);
+        assert_eq!(dialog.confirmation, Some((rollback, ready)));
+        let later = ready + Duration::from_millis(500);
+        assert_eq!(send(&mut dialog, Operation::Restart, true, later), 0);
+        let _ = send(&mut dialog, Operation::CancelBuild, true, later);
+        assert_eq!(
+            send(&mut dialog, Operation::ConfirmBuild(rollback), true, later),
+            0
+        );
+        assert_eq!(send(&mut dialog, Operation::Restart, false, later), 0);
+        assert_eq!(send(&mut dialog, Operation::Restart, true, later), 1);
+        assert!(dialog.restarting);
+        assert_eq!(send(&mut dialog, Operation::Restart, true, later), 0);
+        assert_eq!(
+            send(&mut dialog, Operation::ReviewBuild(rollback), true, later),
+            0
+        );
+        let _ = send(
+            &mut dialog,
+            Operation::RestartFailed("could not start".into()),
+            true,
+            later,
+        );
+        assert!(!dialog.restarting);
+        assert!(dialog.loading);
+        assert!(dialog.restart.is_none());
+        assert_eq!(dialog.log.as_deref(), Some(log));
+    }
 }

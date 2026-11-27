@@ -781,6 +781,7 @@ enum Status {
     Started,
     Applied,
     RolledBack,
+    Repaired,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -861,6 +862,7 @@ pub struct JournalSummary {
     pub total_steps: usize,
     pub applied_steps: usize,
     pub rolled_back_steps: usize,
+    pub repaired_after_rollback: bool,
 }
 
 impl JournalSummary {
@@ -896,6 +898,7 @@ impl Journal {
             total_steps: plan.steps.len(),
             applied_steps: count(Status::Applied),
             rolled_back_steps: count(Status::RolledBack),
+            repaired_after_rollback: entries.iter().any(|entry| entry.status == Status::Repaired),
         })
     }
 }
@@ -1088,6 +1091,7 @@ pub fn apply(
         ));
     }
     std::fs::create_dir_all(journal.dir.join("backups")).map_err(io(&journal.dir))?;
+    let _lock = JournalLock::take(&journal.dir)?;
     write_plan(plan, &journal.dir.join("plan.json"))?;
     for (index, step) in plan.steps.iter().enumerate() {
         if let Step::MoveAgentData { from, .. } = step {
@@ -1130,7 +1134,7 @@ pub fn apply(
                 })
             });
         if let Err(error) = outcome {
-            let rollback = match rollback(&journal) {
+            let rollback = match rollback_locked(&journal) {
                 Ok(()) => "done".to_owned(),
                 Err(rollback_error) => rollback_error.to_string(),
             };
@@ -1224,6 +1228,38 @@ fn run_step(step: &Step, created_dirs: &[PathBuf]) -> Result<(), MoveError> {
 }
 
 pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
+    let _lock = JournalLock::take(&journal.dir)?;
+    rollback_locked(journal)
+}
+
+struct JournalLock {
+    _file: std::fs::File,
+}
+
+impl JournalLock {
+    fn take(dir: &Path) -> Result<Self, MoveError> {
+        use std::os::fd::AsRawFd;
+        let path = dir.join(".lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(io(&path))?;
+        // SAFETY: flock on a file descriptor owned by `file` for its whole lifetime.
+        let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if locked == 0 {
+            Ok(Self { _file: file })
+        } else {
+            Err(MoveError::Journal(
+                dir.to_owned(),
+                "another apply or rollback is using this journal".into(),
+            ))
+        }
+    }
+}
+
+fn rollback_locked(journal: &Journal) -> Result<(), MoveError> {
     let plan = journal.plan()?;
     let entries = journal.entries()?;
     let mut created: std::collections::HashMap<usize, Vec<PathBuf>> = Default::default();
@@ -1376,6 +1412,17 @@ pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
             {
                 repair(repository_before, worktrees_before)?;
             }
+        }
+        if plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::RepairWorktrees { .. }))
+        {
+            let _ = journal.append(&LogEntry {
+                step: plan.steps.len(),
+                status: Status::Repaired,
+                created_dirs: Vec::new(),
+            });
         }
     }
     Ok(())

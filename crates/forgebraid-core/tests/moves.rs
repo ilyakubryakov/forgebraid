@@ -669,4 +669,5 @@ fn journals_are_listed_with_their_state() {
     moves::rollback(&journal).unwrap();
     let listed = moves::journals(&world.journal);
     assert!(listed[0].rolled_back());
+    assert!(listed[0].repaired_after_rollback);
 }

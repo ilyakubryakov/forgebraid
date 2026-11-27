@@ -25,6 +25,7 @@ use crate::theme::ThemeChoice;
 pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(id) = app.close_warning {
         let running = app.running_operations();
+        let blocks_close = app.blocks_close();
         if running.is_empty() {
             return container(
                 column![
@@ -44,7 +45,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
             column![
                 heading("Operations are still running", 24),
                 caption(
-                    "Closing now can interrupt an operation or leave it running in the background.",
+                    if blocks_close {
+                        "Wait for the operation to finish before closing ForgeBraid."
+                    } else {
+                        "Closing now can interrupt an operation or leave it running in the background."
+                    },
                     14
                 ),
                 column(
@@ -55,9 +60,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .spacing(5),
                 row![
                     button("Wait").on_press(Message::WaitForOperations),
-                    button("Close anyway")
+                    (!blocks_close).then(|| button("Close anyway")
                         .style(button::danger)
-                        .on_press(Message::CloseAnyway(id)),
+                        .on_press(Message::CloseAnyway(id))),
                 ]
                 .spacing(10),
             ]
@@ -90,10 +95,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .as_ref()
                 .map(|message| notice("Build startup", message)),
             app.create_notice.as_ref().map(|error| {
-                notice(
-                    "Project created. Claude memory could not be initialized.",
-                    error,
-                )
+                row![
+                    notice(
+                        "Project created. Claude memory could not be initialized.",
+                        error
+                    ),
+                    button("Dismiss").on_press(Message::DismissCreateNotice),
+                ]
+                .spacing(8)
+                .into()
             }),
             unreadable(app),
         ]
