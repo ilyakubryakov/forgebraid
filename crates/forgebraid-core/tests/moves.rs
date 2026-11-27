@@ -139,14 +139,16 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             }
             if kind.is_symlink() {
                 let target = std::fs::read_link(&path).unwrap();
-                files.insert(path, target.to_string_lossy().as_bytes().to_vec());
+                files.insert(path, format!("link:{}", target.display()).into_bytes());
             } else if kind.is_dir() {
-                if path.file_name().is_some_and(|name| name == "index") {
-                    continue;
-                }
                 stack.push(path);
-            } else if !path.ends_with("index") {
-                files.insert(path.clone(), std::fs::read(&path).unwrap());
+            } else {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = std::fs::metadata(&path).unwrap();
+                let mut bytes =
+                    format!("file:{:o}:{}:", metadata.mode(), metadata.nlink()).into_bytes();
+                bytes.extend(std::fs::read(&path).unwrap());
+                files.insert(path.clone(), bytes);
             }
         }
     }
@@ -224,7 +226,7 @@ fn plan_apply_verify_and_rollback() {
     let plan_path = world.journal.join("plan.json");
     moves::write_plan(&plan, &plan_path).unwrap();
     let plan = moves::read_plan(&plan_path).unwrap();
-    let journal = moves::apply(&plan, &world.journal).unwrap();
+    let journal = moves::apply(&plan, &world.request(), &world.journal).unwrap();
 
     assert!(!world.from.exists());
     let notes = std::fs::read_to_string(world.root.join("personal/other/notes.md")).unwrap();
@@ -290,7 +292,7 @@ fn apply_refuses_files_changed_after_planning() {
     let mut text = std::fs::read_to_string(&notes).unwrap();
     text.push_str("edited later\n");
     std::fs::write(&notes, text).unwrap();
-    let error = moves::apply(&plan, &world.journal).unwrap_err();
+    let error = moves::apply(&plan, &world.request(), &world.journal).unwrap_err();
     assert!(matches!(error, MoveError::Changed(_)), "{error}");
     assert!(world.from.exists());
 }
@@ -300,7 +302,7 @@ fn rollback_stops_at_a_newer_edit_and_resumes() {
     let world = world();
     let before = snapshot(&world.base);
     let plan = moves::plan(&world.request()).unwrap();
-    let journal = moves::apply(&plan, &world.journal).unwrap();
+    let journal = moves::apply(&plan, &world.request(), &world.journal).unwrap();
     let notes = world.root.join("personal/other/notes.md");
     let after = std::fs::read_to_string(&notes).unwrap();
     std::fs::write(&notes, format!("{after}newer\n")).unwrap();
@@ -331,7 +333,7 @@ fn blockers_stop_apply() {
             .any(|blocker| blocker.contains("already exists"))
     );
     assert!(matches!(
-        moves::apply(&plan, &world.journal),
+        moves::apply(&plan, &world.request(), &world.journal),
         Err(MoveError::Blocked(_))
     ));
     assert!(world.from.exists());

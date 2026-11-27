@@ -58,6 +58,7 @@ pub enum Kind {
     Text,
     History,
     Inside,
+    Unsupported,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -152,6 +153,8 @@ pub fn find(search: &Search) -> Report {
     }
     collected.files.sort();
     collected.files.dedup();
+    collected.skipped_large.sort();
+    collected.skipped_large.dedup();
 
     let matcher = Matcher::new(&target, search);
     let mut references = scan_files(
@@ -215,6 +218,29 @@ pub fn find_outgoing(project: &Path) -> Report {
         |file, bytes| outgoing_in_file(&project, file, bytes),
     );
     let mut references = references;
+    for link in &collected.symlinks {
+        let Ok(destination) = std::fs::read_link(link) else {
+            continue;
+        };
+        if destination.is_absolute() {
+            continue;
+        }
+        let base = link.parent().unwrap_or(Path::new("/"));
+        let resolved = normalize(&base.join(&destination));
+        if resolved.starts_with(&project) {
+            continue;
+        }
+        references.push(Reference {
+            file: link.clone(),
+            line: 0,
+            column: 0,
+            matched: destination.to_string_lossy().into_owned(),
+            resolves_to: resolved,
+            form: Form::Symlink,
+            kind: Kind::Inside,
+            excerpt: format!("symlink -> {}", destination.to_string_lossy()),
+        });
+    }
     sort(&mut references);
     let mut all_unreadable = collected.unreadable;
     all_unreadable.extend(unreadable);
@@ -292,10 +318,15 @@ fn collect(path: &Path, collected: &mut Collected, is_root: bool) {
         }
     };
     if metadata.is_file() {
-        if metadata.len() > MAX_FILE_SIZE {
-            collected.skipped_large.push(path.to_owned());
+        let file = if link.file_type().is_symlink() {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
         } else {
-            collected.files.push(path.to_owned());
+            path.to_owned()
+        };
+        if metadata.len() > MAX_FILE_SIZE {
+            collected.skipped_large.push(file);
+        } else {
+            collected.files.push(file);
         }
         return;
     }
@@ -398,7 +429,25 @@ impl Matcher {
     }
 
     fn scan_file(&self, file: &Path, bytes: &[u8]) -> Vec<Reference> {
-        if self.name.is_empty() || bytes.iter().take(8192).any(|&byte| byte == 0) {
+        if self.name.is_empty() {
+            return Vec::new();
+        }
+        if let Some(text) = decode_utf16(bytes) {
+            if text.contains(self.name.as_str()) {
+                return vec![Reference {
+                    file: file.to_owned(),
+                    line: 0,
+                    column: 0,
+                    matched: String::new(),
+                    resolves_to: self.target.clone(),
+                    form: Form::Absolute,
+                    kind: Kind::Unsupported,
+                    excerpt: "UTF-16 file mentions the project".into(),
+                }];
+            }
+            return Vec::new();
+        }
+        if bytes.iter().take(8192).any(|&byte| byte == 0) {
             return Vec::new();
         }
         let text = String::from_utf8_lossy(bytes);
@@ -406,10 +455,10 @@ impl Matcher {
         if !mentions(&text) {
             return Vec::new();
         }
-        let kind = if self.inside(file) {
-            Kind::Inside
-        } else if is_history(file) {
+        let kind = if is_history(file) {
             Kind::History
+        } else if self.inside(file) {
+            Kind::Inside
         } else {
             Kind::Text
         };
@@ -442,6 +491,23 @@ impl Matcher {
         let overlaps = |found: &[(usize, usize, PathBuf, Form)], start: usize, end: usize| {
             found.iter().any(|&(s, e, _, _)| start < e && s < end)
         };
+        for (offset, _) in line.match_indices("file://") {
+            let after = offset + "file://".len();
+            let end = runs.end(line, after);
+            let raw = &line[after..end];
+            let Some(decoded) = percent_decode(raw) else {
+                continue;
+            };
+            let decoded = PathBuf::from(decoded);
+            let resolved = normalize(&decoded);
+            let inside = self
+                .absolutes
+                .iter()
+                .any(|(_, written)| resolved.starts_with(written));
+            if inside && !overlaps(&found, offset, end) {
+                found.push((offset, end, self.canonical(&resolved), Form::FileUrl));
+            }
+        }
         for (literal, written) in &self.absolutes {
             for (start, _) in line.match_indices(literal.as_str()) {
                 let run_start = runs.start(start);
@@ -484,26 +550,6 @@ impl Matcher {
                 }
             }
         }
-        for (offset, _) in line.match_indices("file://") {
-            let after = offset + "file://".len();
-            let end = runs.end(line, after);
-            let raw = &line[after..end];
-            if !raw.contains('%') {
-                continue;
-            }
-            let Some(decoded) = percent_decode(raw) else {
-                continue;
-            };
-            let decoded = PathBuf::from(decoded);
-            let resolved = normalize(&decoded);
-            let inside = self
-                .absolutes
-                .iter()
-                .any(|(_, written)| resolved.starts_with(written));
-            if inside && !overlaps(&found, offset, end) {
-                found.push((offset, end, self.canonical(&resolved), Form::FileUrl));
-            }
-        }
         for (name_start, _) in line.match_indices(self.name.as_str()) {
             let after = name_start + self.name.len();
             if continues_name(&line[after..]) {
@@ -533,7 +579,8 @@ impl Matcher {
                 let candidate_start = start + trim_start;
                 let candidate_end = candidate_start + candidate.len();
                 let resolved = normalize(&base.join(candidate));
-                if self.inside(&resolved) {
+                if self.inside(&resolved) && lexical_matches_filesystem(base, candidate, &resolved)
+                {
                     found.push((candidate_start, candidate_end, resolved, Form::Relative));
                     break;
                 }
@@ -657,7 +704,7 @@ fn outgoing_in_file(project: &Path, file: &Path, bytes: &[u8]) -> Vec<Reference>
                 continue;
             }
             for (trim_start, candidate) in candidates(&line[start..end]) {
-                if !candidate.starts_with("../") {
+                if !candidate.trim_start_matches("./").starts_with("../") {
                     continue;
                 }
                 let resolved = normalize(&base.join(candidate));
@@ -740,6 +787,40 @@ fn continues_name(rest: &str) -> bool {
     }
 }
 
+fn lexical_matches_filesystem(base: &Path, candidate: &str, lexical: &Path) -> bool {
+    if !candidate.contains("..") {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(base.join(candidate)),
+        std::fs::canonicalize(lexical),
+    ) {
+        (Ok(real), Ok(expected)) => real == expected,
+        _ => true,
+    }
+}
+
+fn decode_utf16(bytes: &[u8]) -> Option<String> {
+    let little = match bytes {
+        [0xFF, 0xFE, ..] => true,
+        [0xFE, 0xFF, ..] => false,
+        _ => return None,
+    };
+    let units: Vec<u16> = bytes[2..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if little {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
 pub fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -764,6 +845,22 @@ pub fn percent_encode_path(path: &str) -> String {
             encoded.push(char::from(byte));
         } else {
             encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+pub fn percent_encode_unsafe(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for character in path.chars() {
+        match character {
+            ' ' | '%' | '#' | '?' | '"' | '<' | '>' | '`' => {
+                let mut buffer = [0; 4];
+                for byte in character.encode_utf8(&mut buffer).bytes() {
+                    encoded.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            other => encoded.push(other),
         }
     }
     encoded
@@ -858,7 +955,10 @@ mod tests {
                 ("$HOME/Projects/personal/tool".into(), Form::Home),
                 ("${HOME}/Projects/personal/tool".into(), Form::Home),
                 ("%h/Projects/personal/tool".into(), Form::Home),
-                ("/home/user/Projects/personal/tool/x".into(), Form::Absolute),
+                (
+                    "file:///home/user/Projects/personal/tool/x".into(),
+                    Form::FileUrl
+                ),
                 ("personal/tool".into(), Form::RootRelative),
             ]
         );

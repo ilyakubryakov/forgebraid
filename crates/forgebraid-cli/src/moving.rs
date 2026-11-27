@@ -17,6 +17,9 @@ pub enum MoveAction {
         /// Where to write the plan file (default: the journal folder)
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
+        /// Replace an existing file at --out
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -52,8 +55,15 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
             to,
             root,
             out,
+            force,
             json,
         } => {
+            if let Some(path) = &out
+                && path.symlink_metadata().is_ok()
+                && !force
+            {
+                bail!("{} exists; pass --force to replace it", path.display());
+            }
             let request = request(config, from, to, root);
             let plan = moves::plan(&request)?;
             let path = match out {
@@ -81,8 +91,7 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
         } => {
             let plan = moves::read_plan(&plan)?;
             let request = request(config, plan.from.clone(), plan.to.clone(), root);
-            moves::check_against_fresh_plan(&plan, &request)?;
-            let journal = moves::apply(&plan, &journal_root(journal)?)?;
+            let journal = moves::apply(&plan, &request, &journal_root(journal)?)?;
             println!(
                 "moved {} -> {}; journal {}",
                 plan.from.display(),

@@ -191,6 +191,7 @@ fn main() -> Result<()> {
                         references::Kind::History => " [history]",
                         references::Kind::Inside => " [inside]",
                         references::Kind::Text => "",
+                        references::Kind::Unsupported => " [unsupported encoding]",
                     };
                     let tag = if reference.form == references::Form::RootRelative {
                         format!("{tag} [possible]")
