@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -11,6 +10,7 @@ use super::{AgentHomes, Live, Session, attribute, time};
 use crate::agents::Agent;
 
 pub const HEAD_CAP: u64 = 256 * 1024;
+pub const COMPRESSED_CAP: u64 = HEAD_CAP + 64 * 1024;
 const INDEX_CAP: u64 = 32 * 1024 * 1024;
 const CONFIG_CAP: u64 = 4 * 1024 * 1024;
 const PROMPT_CHARS: usize = 200;
@@ -35,11 +35,18 @@ pub enum Source {
 }
 
 pub fn open_rollout(path: &Path) -> io::Result<Box<dyn Read>> {
-    let file = File::open(path)?;
-    if path.extension().is_some_and(|ext| ext == "zst") {
-        Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
+    let file = read::open(path)?;
+    let compressed = path.extension().is_some_and(|ext| ext == "zst");
+    rollout_reader(file, compressed)
+}
+
+pub fn rollout_reader<R: Read + 'static>(reader: R, compressed: bool) -> io::Result<Box<dyn Read>> {
+    if compressed {
+        Ok(Box::new(zstd::stream::read::Decoder::new(
+            reader.take(COMPRESSED_CAP),
+        )?))
     } else {
-        Ok(Box::new(file))
+        Ok(Box::new(reader))
     }
 }
 
@@ -47,7 +54,7 @@ pub fn parse_rollout<R: Read>(reader: R, wanted: impl Fn(&Path) -> bool) -> Opti
     let mut rollout: Option<Rollout> = None;
     let mut fallback_prompt: Option<String> = None;
     let mut first = true;
-    read::for_each_line(reader, HEAD_CAP, |line| {
+    let _ = read::for_each_line(reader, HEAD_CAP, |line| {
         if std::mem::take(&mut first) {
             rollout = meta(&line).filter(|meta| wanted(&meta.cwd));
             return rollout.is_some();
@@ -77,8 +84,7 @@ pub fn parse_rollout<R: Read>(reader: R, wanted: impl Fn(&Path) -> bool) -> Opti
             _ => {}
         }
         true
-    })
-    .ok()?;
+    });
     let mut rollout = rollout?;
     if rollout.first_prompt.is_none() {
         rollout.first_prompt = fallback_prompt;
@@ -234,7 +240,7 @@ fn lock_holder(homes: &AgentHomes, procs: &ProcTable, id: &str) -> Option<Live> 
         .codex
         .join("thread-writer-locks")
         .join(format!("{id}.lock"));
-    procs.lock_holder(&lock).map(|pid| Live {
+    procs.lock_holder(&lock, Agent::Codex).map(|pid| Live {
         pid,
         status: None,
         tmux: None,
@@ -243,17 +249,36 @@ fn lock_holder(homes: &AgentHomes, procs: &ProcTable, id: &str) -> Option<Live> 
 }
 
 fn group_subagents(sessions: Vec<Session>) -> Vec<Session> {
-    let (children, mut top): (Vec<Session>, Vec<Session>) = sessions
+    let parents: HashMap<&str, &str> = sessions
+        .iter()
+        .filter_map(|session| Some((session.id.as_str(), session.parent.as_deref()?)))
+        .collect();
+    let known: HashSet<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
+    let root = |id: &str| -> String {
+        let mut seen = HashSet::from([id]);
+        let mut current = id;
+        while let Some(&parent) = parents
+            .get(current)
+            .filter(|parent| known.contains(*parent))
+        {
+            if !seen.insert(parent) {
+                return id.to_owned();
+            }
+            current = parent;
+        }
+        current.to_owned()
+    };
+    let roots: Vec<String> = sessions.iter().map(|session| root(&session.id)).collect();
+    let (children, mut top): (Vec<_>, Vec<_>) = sessions
         .into_iter()
-        .partition(|session| session.parent.is_some());
-    for child in children {
-        let parent = child.parent.as_deref().unwrap_or_default();
-        match top.iter_mut().find(|session| session.id == parent) {
-            Some(parent) => parent.subagents.push(child.id),
-            None => top.push(child),
+        .zip(roots)
+        .partition(|(session, root)| *root != session.id);
+    for (child, root) in children {
+        if let Some((parent, _)) = top.iter_mut().find(|(session, _)| session.id == root) {
+            parent.subagents.push(child.id);
         }
     }
-    top
+    top.into_iter().map(|(session, _)| session).collect()
 }
 
 pub fn trust_level(homes: &AgentHomes, project: &Path) -> Option<String> {
@@ -275,6 +300,70 @@ mod tests {
     fn rejects_rollouts_without_meta_first() {
         let text = "{\"type\":\"event_msg\",\"payload\":{}}\n";
         assert!(parse_rollout(text.as_bytes(), |_| true).is_none());
+    }
+
+    struct Counting<R> {
+        inner: R,
+        read: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl<R: Read> Read for Counting<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.inner.read(buf)?;
+            self.read.set(self.read.get() + count as u64);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn compressed_bytes_are_capped_past_a_huge_skippable_frame() {
+        let size: u32 = 512 * 1024 * 1024;
+        let mut header = 0x184D_2A50u32.to_le_bytes().to_vec();
+        header.extend_from_slice(&size.to_le_bytes());
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let source = Counting {
+            inner: io::Cursor::new(header).chain(io::repeat(0).take(u64::from(size))),
+            read: read.clone(),
+        };
+        let reader = rollout_reader(source, true).unwrap();
+        assert!(parse_rollout(reader, |_| true).is_none());
+        assert!(read.get() <= COMPRESSED_CAP, "{}", read.get());
+    }
+
+    fn session(id: &str, parent: Option<&str>) -> Session {
+        let mut session = Session::new(Agent::Codex, id.into(), crate::hub::Attribution::Exact);
+        session.parent = parent.map(str::to_owned);
+        session
+    }
+
+    #[test]
+    fn nested_subagents_group_under_the_root() {
+        let grouped = group_subagents(vec![
+            session("c", Some("b")),
+            session("b", Some("a")),
+            session("a", None),
+            session("orphan", Some("missing")),
+            session("x", Some("y")),
+            session("y", Some("x")),
+        ]);
+        let shape: Vec<(&str, Vec<&str>)> = grouped
+            .iter()
+            .map(|s| {
+                (
+                    s.id.as_str(),
+                    s.subagents.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("a", vec!["c", "b"]),
+                ("orphan", vec![]),
+                ("x", vec![]),
+                ("y", vec![]),
+            ]
+        );
     }
 
     #[test]

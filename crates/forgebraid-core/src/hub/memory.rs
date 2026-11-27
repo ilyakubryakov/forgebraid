@@ -56,6 +56,8 @@ pub struct MemoryReport {
     pub dir: PathBuf,
     pub exists: bool,
     pub location: Location,
+    #[serde(serialize_with = "lossy::paths")]
+    pub shared_with: Vec<PathBuf>,
     pub index: Vec<IndexEntry>,
     pub files: Vec<MemoryFile>,
     pub problems: Vec<Problem>,
@@ -67,6 +69,7 @@ pub fn report(homes: &AgentHomes, project: &Path) -> MemoryReport {
         project: project.to_owned(),
         exists: dir.is_dir(),
         location: location(homes, project),
+        shared_with: claude::folder_shared_with(homes, project),
         dir,
         index: Vec::new(),
         files: Vec::new(),

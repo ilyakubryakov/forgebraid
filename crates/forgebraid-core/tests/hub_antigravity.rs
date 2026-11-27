@@ -134,12 +134,76 @@ fn live_wal_database_is_read_through_a_copy() {
     assert!(Path::new(&wal).exists());
 
     let before = snapshot(&homes.antigravity());
-    let summaries = antigravity::read_summaries(&db_path).unwrap();
+    let summaries = antigravity::read_summaries(&homes).unwrap();
     assert_eq!(before, snapshot(&homes.antigravity()));
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].title.as_deref(), Some("Only in WAL"));
     assert_eq!(summaries[0].workspaces, [project]);
     drop(writer);
+}
+
+#[test]
+fn wal_mode_database_without_sidecars_is_never_opened_in_place() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let project = fake.project("app");
+    let db_path = homes.antigravity().join("conversation_summaries.db");
+    let writer = create_db(&db_path);
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    insert(&writer, "wal-2", Some("Checkpointed"), &[uri(&project)]);
+    drop(writer);
+    let names = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&homes.antigravity()), ["conversation_summaries.db"]);
+    let header = std::fs::read(&db_path).unwrap();
+    assert_eq!((header[18], header[19]), (2, 2), "database is in WAL mode");
+
+    let before = snapshot(&homes.antigravity());
+    let report = hub::sessions(&homes, &project, &ProcTable::default(), &agy_only());
+    assert_eq!(report.sessions[0].title.as_deref(), Some("Checkpointed"));
+    assert_eq!(names(&homes.antigravity()), ["conversation_summaries.db"]);
+    assert_eq!(before, snapshot(&homes.antigravity()));
+}
+
+#[test]
+fn lock_holders_must_be_the_same_agent_process() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let project = fake.project("app");
+    let connection = create_db(&homes.antigravity().join("conversation_summaries.db"));
+    for id in ["by-shell", "reused", "real"] {
+        insert(&connection, id, Some(id), &[uri(&project)]);
+    }
+    drop(connection);
+    fake.process(500, &["bash"], &project, 1);
+    fake.hold_lock(500, &homes.antigravity().join("presence/by-shell.lock"));
+    fake.process(501, &["agy"], &project, 10);
+    fake.hold_lock(501, &homes.antigravity().join("presence/reused.lock"));
+    fake.process(502, &["agy"], &project, 20);
+    fake.hold_lock(502, &homes.antigravity().join("presence/real.lock"));
+
+    let procs = ProcTable::read(&fake.proc_root());
+    fake.restart(501, &["agy"], &project, 99);
+    let report = hub::sessions(&homes, &project, &procs, &agy_only());
+    let live = |id: &str| {
+        report
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .unwrap()
+            .live
+            .as_ref()
+            .map(|live| live.pid)
+    };
+    assert_eq!(live("by-shell"), None);
+    assert_eq!(live("reused"), None);
+    assert_eq!(live("real"), Some(502));
 }
 
 #[test]

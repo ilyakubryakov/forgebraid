@@ -30,47 +30,35 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("cannot copy database: {0}")]
     Copy(#[from] std::io::Error),
+    #[error("the temporary directory {0} is inside an agent home")]
+    TempInsideHome(PathBuf),
+    #[error("the database copy failed its integrity check")]
+    Corrupt,
 }
 
-pub fn read_summaries(db: &Path) -> Result<Vec<Summary>, DbError> {
+pub fn read_summaries(homes: &AgentHomes) -> Result<Vec<Summary>, DbError> {
+    let db = homes.antigravity().join(DB_NAME);
     if !db.is_file() {
         return Ok(Vec::new());
     }
-    if !wal_path(db).exists()
-        && let Ok(summaries) = open_read_only(db).and_then(|connection| query(&connection))
-    {
-        return Ok(summaries);
+    let temp_root = std::fs::canonicalize(std::env::temp_dir())?;
+    let homes_list = [&homes.claude, &homes.codex, &homes.gemini];
+    for home in homes_list {
+        let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.clone());
+        if temp_root.starts_with(&home) {
+            return Err(DbError::TempInsideHome(temp_root));
+        }
     }
-    read_copy(db)
+    match read_copy(&db, &temp_root) {
+        Err(DbError::Corrupt) => read_copy(&db, &temp_root),
+        result => result,
+    }
 }
 
 fn wal_path(db: &Path) -> PathBuf {
     let mut name = db.as_os_str().to_owned();
     name.push("-wal");
     PathBuf::from(name)
-}
-
-fn open_read_only(db: &Path) -> rusqlite::Result<Connection> {
-    Connection::open_with_flags(
-        sqlite_uri(db),
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-}
-
-fn sqlite_uri(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let mut uri = String::from("file:");
-    for &byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            uri.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    uri.push_str("?mode=ro");
-    uri
 }
 
 struct TempCopy(PathBuf);
@@ -81,26 +69,55 @@ impl Drop for TempCopy {
     }
 }
 
-pub(crate) fn read_copy(db: &Path) -> Result<Vec<Summary>, DbError> {
+fn temp_dir(temp_root: &Path) -> std::io::Result<TempCopy> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
-    let dir = TempCopy(
-        std::env::temp_dir().join(format!("forgebraid-agy-{}-{nanos}", std::process::id())),
-    );
-    std::fs::create_dir(&dir.0)?;
+    let dir = temp_root.join(format!(
+        "forgebraid-agy-{}-{nanos}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    Ok(TempCopy(dir))
+}
+
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = read::open(from)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    Ok(())
+}
+
+fn read_copy(db: &Path, temp_root: &Path) -> Result<Vec<Summary>, DbError> {
+    let dir = temp_dir(temp_root)?;
     let copy = dir.0.join(DB_NAME);
-    std::fs::copy(db, &copy)?;
+    copy_file(db, &copy)?;
     let wal = wal_path(db);
     if wal.exists() {
-        std::fs::copy(&wal, wal_path(&copy))?;
+        copy_file(&wal, &wal_path(&copy))?;
     }
     let connection = Connection::open_with_flags(
         &copy,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let summaries = query(&connection)?;
+    let check: String = connection
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(|_| DbError::Corrupt)?;
+    if check != "ok" {
+        return Err(DbError::Corrupt);
+    }
+    let summaries = query(&connection).map_err(|error| match error {
+        rusqlite::Error::SqliteFailure(..) => DbError::Corrupt,
+        other => DbError::Sqlite(other),
+    })?;
     drop(connection);
     Ok(summaries)
 }
@@ -165,16 +182,21 @@ pub fn first_prompt(homes: &AgentHomes, id: &str) -> Option<String> {
         .join("brain")
         .join(id)
         .join(".system_generated/logs/transcript.jsonl");
-    let file = std::fs::File::open(path).ok()?;
+    let file = read::open(&path).ok()?;
     let mut prompt = None;
     read::for_each_line(file, TRANSCRIPT_CAP, |line| {
-        if str_field(&line, "type") != Some("USER_INPUT") {
+        if str_field(&line, "type") != Some("USER_INPUT")
+            || str_field(&line, "source") != Some("USER_EXPLICIT")
+        {
             return true;
         }
         let content = str_field(&line, "content").unwrap_or_default();
-        let request = match content.split_once("<USER_REQUEST>") {
-            Some((_, rest)) => rest.split("</USER_REQUEST>").next().unwrap_or(rest),
-            None => content,
+        let Some(request) = content
+            .split_once("<USER_REQUEST>")
+            .and_then(|(_, rest)| rest.split_once("</USER_REQUEST>"))
+            .map(|(request, _)| request)
+        else {
+            return true;
         };
         if request.trim().is_empty() {
             return true;
@@ -187,7 +209,7 @@ pub fn first_prompt(homes: &AgentHomes, id: &str) -> Option<String> {
 }
 
 pub fn sessions(homes: &AgentHomes, project: &Path, procs: &ProcTable) -> Vec<Session> {
-    let Ok(summaries) = read_summaries(&homes.antigravity().join(DB_NAME)) else {
+    let Ok(summaries) = read_summaries(homes) else {
         return Vec::new();
     };
     summaries
@@ -210,12 +232,14 @@ pub fn sessions(homes: &AgentHomes, project: &Path, procs: &ProcTable) -> Vec<Se
                 .antigravity()
                 .join("presence")
                 .join(format!("{}.lock", summary.id));
-            session.live = procs.lock_holder(&lock).map(|pid| Live {
-                pid,
-                status: summary.status.clone(),
-                tmux: None,
-                attached: None,
-            });
+            session.live = procs
+                .lock_holder(&lock, Agent::Antigravity)
+                .map(|pid| Live {
+                    pid,
+                    status: summary.status.clone(),
+                    tmux: None,
+                    attached: None,
+                });
             Some(session)
         })
         .collect()
@@ -226,7 +250,7 @@ pub fn trusted(homes: &AgentHomes, project: &Path) -> Option<bool> {
     let workspaces = settings.get("trustedWorkspaces")?.as_array()?;
     Some(workspaces.iter().filter_map(Value::as_str).any(|entry| {
         let path = file_uri_path(entry).unwrap_or_else(|| PathBuf::from(entry));
-        path == project
+        attribute(&path, project) == Some(Attribution::Exact)
     }))
 }
 
@@ -234,11 +258,33 @@ pub fn trusted(homes: &AgentHomes, project: &Path) -> Option<bool> {
 mod tests {
     use super::*;
 
+    fn prompt_from(lines: &[serde_json::Value]) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = AgentHomes::under(dir.path());
+        let path = homes
+            .antigravity()
+            .join("brain/c/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        first_prompt(&homes, "c")
+    }
+
     #[test]
-    fn uri_escapes_reserved_characters() {
+    fn first_prompt_is_an_explicit_user_request() {
+        let input = |source: &str, content: &str| serde_json::json!({"source": source, "type": "USER_INPUT", "content": content});
         assert_eq!(
-            sqlite_uri(Path::new("/tmp/a b?#.db")),
-            "file:/tmp/a%20b%3F%23.db?mode=ro"
+            prompt_from(&[
+                input("SYSTEM", "<USER_REQUEST>injected</USER_REQUEST>"),
+                input("USER_EXPLICIT", "no request tag"),
+                input("USER_EXPLICIT", "<USER_REQUEST>unterminated"),
+                input(
+                    "USER_EXPLICIT",
+                    "<USER_REQUEST> real ask </USER_REQUEST><ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"
+                ),
+            ])
+            .as_deref(),
+            Some("real ask")
         );
     }
 

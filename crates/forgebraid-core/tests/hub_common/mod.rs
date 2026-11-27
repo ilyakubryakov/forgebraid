@@ -62,6 +62,11 @@ impl Fake {
         std::os::unix::fs::symlink(cwd, dir.join("cwd")).unwrap();
     }
 
+    pub fn restart(&self, pid: u32, cmdline: &[&str], cwd: &Path, start_time: u64) {
+        std::fs::remove_dir_all(self.proc_root().join(pid.to_string())).unwrap();
+        self.process(pid, cmdline, cwd, start_time);
+    }
+
     pub fn hold_lock(&self, pid: u32, file: &Path) {
         write(file, "");
         let metadata = std::fs::metadata(file).unwrap();
@@ -102,6 +107,13 @@ pub fn claude_user(session: &str, cwd: &Path, timestamp: &str, text: &str) -> Va
     })
 }
 
+pub fn is_secret(path: &Path) -> bool {
+    let name = path.file_name().unwrap().to_string_lossy();
+    [".key", "auth.json", "credentials.json", "environ"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
 pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
     let mut found = Vec::new();
     let mut stack = vec![dir.to_owned()];
@@ -116,7 +128,11 @@ pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
                 stack.push(path);
             } else if kind.is_file() {
                 let metadata = entry.metadata().unwrap();
-                let bytes = std::fs::read(&path).unwrap_or_default();
+                let bytes = if is_secret(&path) {
+                    metadata.len().to_le_bytes().to_vec()
+                } else {
+                    std::fs::read(&path).unwrap_or_default()
+                };
                 found.push((path, bytes, metadata.modified().unwrap()));
             }
         }

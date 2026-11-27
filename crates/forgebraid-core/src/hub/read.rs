@@ -1,12 +1,56 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+const SECRET_SUFFIXES: &[&str] = &[".key", "auth.json", "credentials.json", "environ"];
+
+pub fn is_secret(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    path.file_name().is_some_and(|name| {
+        let name = name.as_bytes();
+        SECRET_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix.as_bytes()))
+    })
+}
+
+pub fn openable(path: &Path) -> Option<PathBuf> {
+    if is_secret(path) {
+        return None;
+    }
+    let real = std::fs::canonicalize(path).ok()?;
+    if is_secret(&real) || real.starts_with("/proc") {
+        return None;
+    }
+    Some(real)
+}
+
+pub fn open(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "refused to read this file");
+    let real = openable(path).ok_or_else(refused)?;
+    if !std::fs::symlink_metadata(&real)?.is_file() {
+        return Err(refused());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&real)?;
+    if !file.metadata()?.is_file() {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
 pub fn capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    capped_from(open(path)?, cap)
+}
+
+pub fn capped_from<R: Read>(reader: R, cap: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?.take(cap).read_to_end(&mut bytes)?;
+    reader.take(cap).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -144,6 +188,23 @@ mod tests {
         bytes.extend_from_slice(b"y\"}\n");
         let values: Vec<Value> = json_lines(&bytes).collect();
         assert_eq!(values[0]["a"], "x\u{fffd}y");
+    }
+
+    #[test]
+    fn secrets_are_refused_by_name_and_by_link_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for name in ["auth.json", "a.credentials.json", "1.abc.key", "environ"] {
+            std::fs::write(root.join(name), "secret").unwrap();
+            assert!(open(&root.join(name)).is_err(), "{name}");
+            let link = root.join(format!("{name}.md"));
+            std::os::unix::fs::symlink(root.join(name), &link).unwrap();
+            assert!(capped_text(&link, 100).is_none(), "{name}");
+        }
+        std::fs::write(root.join("plain.md"), "fine").unwrap();
+        assert_eq!(capped_text(&root.join("plain.md"), 100).unwrap(), "fine");
+        assert!(openable(Path::new("/proc/self/status")).is_none());
+        assert!(open(&root).is_err());
     }
 
     #[test]

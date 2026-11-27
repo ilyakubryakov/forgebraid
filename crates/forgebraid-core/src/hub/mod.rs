@@ -24,6 +24,7 @@ pub enum Attribution {
     Exact,
     Subdir,
     SlugOnly,
+    Shared,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -52,6 +53,7 @@ pub struct Session {
     pub parent: Option<String>,
     pub subagents: Vec<String>,
     pub live: Option<Live>,
+    pub live_unverified: bool,
 }
 
 impl Session {
@@ -71,6 +73,7 @@ impl Session {
             parent: None,
             subagents: Vec::new(),
             live: None,
+            live_unverified: false,
         }
     }
 }
@@ -146,7 +149,11 @@ pub fn sessions(
         registry = claude::live_registry(homes, procs);
         for session in &mut report.sessions {
             if let Some(entry) = registry.iter().find(|entry| entry.session_id == session.id) {
-                session.live = Some(entry.live());
+                if entry.verified {
+                    session.live = Some(entry.live());
+                } else {
+                    session.live_unverified = true;
+                }
             }
         }
     }
@@ -190,10 +197,12 @@ fn live_processes(
             process
                 .cwd
                 .as_deref()
-                .is_some_and(|cwd| cwd.starts_with(project))
+                .is_some_and(|cwd| attribute(cwd, project).is_some())
         })
         .map(|process| {
-            let entry = registry.iter().find(|entry| entry.pid == process.pid);
+            let entry = registry
+                .iter()
+                .find(|entry| entry.pid == process.pid && entry.verified);
             let session = sessions.iter().find(|session| {
                 session.agent == process.agent
                     && session
@@ -217,13 +226,31 @@ fn live_processes(
 }
 
 fn attribute(cwd: &Path, project: &Path) -> Option<Attribution> {
+    let (cwd, project) = (normalize(cwd)?, normalize(project)?);
     if cwd == project {
         Some(Attribution::Exact)
-    } else if cwd.starts_with(project) {
+    } else if cwd.starts_with(&project) {
         Some(Attribution::Subdir)
     } else {
         None
     }
+}
+
+fn normalize(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => normal.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            Component::Normal(part) => normal.push(part),
+            Component::Prefix(_) => return None,
+        }
+    }
+    path.has_root().then_some(normal)
 }
 
 fn file_uri_path(uri: &str) -> Option<PathBuf> {
@@ -290,5 +317,13 @@ mod tests {
             Some(Attribution::Subdir)
         );
         assert_eq!(attribute(Path::new("/p/app2"), project), None);
+        assert_eq!(attribute(Path::new("/p/app/../other"), project), None);
+        assert_eq!(
+            attribute(Path::new("/p/./app/sub/.."), project),
+            Some(Attribution::Exact)
+        );
+        assert_eq!(attribute(Path::new("p/app"), project), None);
+        let escaped = file_uri_path("file:///p/app/../other").unwrap();
+        assert_eq!(attribute(&escaped, project), None);
     }
 }
