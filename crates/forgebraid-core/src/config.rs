@@ -12,6 +12,7 @@ pub struct Config {
     pub personal_remotes: Vec<String>,
     pub reference_roots: Option<Vec<PathBuf>>,
     pub source_dir: Option<PathBuf>,
+    pub upstream_remote: Option<String>,
     pub tmux_socket: Option<String>,
     pub launch_via_shell: Option<bool>,
     pub terminal: Option<Vec<String>>,

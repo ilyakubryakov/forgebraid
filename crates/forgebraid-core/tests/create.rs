@@ -37,7 +37,89 @@ fn request(root: &Path, relative: &str, source: Source) -> NewProject {
         source,
         agents: vec![Agent::ClaudeCode, Agent::Codex],
         remote: None,
+        claude_home: None,
     }
+}
+
+fn memory_dir(claude_home: &Path, project: &Path) -> std::path::PathBuf {
+    claude_home
+        .join("projects")
+        .join(forgebraid_core::hub::claude::slug(project))
+        .join("memory")
+}
+
+#[test]
+fn creates_the_claude_memory_folder_under_the_given_home() {
+    let base = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(base.path()).unwrap();
+    let projects = base.join("projects");
+    let claude_home = base.join("home/.claude");
+    let mut new = request(&projects, "group/tool", Source::Empty);
+    new.claude_home = Some(claude_home.clone());
+    let created = create::create(&new).unwrap();
+    let memory = memory_dir(&claude_home, &projects.join("group/tool"));
+    assert_eq!(created.agent_data, [memory.join("MEMORY.md")]);
+    assert_eq!(
+        std::fs::read_to_string(memory.join("MEMORY.md")).unwrap(),
+        "# Memory\n"
+    );
+
+    let mut codex_only = request(&projects, "group/other", Source::Empty);
+    codex_only.agents = vec![Agent::Codex];
+    codex_only.claude_home = Some(claude_home.clone());
+    assert!(create::create(&codex_only).unwrap().agent_data.is_empty());
+    assert!(!memory_dir(&claude_home, &projects.join("group/other")).exists());
+}
+
+#[test]
+fn keeps_an_existing_memory_folder() {
+    let base = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(base.path()).unwrap();
+    let projects = base.join("projects");
+    let claude_home = base.join("claude");
+    let memory = memory_dir(&claude_home, &projects.join("tool"));
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("MEMORY.md"), "- [Old](old.md)\n").unwrap();
+    let mut new = request(&projects, "tool", Source::Empty);
+    new.claude_home = Some(claude_home);
+    let created = create::create(&new).unwrap();
+    assert!(created.agent_data.is_empty());
+    assert!(created.kept.contains(&memory));
+    assert_eq!(
+        std::fs::read_to_string(memory.join("MEMORY.md")).unwrap(),
+        "- [Old](old.md)\n"
+    );
+}
+
+#[test]
+fn dry_run_lists_everything_and_creates_nothing() {
+    let base = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(base.path()).unwrap();
+    let projects = base.join("projects");
+    let claude_home = base.join("claude");
+    let mut new = request(&projects, "group/tool", Source::Init);
+    new.claude_home = Some(claude_home.clone());
+    new.remote = Some("git@git.example.org:alice/tool.git".into());
+    let plan = create::plan(&new).unwrap();
+    let path = projects.join("group/tool");
+    let memory = memory_dir(&claude_home, &path);
+    assert_eq!(plan.path, path);
+    assert_eq!(plan.git.len(), 2);
+    assert!(plan.folders.contains(&projects));
+    assert!(plan.folders.contains(&path));
+    assert!(plan.folders.contains(&memory));
+    for file in ["AGENTS.md", "CLAUDE.md", ".gitignore"] {
+        assert!(plan.files.contains(&path.join(file)), "{file}");
+    }
+    assert!(plan.files.contains(&memory.join("MEMORY.md")));
+    assert!(!projects.exists());
+    assert!(!claude_home.exists());
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+
+    assert!(matches!(
+        create::plan(&request(&projects, "../escape", Source::Empty)),
+        Err(CreateError::BadPath(_))
+    ));
 }
 
 #[test]

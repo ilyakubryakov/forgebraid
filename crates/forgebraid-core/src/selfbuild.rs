@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,6 +10,10 @@ use crate::lossy;
 pub const BINARIES: &[&str] = &["fbraid", "forgebraid"];
 const BUILD_TIMEOUT: Duration = Duration::from_secs(3600);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
+const PENDING_NAME: &str = "pending";
+pub const RESTART_GRACE: Duration = Duration::from_secs(600);
+pub const RUSTUP_URL: &str = "https://rustup.rs";
 
 #[derive(Debug, Clone)]
 pub struct Builder {
@@ -37,13 +42,52 @@ pub struct Status {
     pub previous: Option<PathBuf>,
     #[serde(serialize_with = "lossy::paths")]
     pub builds: Vec<PathBuf>,
+    pub pending: Option<Pending>,
     pub toolchain: Toolchain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pending {
+    pub id: String,
+    #[serde(serialize_with = "lossy::path")]
+    pub dir: PathBuf,
+    pub switched_at_ms: u64,
+}
+
+impl Pending {
+    pub fn age(&self) -> Duration {
+        Duration::from_millis(now_ms().saturating_sub(self.switched_at_ms))
+    }
 }
 
 #[derive(Debug, Serialize)]
 pub struct Toolchain {
     pub cargo: Option<String>,
     pub rustc: Option<String>,
+}
+
+impl Toolchain {
+    pub fn missing(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.cargo.is_none() {
+            missing.push("cargo");
+        }
+        if self.rustc.is_none() {
+            missing.push("rustc");
+        }
+        missing
+    }
+
+    pub fn hint(&self) -> Option<String> {
+        let missing = self.missing();
+        (!missing.is_empty()).then(|| {
+            format!(
+                "{} not found: rebuilding the app needs the Rust toolchain; \
+                 install it from {RUSTUP_URL}, then open a new terminal",
+                missing.join(" and ")
+            )
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -65,6 +109,42 @@ pub enum BuildError {
     NoPrevious,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    #[error("{0} is not the root of a git checkout")]
+    NotCheckout(PathBuf),
+    #[error("the source has uncommitted changes; commit or stash them first")]
+    Dirty,
+    #[error("HEAD is detached; check out your local branch first")]
+    Detached,
+    #[error("remote {0} does not exist in the source")]
+    NoSuchRemote(String),
+    #[error("cannot tell the default branch of {0}")]
+    NoDefaultBranch(String),
+    #[error(
+        "local branch {branch} has diverged from {upstream}, so it cannot be fast-forwarded. \
+         Nothing was changed: merge or rebase it yourself, or ask an agent to help"
+    )]
+    Diverged { branch: String, upstream: String },
+    #[error(transparent)]
+    Git(#[from] crate::git::GitError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Updated {
+    pub branch: String,
+    pub upstream: String,
+    pub from: String,
+    pub to: String,
+    pub local_ahead: bool,
+}
+
+impl Updated {
+    pub fn changed(&self) -> bool {
+        self.from != self.to
+    }
+}
+
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> BuildError + '_ {
     move |source| BuildError::Io {
         path: path.to_owned(),
@@ -83,6 +163,87 @@ pub fn current_link(install_root: &Path) -> PathBuf {
 
 pub fn previous_link(install_root: &Path) -> PathBuf {
     install_root.join("previous")
+}
+
+pub fn pending_marker(install_root: &Path) -> PathBuf {
+    install_root.join(PENDING_NAME)
+}
+
+pub fn current_binary(install_root: &Path, name: &str) -> PathBuf {
+    current_link(install_root).join(name)
+}
+
+pub fn restart_command(install_root: &Path, name: &str, args: &[OsString]) -> Vec<OsString> {
+    let mut argv = vec![current_binary(install_root, name).into_os_string()];
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+pub fn pending(install_root: &Path) -> Option<Pending> {
+    let text = std::fs::read_to_string(pending_marker(install_root)).ok()?;
+    let mut lines = text.lines();
+    let id = lines.next()?.trim();
+    let switched_at_ms = lines.next()?.trim().parse().ok()?;
+    if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
+        return None;
+    }
+    Some(Pending {
+        id: id.to_owned(),
+        dir: install_root.join("builds").join(id),
+        switched_at_ms,
+    })
+}
+
+fn write_pending(install_root: &Path, id: &str) -> Result<(), BuildError> {
+    let marker = pending_marker(install_root);
+    let temporary = install_root.join(format!(".{PENDING_NAME}.{}", std::process::id()));
+    std::fs::write(&temporary, format!("{id}\n{}\n", now_ms())).map_err(io(&temporary))?;
+    std::fs::rename(&temporary, &marker).map_err(io(&marker))
+}
+
+fn clear_pending(install_root: &Path) -> Result<(), BuildError> {
+    let marker = pending_marker(install_root);
+    match std::fs::remove_file(&marker) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(io(&marker)(error)),
+        _ => Ok(()),
+    }
+}
+
+pub fn mark_started(install_root: &Path, running_build_dir: &Path) -> Result<bool, BuildError> {
+    let Some(pending) = pending(install_root) else {
+        return Ok(false);
+    };
+    if !same_dir(&pending.dir, running_build_dir) {
+        return Ok(false);
+    }
+    clear_pending(install_root)?;
+    Ok(true)
+}
+
+pub fn recover(install_root: &Path, grace: Duration) -> Option<PathBuf> {
+    let pending = pending(install_root)?;
+    if pending.age() < grace {
+        return None;
+    }
+    let still_current = std::fs::read_link(current_link(install_root))
+        .is_ok_and(|current| same_dir(&current, &pending.dir));
+    if !still_current {
+        let _ = clear_pending(install_root);
+        return None;
+    }
+    match rollback(install_root) {
+        Ok(previous) => Some(previous),
+        Err(BuildError::NoPrevious) => {
+            let _ = clear_pending(install_root);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+fn same_dir(left: &Path, right: &Path) -> bool {
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    canonical(left) == canonical(right)
 }
 
 impl Builder {
@@ -123,6 +284,7 @@ impl Builder {
             swap_link(&previous_link(&self.install_root), old)?;
         }
         swap_link(&current, &dir)?;
+        write_pending(&self.install_root, &id)?;
         Ok(Installed {
             id,
             dir,
@@ -206,6 +368,7 @@ pub fn rollback(install_root: &Path) -> Result<PathBuf, BuildError> {
             let _ = std::fs::remove_file(previous_link(install_root));
         }
     }
+    clear_pending(install_root)?;
     Ok(previous)
 }
 
@@ -229,10 +392,132 @@ pub fn status(install_root: &Path, cargo: &Path) -> Status {
         current: std::fs::read_link(current_link(install_root)).ok(),
         previous: std::fs::read_link(previous_link(install_root)).ok(),
         builds,
+        pending: pending(install_root),
         toolchain: Toolchain {
             cargo: version(cargo),
             rustc: version(Path::new("rustc")),
         },
+    }
+}
+
+pub fn update(source: &Path, remote: &str) -> Result<Updated, UpdateError> {
+    let toplevel = git_text(source, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| UpdateError::NotCheckout(source.to_owned()))?;
+    if !same_dir(Path::new(&toplevel), source) {
+        return Err(UpdateError::NotCheckout(source.to_owned()));
+    }
+    let status = crate::git::status(source)?;
+    let changes = &status.changes;
+    if changes.staged + changes.unstaged + changes.conflicted > 0 {
+        return Err(UpdateError::Dirty);
+    }
+    let branch = status.branch.ok_or(UpdateError::Detached)?;
+    if remote.starts_with('-')
+        || !crate::git::remotes(source)?
+            .iter()
+            .any(|known| known.name == remote)
+    {
+        return Err(UpdateError::NoSuchRemote(remote.to_owned()));
+    }
+    git_text_within(
+        source,
+        &["fetch", "--quiet", "--no-recurse-submodules", "--", remote],
+        UPDATE_TIMEOUT,
+    )?;
+    let default = default_branch(source, remote)?;
+    let upstream = format!("{remote}/{default}");
+    let from = git_text(source, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let target = git_text(
+        source,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/{upstream}^{{commit}}"),
+        ],
+    )?;
+    let updated = |to: &str, local_ahead: bool| Updated {
+        branch: branch.clone(),
+        upstream: upstream.clone(),
+        from: from.clone(),
+        to: to.to_owned(),
+        local_ahead,
+    };
+    if from == target {
+        return Ok(updated(&from, false));
+    }
+    if is_ancestor(source, &target, &from)? {
+        return Ok(updated(&from, true));
+    }
+    if !is_ancestor(source, &from, &target)? {
+        return Err(UpdateError::Diverged { branch, upstream });
+    }
+    git_text_within(
+        source,
+        &["merge", "--ff-only", "--quiet", "--no-edit", &target],
+        UPDATE_TIMEOUT,
+    )?;
+    let to = git_text(source, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    Ok(updated(&to, false))
+}
+
+fn default_branch(source: &Path, remote: &str) -> Result<String, UpdateError> {
+    let head = format!("refs/remotes/{remote}/HEAD");
+    if let Ok(target) = git_text(source, &["symbolic-ref", "--quiet", &head])
+        && let Some(branch) = target.strip_prefix(&format!("refs/remotes/{remote}/"))
+    {
+        return Ok(branch.to_owned());
+    }
+    let listing = git_text_within(
+        source,
+        &["ls-remote", "--symref", "--", remote, "HEAD"],
+        UPDATE_TIMEOUT,
+    )?;
+    listing
+        .lines()
+        .find_map(|line| {
+            let (reference, name) = line.strip_prefix("ref: ")?.split_once('\t')?;
+            (name == "HEAD").then_some(reference.strip_prefix("refs/heads/")?)
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| UpdateError::NoDefaultBranch(remote.to_owned()))
+}
+
+fn is_ancestor(source: &Path, ancestor: &str, descendant: &str) -> Result<bool, UpdateError> {
+    let mut command = crate::git::command(source);
+    command.args(["merge-base", "--is-ancestor", ancestor, descendant]);
+    let output = crate::git::output_with_timeout(command, crate::git::READ_TIMEOUT)?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_failure("merge-base --is-ancestor", &output).into()),
+    }
+}
+
+fn git_text(dir: &Path, args: &[&str]) -> Result<String, crate::git::GitError> {
+    git_text_within(dir, args, crate::git::READ_TIMEOUT)
+}
+
+fn git_text_within(
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, crate::git::GitError> {
+    let mut command = crate::git::command(dir);
+    command.args(args);
+    let output = crate::git::output_with_timeout(command, timeout)?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches('\n')
+            .to_owned())
+    } else {
+        Err(git_failure(&args.join(" "), &output))
+    }
+}
+
+fn git_failure(args: &str, output: &std::process::Output) -> crate::git::GitError {
+    crate::git::GitError::Failed {
+        args: args.to_owned(),
+        stderr: crate::remote::redact_url(String::from_utf8_lossy(&output.stderr).trim()),
     }
 }
 
@@ -280,6 +565,15 @@ fn swap_link(link: &Path, target: &Path) -> Result<(), BuildError> {
     let _ = std::fs::remove_file(&temporary);
     std::os::unix::fs::symlink(target, &temporary).map_err(io(&temporary))?;
     std::fs::rename(&temporary, link).map_err(io(link))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 fn build_id() -> String {

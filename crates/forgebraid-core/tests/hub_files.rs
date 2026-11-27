@@ -175,6 +175,55 @@ fn memory_lint_reports_problems_without_changes() {
 }
 
 #[test]
+fn memory_lint_reports_broken_links_and_stale_paths_without_changes() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let project = fake.project("app");
+    let dir = claude::project_folder(&homes, &project).join("memory");
+    let existing = fake.root().join("projects/app");
+    write(
+        &dir.join("MEMORY.md"),
+        "- [Brief](brief.md) - see [[brief]] and [[gone note]]\n",
+    );
+    write(
+        &dir.join("brief.md"),
+        &format!(
+            "---\nname: brief\n---\n\
+             Links: [ok](brief.md), [web](https://example.org/a/b), [lost](lost.md#part)\n\
+             Wiki: [[brief|alias]] [[nowhere]]\n\
+             Lives in `{existing}` and ~/Code/moved-away/tool.\n\
+             Old copy in /nonexistent-root/old/place, again /nonexistent-root/old/place.\n\
+             ```\n[[in code]] /nonexistent-root/in/code\n```\n\
+             Inline `[[spanned]]` is code too.\n",
+            existing = existing.display()
+        ),
+    );
+    let before = snapshot(&dir);
+    let report = memory::report(&homes, &project);
+    assert_eq!(before, snapshot(&dir));
+    let broken = |file: &str, line: usize, target: &str| Problem::BrokenLink {
+        file: file.into(),
+        line,
+        target: target.into(),
+    };
+    let stale = |line: usize, path: &str| Problem::PossiblyStalePath {
+        file: "brief.md".into(),
+        line,
+        path: path.into(),
+    };
+    assert_eq!(
+        report.problems,
+        [
+            broken("MEMORY.md", 1, "gone note"),
+            broken("brief.md", 4, "lost.md"),
+            broken("brief.md", 5, "nowhere"),
+            stale(6, "~/Code/moved-away/tool"),
+            stale(7, "/nonexistent-root/old/place"),
+        ]
+    );
+}
+
+#[test]
 fn memory_location_override_is_reported() {
     let fake = Fake::new();
     let mut homes = fake.homes();
