@@ -49,6 +49,8 @@ pub enum Step {
         agent: String,
         from: PathBuf,
         to: PathBuf,
+        #[serde(default)]
+        identity: Option<(u64, u64)>,
     },
     RepairWorktrees {
         repository: PathBuf,
@@ -389,7 +391,13 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
             .into_iter()
             .partition(|reference| reference.form == Form::Symlink);
         for link in links {
-            steps.push(relink(&link, &context));
+            let step = relink(&link, &context);
+            let duplicate = steps.iter().any(|existing| {
+                matches!((existing, &step), (Step::Relink { link: a, .. }, Step::Relink { link: b, .. }) if a == b)
+            });
+            if !duplicate {
+                steps.push(step);
+            }
         }
         if text.is_empty() {
             continue;
@@ -414,9 +422,21 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
                     ),
                     excerpt: String::new(),
                 });
+            } else if let Some(other) = foreign_session(&old, &from) {
+                manual.push(Manual {
+                    file: old,
+                    line: 0,
+                    column: 0,
+                    reason: format!(
+                        "the Claude Code folder is shared with {} (same folder name); move its data by hand",
+                        other.display()
+                    ),
+                    excerpt: String::new(),
+                });
             } else {
                 steps.push(Step::MoveAgentData {
                     agent: "claude_code".into(),
+                    identity: identity(&old),
                     from: old,
                     to: new,
                 });
@@ -818,6 +838,14 @@ pub fn check_against_fresh_plan(plan: &Plan, request: &PlanRequest) -> Result<()
         )));
     }
     let fresh = self::plan(request)?;
+    if !fresh.blockers.is_empty() {
+        return Err(MoveError::Blocked(fresh.blockers));
+    }
+    if fresh.adopt != plan.adopt {
+        return Err(MoveError::Untrusted(
+            "the plan kind differs from the request".into(),
+        ));
+    }
     if fresh.from != plan.from || fresh.to != plan.to {
         return Err(MoveError::Untrusted(format!(
             "plan moves {} -> {}, request is {} -> {}",
@@ -857,7 +885,9 @@ fn describe(step: &Step) -> String {
         Step::MoveDirectory { from, to } => format!("move {} -> {}", from.display(), to.display()),
         Step::EditFile { file, .. } => format!("edit {}", file.display()),
         Step::Relink { link, .. } => format!("relink {}", link.display()),
-        Step::MoveAgentData { agent, from, to } => {
+        Step::MoveAgentData {
+            agent, from, to, ..
+        } => {
             format!("move {agent} data {} -> {}", from.display(), to.display())
         }
         Step::RepairWorktrees { repository, .. } => {
@@ -892,7 +922,14 @@ pub fn apply(
     }
     let journal_root = resolve_existing_prefix(&references::absolute(journal_root));
     let moved = resolve_existing_prefix(&plan.from);
-    if journal_root.starts_with(&moved)
+    let inside_agent_data = plan.steps.iter().any(|step| {
+        matches!(step, Step::MoveAgentData { from, to, .. }
+            if journal_root.starts_with(resolve_existing_prefix(from))
+                || journal_root.starts_with(from)
+                || journal_root.starts_with(to))
+    });
+    if inside_agent_data
+        || journal_root.starts_with(&moved)
         || journal_root.starts_with(&plan.from)
         || journal_root.starts_with(&plan.to)
     {
@@ -902,6 +939,12 @@ pub fn apply(
         blockers.push("destination is on another filesystem".into());
     }
     let here = if plan.adopt { &plan.to } else { &plan.from };
+    if plan.from_identity.is_some() && identity(here) != plan.from_identity {
+        blockers.push(format!(
+            "{} is not the folder that was planned; make a new plan",
+            here.display()
+        ));
+    }
     for process in processes_inside(here) {
         blockers.push(format!(
             "process {} ({}) works inside {}",
@@ -1048,7 +1091,17 @@ fn run_step(step: &Step, created_dirs: &[PathBuf]) -> Result<(), MoveError> {
             new,
             ..
         } => replace_link(link_after, old, new),
-        Step::MoveAgentData { from, to, .. } => rename_noreplace(from, to).map_err(io(from)),
+        Step::MoveAgentData {
+            from,
+            to,
+            identity: expected,
+            ..
+        } => {
+            if expected.is_some() && identity(from) != *expected {
+                return Err(MoveError::Changed(from.clone()));
+            }
+            rename_noreplace(from, to).map_err(io(from))
+        }
         Step::RepairWorktrees {
             repository,
             worktrees,
@@ -1067,6 +1120,20 @@ pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
         }
     }
     let touched: Vec<usize> = (0..plan.steps.len()).collect();
+    let moved_back_target = &plan.to;
+    if plan.from_identity.is_some()
+        && moved_back_target.symlink_metadata().is_ok()
+        && (plan.adopt || plan.from.symlink_metadata().is_err())
+        && identity(moved_back_target) != plan.from_identity
+    {
+        return Err(MoveError::Journal(
+            journal.dir.clone(),
+            format!(
+                "{} is not the folder that was moved; resolve by hand",
+                moved_back_target.display()
+            ),
+        ));
+    }
     for &index in touched.iter().rev() {
         let Some(step) = plan.steps.get(index) else {
             return Err(MoveError::Journal(
@@ -1153,9 +1220,29 @@ pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
                 Err(_) if link_after.symlink_metadata().is_err() && !plan.to.exists() => {}
                 Err(_) | Ok(_) => return Err(MoveError::Changed(link_after.clone())),
             },
-            Step::MoveAgentData { from, to, .. } => {
-                if to.symlink_metadata().is_ok() && from.symlink_metadata().is_err() {
-                    rename_noreplace(to, from).map_err(io(to))?;
+            Step::MoveAgentData {
+                from,
+                to,
+                identity: expected,
+                ..
+            } => {
+                let at_new = to.symlink_metadata().is_ok();
+                let at_old = from.symlink_metadata().is_ok();
+                match (at_new, at_old) {
+                    (true, false) if expected.is_none() || identity(to) == *expected => {
+                        rename_noreplace(to, from).map_err(io(to))?;
+                    }
+                    (true, true) | (true, false) => {
+                        return Err(MoveError::Journal(
+                            journal.dir.clone(),
+                            format!(
+                                "{} is not the folder that was moved, or {} was created again; resolve by hand",
+                                to.display(),
+                                from.display()
+                            ),
+                        ));
+                    }
+                    _ => {}
                 }
             }
             Step::RepairWorktrees { .. } => {}
@@ -1231,9 +1318,13 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
         let edited_inside = plan
             .steps
             .iter()
-            .filter(|step| {
-                matches!(step, Step::EditFile { file_after, .. }
-                    if file_after.starts_with(&snapshot.path_after))
+            .filter(|step| match step {
+                Step::EditFile { file_after, .. }
+                | Step::Relink {
+                    link_after: file_after,
+                    ..
+                } => file_after.starts_with(&snapshot.path_after),
+                _ => false,
             })
             .count() as u32;
         match git::status(&snapshot.path_after) {
@@ -1311,10 +1402,15 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
                     file_after.display()
                 ));
             }
-            Step::MoveAgentData { to, .. } if !to.is_dir() => {
-                result
-                    .problems
-                    .push(format!("agent data folder {} is missing", to.display()));
+            Step::MoveAgentData {
+                to,
+                identity: expected,
+                ..
+            } if !to.is_dir() || (expected.is_some() && identity(to) != *expected) => {
+                result.problems.push(format!(
+                    "agent data folder {} is missing or not the one that was moved",
+                    to.display()
+                ));
             }
             Step::Relink {
                 link_after, new, ..
@@ -1457,7 +1553,11 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -1466,9 +1566,42 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
             copy_tree(&entry.path(), &target)?;
         } else if kind.is_file() {
             std::fs::copy(entry.path(), &target)?;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
         }
     }
     Ok(())
+}
+
+fn foreign_session(claude_folder: &Path, project: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(claude_folder).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_none_or(|extension| extension != "jsonl")
+        {
+            continue;
+        }
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut head = vec![0; 64 * 1024];
+        let read = std::io::Read::read(&mut file, &mut head).unwrap_or(0);
+        head.truncate(read);
+        for line in head.split(|&byte| byte == b'\n') {
+            let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
+                continue;
+            };
+            if let Some(cwd) = record.get("cwd").and_then(|cwd| cwd.as_str()) {
+                let cwd = Path::new(cwd);
+                if !cwd.starts_with(project) {
+                    return Some(cwd.to_owned());
+                }
+                break;
+            }
+        }
+    }
+    None
 }
 
 fn module_config_files(modules: &Path) -> Vec<PathBuf> {
@@ -1718,7 +1851,9 @@ fn write_atomic(
         write_new(&temporary, bytes)?;
         if let Some(metadata) = &original {
             std::fs::set_permissions(&temporary, metadata.permissions())?;
-            let _ = std::os::unix::fs::chown(&temporary, None, Some(metadata.gid()));
+            if std::fs::metadata(&temporary)?.gid() != metadata.gid() {
+                std::os::unix::fs::chown(&temporary, None, Some(metadata.gid()))?;
+            }
             copy_xattrs(keep_metadata_of.unwrap_or(path), &temporary);
         }
         Ok(())

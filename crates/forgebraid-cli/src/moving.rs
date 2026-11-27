@@ -244,7 +244,9 @@ fn print_plan(plan: &Plan) {
                 old.display(),
                 new.display()
             ),
-            Step::MoveAgentData { agent, from, to } => {
+            Step::MoveAgentData {
+                agent, from, to, ..
+            } => {
                 println!("move {agent} data {} -> {}", from.display(), to.display())
             }
             Step::RepairWorktrees {

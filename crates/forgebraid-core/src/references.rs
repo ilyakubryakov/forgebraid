@@ -225,7 +225,15 @@ pub fn find_outgoing(project: &Path) -> Report {
     let (references, unreadable) = scan_files(
         &collected.files,
         |_| false,
-        |file, bytes| outgoing_in_file(&project, file, bytes),
+        |file, bytes| {
+            let mut found = outgoing_in_file(&project, file, bytes);
+            if collected.history_links.contains(file) {
+                for reference in &mut found {
+                    reference.kind = Kind::History;
+                }
+            }
+            found
+        },
     );
     let mut references = references;
     for link in &collected.symlinks {

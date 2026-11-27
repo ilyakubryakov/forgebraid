@@ -514,3 +514,77 @@ fn verify_notices_an_edited_file_removed_after_the_move() {
             .any(|problem| problem.contains("app.conf"))
     );
 }
+
+#[test]
+fn a_repository_created_around_the_destination_after_planning_blocks_apply() {
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    let parent = world.root.join("work");
+    std::fs::create_dir_all(&parent).unwrap();
+    git_out(&parent, &["init", "-q"]);
+    let error = moves::apply(&plan, &request, &world.journal).unwrap_err();
+    assert!(matches!(error, MoveError::Blocked(_)), "{error}");
+    assert!(world.from.exists());
+}
+
+fn claude_folder(world: &World, path: &Path) -> PathBuf {
+    world
+        .home
+        .join(".claude/projects")
+        .join(forgebraid_core::hub::claude::slug(path))
+}
+
+#[test]
+fn a_claude_folder_shared_with_another_project_is_left_for_a_manual_merge() {
+    let world = world();
+    let folder = claude_folder(&world, &world.from);
+    write(
+        &folder.join("other.jsonl"),
+        &format!(
+            "{{\"cwd\":\"{}\"}}\n",
+            world.root.join("personal/tool_x").display()
+        ),
+    );
+    let plan = moves::plan(&world.request()).unwrap();
+    assert!(
+        !plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::MoveAgentData { .. }))
+    );
+    assert!(
+        plan.manual
+            .iter()
+            .any(|item| item.reason.contains("shared with"))
+    );
+}
+
+#[test]
+fn a_journal_inside_the_claude_folder_is_refused() {
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    let journal = claude_folder(&world, &world.from).join("journal");
+    let error = moves::apply(&plan, &request, &journal).unwrap_err();
+    assert!(matches!(error, MoveError::Blocked(_)), "{error}");
+}
+
+#[test]
+fn a_folder_replaced_after_an_adopt_plan_blocks_apply() {
+    let world = world();
+    std::fs::create_dir_all(world.to.parent().unwrap()).unwrap();
+    std::fs::rename(&world.from, &world.to).unwrap();
+    let mut request = world.request();
+    request.adopt = true;
+    let plan = moves::plan(&request).unwrap();
+    let aside = world.base.join("aside");
+    std::fs::rename(&world.to, &aside).unwrap();
+    std::fs::create_dir_all(&world.to).unwrap();
+    for entry in std::fs::read_dir(&aside).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::rename(entry.path(), world.to.join(entry.file_name())).unwrap();
+    }
+    let error = moves::apply(&plan, &request, &world.journal).unwrap_err();
+    assert!(matches!(error, MoveError::Blocked(_)), "{error}");
+}
