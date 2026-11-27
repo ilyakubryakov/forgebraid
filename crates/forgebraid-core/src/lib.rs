@@ -8,6 +8,7 @@ mod lossy;
 pub mod moves;
 pub mod references;
 pub mod remote;
+pub mod selfbuild;
 
 pub use config::Config;
 pub use discovery::{Catalogue, Project, ScanOptions, scan};

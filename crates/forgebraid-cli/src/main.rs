@@ -1,4 +1,5 @@
 mod moving;
+mod selfcmd;
 
 use std::path::PathBuf;
 
@@ -71,6 +72,12 @@ enum Command {
         remote: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// The app as its own project: status, rebuild with tests and rollback
+    #[command(name = "self")]
+    SelfBuild {
+        #[command(subcommand)]
+        action: selfcmd::SelfAction,
     },
     /// Move a project safely: plan, apply, verify, rollback
     Move {
@@ -213,6 +220,7 @@ fn main() -> Result<()> {
         }
         Command::Git { project, action } => run_git(&project, &config, action)?,
         Command::Move { action } => moving::run(action, &config)?,
+        Command::SelfBuild { action } => selfcmd::run(action, &config)?,
         Command::New {
             path,
             root,

@@ -11,6 +11,7 @@ pub struct Config {
     #[serde(default)]
     pub personal_remotes: Vec<String>,
     pub reference_roots: Option<Vec<PathBuf>>,
+    pub source_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +54,21 @@ impl Config {
             .map(PathBuf::from)
             .or_else(|| home_dir().map(|home| home.join(".config")))?;
         Some(base.join("forgebraid").join("config.toml"))
+    }
+
+    pub fn data_dir() -> Option<PathBuf> {
+        xdg_dir("XDG_DATA_HOME", ".local/share")
+    }
+
+    pub fn cache_dir() -> Option<PathBuf> {
+        xdg_dir("XDG_CACHE_HOME", ".cache")
+    }
+
+    pub fn resolved_source_dir(&self, built_from: &Path) -> PathBuf {
+        match &self.source_dir {
+            Some(dir) => expand_home(dir),
+            None => built_from.to_owned(),
+        }
     }
 
     pub fn state_dir() -> Option<PathBuf> {
@@ -134,6 +150,14 @@ fn matches_personal(pattern: &str, host: &str, path: &str) -> bool {
             .strip_prefix(owner)
             .is_some_and(|rest| rest.starts_with('/')),
     }
+}
+
+fn xdg_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
+    let base = std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(fallback)))?;
+    Some(base.join("forgebraid"))
 }
 
 pub fn home_dir() -> Option<PathBuf> {
