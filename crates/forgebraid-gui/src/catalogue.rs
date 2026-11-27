@@ -1,12 +1,13 @@
 use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use forgebraid_core::Project;
 use forgebraid_core::agents::Agent;
 use forgebraid_core::discovery::Marker;
 use forgebraid_core::git::Status;
-use forgebraid_core::remote::Ownership;
+use forgebraid_core::remote::{Ownership, RemoteLocation};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProjectKind {
@@ -28,6 +29,9 @@ impl ProjectKind {
     ];
 
     pub fn of(project: &Project) -> Self {
+        if project.git.as_ref().is_some_and(|git| !git.remotes_known) {
+            return Self::Work;
+        }
         match project.ownership {
             Some(Ownership::Personal) => Self::Personal,
             Some(Ownership::Work) => Self::Work,
@@ -75,16 +79,23 @@ pub enum GitFilter {
     Dirty,
     AheadOrBehind,
     NoUpstream,
+    UpstreamGone,
 }
 
 impl GitFilter {
-    pub const ALL: [Self; 3] = [Self::Dirty, Self::AheadOrBehind, Self::NoUpstream];
+    pub const ALL: [Self; 4] = [
+        Self::Dirty,
+        Self::AheadOrBehind,
+        Self::NoUpstream,
+        Self::UpstreamGone,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Dirty => "Dirty tree",
             Self::AheadOrBehind => "Ahead or behind",
             Self::NoUpstream => "No upstream",
+            Self::UpstreamGone => "Upstream gone",
         }
     }
 
@@ -93,6 +104,47 @@ impl GitFilter {
             Self::Dirty => !status.changes.is_clean(),
             Self::AheadOrBehind => status.ahead.unwrap_or(0) > 0 || status.behind.unwrap_or(0) > 0,
             Self::NoUpstream => status.branch.is_some() && status.upstream.is_none(),
+            Self::UpstreamGone => status.upstream_gone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GroupFilter {
+    #[default]
+    All,
+    Ungrouped,
+    Group(PathBuf),
+}
+
+impl GroupFilter {
+    fn of(group: Option<&Path>) -> Self {
+        group.map_or(Self::Ungrouped, |path| Self::Group(path.to_owned()))
+    }
+}
+
+impl fmt::Display for GroupFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("All groups"),
+            Self::Ungrouped => f.write_str("Ungrouped"),
+            Self::Group(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HostingFilter {
+    #[default]
+    All,
+    Host(String),
+}
+
+impl fmt::Display for HostingFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("All hosts"),
+            Self::Host(host) => f.write_str(host),
         }
     }
 }
@@ -101,9 +153,12 @@ impl GitFilter {
 pub struct Filters {
     pub search: String,
     pub kind: ProjectKind,
+    pub group: GroupFilter,
+    pub hosting: HostingFilter,
     pub dirty: bool,
     pub ahead_or_behind: bool,
     pub no_upstream: bool,
+    pub upstream_gone: bool,
     pub agents: Vec<Agent>,
 }
 
@@ -113,6 +168,7 @@ impl Filters {
             GitFilter::Dirty => &mut self.dirty,
             GitFilter::AheadOrBehind => &mut self.ahead_or_behind,
             GitFilter::NoUpstream => &mut self.no_upstream,
+            GitFilter::UpstreamGone => &mut self.upstream_gone,
         }
     }
 
@@ -121,58 +177,164 @@ impl Filters {
             GitFilter::Dirty => self.dirty,
             GitFilter::AheadOrBehind => self.ahead_or_behind,
             GitFilter::NoUpstream => self.no_upstream,
+            GitFilter::UpstreamGone => self.upstream_gone,
         }
     }
 
     pub fn is_active(&self) -> bool {
         !self.search.trim().is_empty()
             || self.kind != ProjectKind::All
+            || self.group != GroupFilter::All
+            || self.hosting != HostingFilter::All
             || GitFilter::ALL.into_iter().any(|filter| self.git(filter))
             || !self.agents.is_empty()
     }
 
-    fn matches(&self, project: &Project, terms: &[&str]) -> bool {
+    fn matches(&self, project: &Project, group: Option<&Path>, terms: &[&str]) -> bool {
+        let status = project.git.as_ref().and_then(|git| git.status.as_ref());
         (self.kind == ProjectKind::All || self.kind == ProjectKind::of(project))
+            && match &self.group {
+                GroupFilter::All => true,
+                GroupFilter::Ungrouped => group.is_none(),
+                GroupFilter::Group(path) => group == Some(path),
+            }
+            && match &self.hosting {
+                HostingFilter::All => true,
+                HostingFilter::Host(host) => hosts(project).any(|item| item == host),
+            }
             && self
                 .agents
                 .iter()
                 .all(|agent| project.agents.iter().any(|setup| setup.agent == *agent))
-            && GitFilter::ALL.into_iter().all(|filter| {
-                !self.git(filter)
-                    || project
-                        .git
-                        .as_ref()
-                        .and_then(|git| git.status.as_ref())
-                        .is_some_and(|status| filter.matches(status))
-            })
+            && [GitFilter::Dirty, GitFilter::AheadOrBehind]
+                .into_iter()
+                .all(|filter| {
+                    !self.git(filter) || status.is_some_and(|status| filter.matches(status))
+                })
+            && (!self.no_upstream && !self.upstream_gone
+                || status.is_some_and(|status| {
+                    self.no_upstream && GitFilter::NoUpstream.matches(status)
+                        || self.upstream_gone && GitFilter::UpstreamGone.matches(status)
+                }))
             && matches_search(project, terms)
     }
 }
 
-pub fn matching_indices(projects: &[Project], filters: &Filters, sort: Sort) -> Vec<usize> {
+pub struct Placement {
+    pub group: Option<PathBuf>,
+    ancestry: Vec<(String, PathBuf)>,
+}
+
+impl Placement {
+    pub fn depth(&self) -> usize {
+        self.ancestry.len() - 1
+    }
+}
+
+pub fn placements(projects: &[Project]) -> Vec<Placement> {
+    let by_relative: HashMap<_, _> = projects
+        .iter()
+        .map(|project| (project.relative.as_path(), project))
+        .collect();
+    projects
+        .iter()
+        .map(|project| {
+            let mut path = vec![project];
+            let mut child = project;
+            while let Some(parent) = child
+                .nested_in
+                .as_deref()
+                .and_then(|relative| by_relative.get(relative).copied())
+                .filter(|parent| {
+                    child.relative != parent.relative
+                        && child.relative.starts_with(&parent.relative)
+                })
+            {
+                path.push(parent);
+                child = parent;
+            }
+            Placement {
+                group: child.group.clone(),
+                ancestry: path
+                    .into_iter()
+                    .rev()
+                    .map(|item| (name(item).to_lowercase(), item.relative.clone()))
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn hosts(project: &Project) -> impl Iterator<Item = &str> {
+    project
+        .git
+        .iter()
+        .flat_map(|git| &git.remotes)
+        .flat_map(|remote| remote.locations())
+        .filter_map(|location| match location {
+            RemoteLocation::Hosted { host, .. } => Some(host.as_str()),
+            _ => None,
+        })
+}
+
+pub fn group_options(placements: &[Placement]) -> Vec<GroupFilter> {
+    std::iter::once(GroupFilter::All)
+        .chain(
+            placements
+                .iter()
+                .map(|placement| GroupFilter::of(placement.group.as_deref())),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub fn hosting_options(projects: &[Project]) -> Vec<HostingFilter> {
+    std::iter::once(HostingFilter::All)
+        .chain(
+            projects
+                .iter()
+                .flat_map(hosts)
+                .map(|host| HostingFilter::Host(host.to_owned())),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub fn matching_indices(
+    projects: &[Project],
+    placements: &[Placement],
+    filters: &Filters,
+    sort: Sort,
+) -> Vec<usize> {
     let query = filters.search.to_lowercase();
     let terms: Vec<_> = query.split_whitespace().collect();
     let mut matches: Vec<_> = projects
         .iter()
         .enumerate()
-        .filter(|(_, project)| filters.matches(project, &terms))
+        .filter(|(index, project)| {
+            filters.matches(project, placements[*index].group.as_deref(), &terms)
+        })
         .map(|(index, project)| {
-            let group = match sort {
-                Sort::Group => project.group.as_deref(),
-                Sort::Name => None,
-            }
-            .map(|path| (path.to_string_lossy().to_lowercase(), path));
+            let placement = &placements[index];
+            let group = placement
+                .group
+                .as_deref()
+                .map(|path| (path.to_string_lossy().to_lowercase(), path));
             (
                 index,
                 group,
+                &placement.ancestry,
                 name(project).to_lowercase(),
                 &project.relative,
             )
         })
         .collect();
 
-    matches.sort_unstable_by(|left, right| {
-        (&left.1, &left.2, left.3).cmp(&(&right.1, &right.2, right.3))
+    matches.sort_unstable_by(|left, right| match sort {
+        Sort::Group => (&left.1, left.2).cmp(&(&right.1, right.2)),
+        Sort::Name => (&left.3, left.4).cmp(&(&right.3, right.4)),
     });
 
     matches.into_iter().map(|(index, ..)| index).collect()
@@ -245,6 +407,10 @@ mod tests {
     use forgebraid_core::agents::AgentSetup;
     use forgebraid_core::git::{Changes, CheckoutKind, GitState, Remote};
     use forgebraid_core::remote::RemoteLocation;
+
+    fn matching_indices(projects: &[Project], filters: &Filters, sort: Sort) -> Vec<usize> {
+        super::matching_indices(projects, &placements(projects), filters, sort)
+    }
 
     fn project(root: &Path, relative: &str, group: Option<&str>) -> Project {
         Project {
@@ -360,6 +526,24 @@ mod tests {
     }
 
     #[test]
+    fn git_with_missing_ownership_or_unknown_remotes_is_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name| with_git(project(dir.path(), name, None), Ownership::Local, None);
+        let mut missing = make("missing-ownership");
+        missing.ownership = None;
+        let mut unknown = make("unknown-remotes");
+        unknown.git.as_mut().unwrap().remotes_known = false;
+        let projects = [missing, unknown, make("known-local")];
+        let filters = Filters {
+            kind: ProjectKind::Work,
+            ..Filters::default()
+        };
+        assert_eq!(ProjectKind::of(&projects[0]), ProjectKind::Work);
+        assert_eq!(ProjectKind::of(&projects[1]), ProjectKind::Work);
+        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [0, 1]);
+    }
+
+    #[test]
     fn combines_git_and_agent_filters() {
         let dir = tempfile::tempdir().unwrap();
         let make = |name, status, agents: &[Agent]| {
@@ -415,6 +599,7 @@ mod tests {
                 "unborn",
                 Some(Status {
                     branch: Some("new".into()),
+                    head: Some("abc".into()),
                     upstream: Some("base".into()),
                     ..Status::default()
                 }),
@@ -442,6 +627,86 @@ mod tests {
         assert_eq!(matching_indices(&projects, &filters, Sort::Group), [2]);
         filters.agents = vec![Agent::Antigravity];
         assert_eq!(matching_indices(&projects, &filters, Sort::Group), [2]);
+        filters.agents.clear();
+        filters.no_upstream = false;
+        filters.upstream_gone = true;
+        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [6]);
+        filters.no_upstream = true;
+        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [2, 6]);
+    }
+
+    #[test]
+    fn groups_and_filters_nested_projects_by_the_top_level_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut child = project(root, "tools/beta/nested/zebra", None);
+        child.nested_in = Some("tools/beta".into());
+        let mut grandchild = project(root, "tools/beta/nested/zebra/alpha", None);
+        grandchild.nested_in = Some("tools/beta/nested/zebra".into());
+        let projects = [
+            project(root, "tools/delta", Some("tools")),
+            child,
+            grandchild,
+            project(root, "tools/beta", Some("tools")),
+            project(root, "ungrouped", None),
+        ];
+        let placements = placements(&projects);
+        assert_eq!(placements[1].depth(), 1);
+        assert_eq!(placements[2].depth(), 2);
+        assert_eq!(
+            group_options(&placements),
+            [
+                GroupFilter::All,
+                GroupFilter::Ungrouped,
+                GroupFilter::Group("tools".into())
+            ]
+        );
+        let mut filters = Filters {
+            group: GroupFilter::Group("tools".into()),
+            ..Filters::default()
+        };
+        assert_eq!(
+            matching_indices(&projects, &filters, Sort::Group),
+            [3, 1, 2, 0]
+        );
+        assert_eq!(
+            matching_indices(&projects, &filters, Sort::Name),
+            [2, 3, 0, 1]
+        );
+        filters.search = "zebra".into();
+        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [1, 2]);
+    }
+
+    #[test]
+    fn hosting_filter_includes_push_hosts_and_excludes_local_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut forge = with_git(project(dir.path(), "forge", None), Ownership::Work, None);
+        let url = "ssh://git@forge.example/team/project";
+        let push_url = "git@mirror.example:team/project";
+        forge.git.as_mut().unwrap().remotes.push(Remote {
+            name: "origin".into(),
+            url: url.into(),
+            location: RemoteLocation::parse(url),
+            push_urls: vec![push_url.into(), "../local".into()],
+            push_locations: vec![
+                RemoteLocation::parse(push_url),
+                RemoteLocation::parse("../local"),
+            ],
+        });
+        let projects = [forge, project(dir.path(), "notes", None)];
+        assert_eq!(
+            hosting_options(&projects),
+            [
+                HostingFilter::All,
+                HostingFilter::Host("forge.example".into()),
+                HostingFilter::Host("mirror.example".into())
+            ]
+        );
+        let filters = Filters {
+            hosting: HostingFilter::Host("mirror.example".into()),
+            ..Filters::default()
+        };
+        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [0]);
     }
 
     #[test]

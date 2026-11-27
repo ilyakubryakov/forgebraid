@@ -1,6 +1,4 @@
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use crate::config::Config;
 use crate::git::{self, GitError};
@@ -262,6 +260,8 @@ fn ensure_checkout_root(dir: &Path) -> Result<(), OpError> {
     }
 }
 
+pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn run(
     dir: &Path,
     args: &[&str],
@@ -271,25 +271,14 @@ fn run(
     let mut command = git::command(dir);
     command
         .args(args)
-        .args(paths.iter().map(|path| path.as_os_str()))
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin.write_all(text.as_bytes())?;
-    }
-    let output = child.wait_with_output()?;
+        .args(paths.iter().map(|path| path.as_os_str()));
+    let output = git::output_with_input(command, input.map(str::as_bytes), WRITE_TIMEOUT)?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(GitError::Failed {
             args: args.join(" "),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            stderr: crate::remote::redact_url(String::from_utf8_lossy(&output.stderr).trim()),
         })
     }
 }

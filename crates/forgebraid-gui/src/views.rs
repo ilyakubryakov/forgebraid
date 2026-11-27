@@ -16,7 +16,7 @@ use iced::widget::{
 use iced::{Element, Fill, Font, Theme};
 
 use crate::app::{App, DETAILS_SCROLL, LIST_SCROLL, Message};
-use crate::catalogue::{GitFilter, ProjectKind, Sort, group_label, name};
+use crate::catalogue::{GitFilter, Placement, ProjectKind, Sort, group_label, name};
 use crate::theme::ThemeChoice;
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -57,7 +57,7 @@ fn toolbar(app: &App) -> Element<'_, Message> {
     let root = app
         .snapshot
         .as_ref()
-        .map(|snapshot| snapshot.catalogue.root.as_path());
+        .map(|snapshot| snapshot.root.as_path());
     let title = column![
         heading("ForgeBraid", 26),
         root.map(|path| caption(path.display().to_string(), 13)),
@@ -88,7 +88,7 @@ fn toolbar(app: &App) -> Element<'_, Message> {
                 "Refresh"
             })
             .padding([8, 14])
-            .on_press_maybe((!app.scanning).then_some(Message::Refresh)),
+            .on_press_maybe(app.can_refresh().then_some(Message::Refresh)),
         ]
         .align_y(Vertical::Center)
         .spacing(16),
@@ -125,6 +125,25 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         ]
         .align_y(Vertical::Center)
         .spacing(8),
+        row![
+            pick_list(
+                app.groups.as_slice(),
+                Some(&app.filters.group),
+                Message::Group
+            )
+            .width(Fill)
+            .padding([6, 8])
+            .text_size(13),
+            pick_list(
+                app.hosts.as_slice(),
+                Some(&app.filters.hosting),
+                Message::Hosting
+            )
+            .width(Fill)
+            .padding([6, 8])
+            .text_size(13),
+        ]
+        .spacing(8),
         row(GitFilter::ALL.into_iter().map(|filter| {
             checkbox(app.filters.git(filter))
                 .label(filter.label())
@@ -135,6 +154,12 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         }))
         .spacing(10)
         .wrap(),
+        app.filters.is_active().then(|| {
+            button("Clear search and filters")
+                .on_press(Message::ClearFilters)
+                .style(button::text)
+                .padding([2, 0])
+        }),
         row(Agent::ALL.into_iter().map(|agent| {
             checkbox(app.filters.agents.contains(&agent))
                 .label(agent.name())
@@ -179,31 +204,21 @@ fn project_list(app: &App) -> Element<'_, Message> {
         } else {
             "No projects found in this directory."
         };
-        return column![
-            caption(message, 14),
-            app.filters.is_active().then(|| {
-                button("Clear search and filters")
-                    .on_press(Message::ClearFilters)
-                    .style(button::text)
-                    .padding([5, 0])
-            }),
-        ]
-        .spacing(6)
-        .padding(8)
-        .into();
+        return container(caption(message, 14)).padding(8).into();
     }
 
     let selected = app.selected().map(|project| &project.path);
     let mut last_group: Option<Option<&Path>> = None;
     let mut list = Column::new().spacing(4).width(Fill);
-    for project in app.visible() {
-        let group = project.group.as_deref();
+    for (project, placement) in app.visible() {
+        let group = placement.group.as_deref();
         if app.sort == Sort::Group && last_group != Some(group) {
             list = list.push(container(caption(group_label(group), 12)).padding([6, 8]));
             last_group = Some(group);
         }
         list = list.push(project_row(
             project,
+            placement,
             selected == Some(&project.path),
             app.sort,
         ));
@@ -211,7 +226,12 @@ fn project_list(app: &App) -> Element<'_, Message> {
     list.into()
 }
 
-fn project_row(project: &Project, selected: bool, sort: Sort) -> Element<'_, Message> {
+fn project_row<'a>(
+    project: &'a Project,
+    placement: &Placement,
+    selected: bool,
+    sort: Sort,
+) -> Element<'a, Message> {
     let project_name = name(project);
     let kind = ProjectKind::of(project);
     let branch = project
@@ -220,7 +240,8 @@ fn project_row(project: &Project, selected: bool, sort: Sort) -> Element<'_, Mes
         .and_then(|git| git.status.as_ref())
         .map(|status| status.branch.as_deref().unwrap_or("Detached HEAD"));
 
-    let path_context = if sort == Sort::Group && project.group.is_some() {
+    let path_context = if sort == Sort::Group && placement.group.is_some() && placement.depth() == 0
+    {
         None
     } else {
         project
@@ -251,6 +272,9 @@ fn project_row(project: &Project, selected: bool, sort: Sort) -> Element<'_, Mes
                         .matches(status)
                         .then(|| badge("Dirty", Tone::Warning)),
                     status
+                        .upstream_gone()
+                        .then(|| badge("Upstream gone", Tone::Warning)),
+                    status
                         .ahead
                         .filter(|&count| count > 0)
                         .map(|count| badge(format!("↑{count}"), Tone::Accent)),
@@ -266,7 +290,7 @@ fn project_row(project: &Project, selected: bool, sort: Sort) -> Element<'_, Mes
     .spacing(4)
     .wrap();
 
-    button(
+    let content = button(
         column![
             heading(project_name, 15),
             context.map(|label| caption(label, 12)),
@@ -278,8 +302,15 @@ fn project_row(project: &Project, selected: bool, sort: Sort) -> Element<'_, Mes
     .padding([7, 9])
     .width(Fill)
     .style(move |theme, status| project_button(theme, status, selected))
-    .on_press(Message::Select(project.path.clone()))
-    .into()
+    .on_press(Message::Select(project.path.clone()));
+    if sort == Sort::Group && placement.depth() > 0 {
+        container(content)
+            .padding(iced::Padding::ZERO.left(14.0 * placement.depth() as f32))
+            .width(Fill)
+            .into()
+    } else {
+        content.into()
+    }
 }
 
 fn project_button(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
@@ -306,11 +337,18 @@ fn project_button(theme: &Theme, status: button::Status, selected: bool) -> butt
 
 fn details(app: &App) -> Element<'_, Message> {
     let content: Element<'_, Message> = match (app.selected(), app.snapshot.as_ref()) {
-        (Some(project), Some(snapshot)) => scrollable(project::card(project, &snapshot.config))
-            .id(DETAILS_SCROLL)
-            .width(Fill)
-            .height(Fill)
-            .into(),
+        (Some(project), Some(snapshot)) => scrollable(project::card(
+            project,
+            &snapshot.config,
+            app.selected_group(),
+            app.activity(&project.path),
+            app.editor.is_some(),
+            app.scanning,
+        ))
+        .id(DETAILS_SCROLL)
+        .width(Fill)
+        .height(Fill)
+        .into(),
         _ => container(caption(
             if app.scanning {
                 "Scanning projects…"
@@ -326,7 +364,7 @@ fn details(app: &App) -> Element<'_, Message> {
 }
 
 fn unreadable(app: &App) -> Option<Element<'_, Message>> {
-    let unreadable = &app.snapshot.as_ref()?.catalogue.unreadable;
+    let unreadable = &app.snapshot.as_ref()?.unreadable;
     if unreadable.is_empty() {
         return None;
     }

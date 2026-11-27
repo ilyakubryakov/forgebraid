@@ -41,7 +41,7 @@ pub struct Status {
 
 impl Status {
     pub fn upstream_gone(&self) -> bool {
-        self.upstream.is_some() && self.ahead.is_none()
+        self.head.is_some() && self.upstream.is_some() && self.ahead.is_none()
     }
 }
 
@@ -96,16 +96,31 @@ pub enum GitError {
 pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub fn output_with_timeout(
-    mut command: Command,
+    command: Command,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, GitError> {
-    use std::io::Read;
+    output_with_input(command, None, timeout)
+}
+
+pub fn output_with_input(
+    mut command: Command,
+    input: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, GitError> {
+    use std::io::{Read, Write};
     use std::process::Stdio;
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        stdin.write_all(bytes)?;
+    }
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
     let out_reader = std::thread::spawn(move || {
@@ -298,7 +313,11 @@ pub fn remotes(dir: &Path) -> Result<Vec<Remote>, GitError> {
             let fetch = urls(dir, name, false)?;
             let push = urls(dir, name, true)?;
             let url = fetch.first().cloned().unwrap_or_default();
-            let push_urls: Vec<String> = push.into_iter().filter(|push| *push != url).collect();
+            let push_urls: Vec<String> = if push.len() == 1 && push[0] == url {
+                Vec::new()
+            } else {
+                push
+            };
             Ok(Remote {
                 name: name.to_owned(),
                 location: RemoteLocation::parse(&url),
@@ -369,7 +388,7 @@ fn run_bytes(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<Vec<u8>, Git
         Some(code) if ok_codes.contains(&code) => Ok(output.stdout),
         _ => Err(GitError::Failed {
             args: args.join(" "),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            stderr: redact_url(String::from_utf8_lossy(&output.stderr).trim()),
         }),
     }
 }

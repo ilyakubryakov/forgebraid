@@ -1,7 +1,9 @@
 mod app;
 mod catalogue;
+mod project_actions;
 mod theme;
 mod views;
+mod worker;
 
 use std::path::PathBuf;
 
@@ -19,6 +21,13 @@ pub(crate) struct Args {
     root: Option<PathBuf>,
     #[arg(long, value_name = "FILE", help = "Use this ForgeBraid config file")]
     config: Option<PathBuf>,
+    #[arg(
+        long,
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(1..=u32::MAX as u64),
+        help = "Project scan timeout in seconds"
+    )]
+    scan_timeout_secs: u64,
     #[arg(
         long,
         value_name = "FILE",

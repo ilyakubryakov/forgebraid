@@ -1,18 +1,31 @@
+mod git_actions;
+
+use std::path::Path;
+
 use forgebraid_core::discovery::{Marker, PROJECT_FILE};
 use forgebraid_core::git::{CheckoutKind, GitState, Status};
+use forgebraid_core::references::{Form, Kind, Report};
 use forgebraid_core::remote::Ownership;
 use forgebraid_core::{Config, Project};
 use iced::alignment::Vertical;
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, text, tooltip};
+use iced::widget::{Column, button, column, container, row, text, tooltip};
 use iced::{Element, Fill, Font, border};
 
-use crate::app::Message;
+use crate::app::{Message, ProjectMessage};
 use crate::catalogue::{ProjectKind, group_label, name, remote_address};
+use crate::project_actions::{OpenAction, ProjectActivity};
 
 use super::{Tone, badge, caption, heading};
 
-pub(super) fn card<'a>(project: &'a Project, config: &'a Config) -> Element<'a, Message> {
+pub(super) fn card<'a>(
+    project: &'a Project,
+    config: &'a Config,
+    group: Option<&Path>,
+    activity: &'a ProjectActivity,
+    has_editor: bool,
+    scanning: bool,
+) -> Element<'a, Message> {
     let kind = ProjectKind::of(project);
     let header = column![
         row![
@@ -36,7 +49,7 @@ pub(super) fn card<'a>(project: &'a Project, config: &'a Config) -> Element<'a, 
     let overview = section(
         "Project",
         column![
-            field("Group", group_label(project.group.as_deref())),
+            field("Group", group_label(group)),
             project
                 .nested_in
                 .as_ref()
@@ -58,10 +71,21 @@ pub(super) fn card<'a>(project: &'a Project, config: &'a Config) -> Element<'a, 
     container(
         column![
             header,
-            actions(project.git.is_some()),
+            open_actions(&project.path, has_editor),
+            activity
+                .open_error
+                .as_deref()
+                .map(|error| super::notice("Open failed", error)),
             overview,
             git_section(project.git.as_ref()),
+            project.git.as_ref().map(|git| git_actions::panel(
+                &project.path,
+                git,
+                activity,
+                scanning
+            )),
             project.git.as_ref().map(|git| remotes(git, config)),
+            incoming_references(&project.path, activity),
             agents(project),
         ]
         .spacing(14)
@@ -104,7 +128,11 @@ fn git_section(git: Option<&GitState>) -> Element<'_, Message> {
 
 fn git_status(status: &Status) -> Element<'_, Message> {
     let branch = status.branch.as_deref().unwrap_or("Detached HEAD");
-    let upstream = status.upstream.as_deref().unwrap_or("None");
+    let upstream = match status.upstream.as_deref() {
+        Some(upstream) if status.upstream_gone() => format!("{upstream} (upstream gone)"),
+        Some(upstream) => upstream.to_owned(),
+        None => String::from("None"),
+    };
     let ahead = status
         .ahead
         .map_or_else(|| String::from("-"), |count| count.to_string());
@@ -207,26 +235,132 @@ fn agents(project: &Project) -> Element<'_, Message> {
     section("Coding agents", body)
 }
 
-fn actions(has_git: bool) -> Element<'static, Message> {
-    let mut actions = vec!["Open folder", "Open editor", "Open terminal"];
-    if has_git {
-        actions.extend(["Diff", "Commit", "Fetch", "Pull (fast-forward)", "Push"]);
-    }
-
-    row(actions.into_iter().map(|label| {
-        tooltip(
-            button(text(label).size(13))
-                .padding([5, 9])
-                .style(button::secondary),
-            text("coming soon").size(12),
-            tooltip::Position::Bottom,
+fn open_actions(path: &Path, has_editor: bool) -> Element<'static, Message> {
+    let editor = if has_editor {
+        action_button(
+            path,
+            "Open in editor",
+            Some(ProjectMessage::Open(OpenAction::Editor)),
         )
-        .style(container::rounded_box)
         .into()
-    }))
+    } else {
+        disabled_action(
+            "Open in editor",
+            "Set VISUAL or EDITOR to choose an editor.",
+        )
+    };
+    row![
+        action_button(
+            path,
+            "Open folder",
+            Some(ProjectMessage::Open(OpenAction::Folder))
+        ),
+        editor,
+        disabled_action("Open terminal", "coming soon"),
+        disabled_action("Agent sessions", "coming soon"),
+    ]
     .spacing(6)
     .wrap()
     .into()
+}
+
+fn action_button(
+    path: &Path,
+    label: &'static str,
+    message: Option<ProjectMessage>,
+) -> button::Button<'static, Message> {
+    button(text(label).size(13))
+        .padding([5, 9])
+        .style(button::secondary)
+        .on_press_maybe(message.map(|message| Message::Project(path.to_owned(), message)))
+}
+
+fn disabled_action(label: &'static str, reason: &'static str) -> Element<'static, Message> {
+    tooltip(
+        button(text(label).size(13))
+            .padding([5, 9])
+            .style(button::secondary),
+        text(reason).size(12),
+        tooltip::Position::Bottom,
+    )
+    .style(container::rounded_box)
+    .into()
+}
+
+fn incoming_references<'a>(path: &Path, activity: &'a ProjectActivity) -> Element<'a, Message> {
+    let button = action_button(
+        path,
+        if activity.finding_references {
+            "Searching…"
+        } else {
+            "Find references"
+        },
+        (!activity.finding_references).then_some(ProjectMessage::FindReferences),
+    );
+    let report = activity.references.as_ref().map(|result| match result {
+        Ok(report) => reference_results(report),
+        Err(error) => super::notice("Reference search failed", error.as_str()),
+    });
+    section("Referenced by", column![button, report].spacing(8).into())
+}
+
+fn reference_results(report: &Report) -> Element<'_, Message> {
+    let mut files = Column::new().spacing(10).width(Fill);
+    for matches in report
+        .references
+        .chunk_by(|left, right| left.file == right.file)
+    {
+        files = files.push(
+            column![
+                heading(matches[0].file.display().to_string(), 13),
+                column(matches.iter().map(|reference| {
+                    row![
+                        mono(format!("{}:{}", reference.line, reference.column)),
+                        (reference.kind == Kind::History).then(|| badge("History", Tone::Neutral)),
+                        (reference.form == Form::RootRelative)
+                            .then(|| badge("Possible", Tone::Warning)),
+                        mono(reference.excerpt.as_str()),
+                    ]
+                    .spacing(6)
+                    .wrap()
+                    .into()
+                }))
+                .spacing(4)
+            ]
+            .spacing(4),
+        );
+    }
+    let summary = format!(
+        "{} references · {} files scanned",
+        report.references.len(),
+        report.files_scanned
+    );
+    let details = [
+        ("Unreadable paths", report.unreadable.as_slice()),
+        ("Skipped large files", report.skipped_large.as_slice()),
+    ];
+    let scan_issues = column(
+        details
+            .into_iter()
+            .filter(|(_, paths)| !paths.is_empty())
+            .map(|(label, paths)| {
+                column![
+                    heading(format!("{label} ({})", paths.len()), 13),
+                    column(
+                        paths
+                            .iter()
+                            .map(|path| mono(path.display().to_string()).into())
+                    )
+                    .spacing(2),
+                ]
+                .spacing(4)
+                .into()
+            }),
+    )
+    .spacing(6);
+    column![caption(summary, 13), scan_issues, files]
+        .spacing(10)
+        .into()
 }
 
 fn count(label: &'static str, count: u32) -> Element<'static, Message> {

@@ -133,7 +133,7 @@ impl SemanticRoles {
     }
 }
 
-fn load_theme(path: &Path) -> Result<Theme> {
+pub fn load_theme(path: &Path) -> Result<Theme> {
     read_palette(path).with_context(|| format!("Cannot load theme file {}", path.display()))
 }
 

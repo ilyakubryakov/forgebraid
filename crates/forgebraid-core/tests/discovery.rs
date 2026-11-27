@@ -300,3 +300,35 @@ fn untracked_files_are_counted_even_when_hidden_by_config() {
         .unwrap();
     assert_eq!(status.changes.untracked, 1);
 }
+
+#[test]
+fn push_url_equal_to_a_work_fetch_url_is_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = root.path().join("tool");
+    repo(&tool, Some("git@gitlab.example.com:corp/tool.git"));
+    git(
+        &tool,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "git@gitlab.example.com:corp/tool.git",
+        ],
+    );
+    git(
+        &tool,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "ssh://git@git.example.org/alice/tool.git",
+        ],
+    );
+    let catalogue = scan(root.path(), &config(), &ScanOptions::default()).unwrap();
+    let remote = &find(&catalogue, "tool").git.as_ref().unwrap().remotes[0];
+    assert_eq!(remote.push_urls.len(), 2, "{:?}", remote.push_urls);
+}
