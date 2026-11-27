@@ -1,3 +1,5 @@
+mod hub;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -55,6 +57,8 @@ enum Command {
         #[command(subcommand)]
         action: GitAction,
     },
+    #[command(flatten)]
+    Hub(hub::HubCommand),
 }
 
 #[derive(Subcommand)]
@@ -170,6 +174,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Git { project, action } => run_git(&project, &config, action)?,
+        Command::Hub(command) => hub::run(command, &config)?,
     }
     Ok(())
 }

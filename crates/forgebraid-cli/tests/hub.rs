@@ -1,0 +1,153 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+struct Sandbox {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for sub in ["home", "proc", "xdg", "project"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        Self { _dir: dir, root }
+    }
+
+    fn project(&self) -> PathBuf {
+        self.root.join("project")
+    }
+
+    fn fbraid(&self, args: &[&str]) -> Output {
+        let config = self.root.join("config.toml");
+        if !config.exists() {
+            write(
+                &config,
+                "tmux_socket = \"agents\"\nlaunch_via_shell = false\n",
+            );
+        }
+        Command::new(env!("CARGO_BIN_EXE_fbraid"))
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("xdg"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_COWORK_MEMORY_PATH_OVERRIDE")
+            .env_remove("CLAUDE_CODE_REMOTE_MEMORY_DIR")
+            .output()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let output = self.fbraid(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn open_dry_run_prints_argv_without_spawning() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.project();
+    let dir = project.to_str().unwrap();
+    let plan = sandbox.json(&[
+        "open",
+        "codex",
+        dir,
+        "--resume",
+        "abc-1",
+        "--dry-run",
+        "--json",
+    ]);
+    let argv: Vec<&str> = plan["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(argv[0], "kitty");
+    let tmux = argv.iter().position(|arg| *arg == "tmux").unwrap();
+    assert_eq!(&argv[tmux + 1..tmux + 3], ["-L", "agents"]);
+    assert_eq!(&argv[argv.len() - 3..], ["codex", "resume", "abc-1"]);
+    assert_eq!(plan["session_name"], "project-codex-abc-1");
+
+    let text = sandbox.fbraid(&["open", "claude", dir, "--continue", "--dry-run"]);
+    assert!(text.status.success());
+    let line = String::from_utf8(text.stdout).unwrap();
+    assert!(line.starts_with("kitty --class forgebraid-agent"), "{line}");
+    assert!(line.trim_end().ends_with("claude --continue"), "{line}");
+
+    let bad = sandbox.fbraid(&["open", "agy", dir, "--resume", "--x", "--dry-run"]);
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn sessions_agents_and_memory_read_fake_homes() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.project();
+    let slug: String = project
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let folder = sandbox.root.join("home/.claude/projects").join(&slug);
+    let record = serde_json::json!({
+        "type": "user", "sessionId": "s-1", "cwd": project, "entrypoint": "cli",
+        "timestamp": "2026-05-01T12:00:00Z", "message": {"content": "hello there"}
+    });
+    write(&folder.join("s-1.jsonl"), &format!("{record}\n"));
+    write(
+        &folder.join("memory/MEMORY.md"),
+        "- [Note](note.md) - a note\n",
+    );
+    write(&folder.join("memory/note.md"), "---\nname: note\n---\nx\n");
+    write(&project.join("AGENTS.md"), "shared\n");
+    write(&project.join("CLAUDE.md"), "@AGENTS.md\n");
+
+    let proc_root = sandbox.root.join("proc");
+    let sessions = sandbox.json(&[
+        "sessions",
+        project.to_str().unwrap(),
+        "--json",
+        "--proc-root",
+        proc_root.to_str().unwrap(),
+    ]);
+    assert_eq!(sessions["sessions"][0]["id"], "s-1");
+    assert_eq!(sessions["sessions"][0]["title"], "hello there");
+
+    let agents = sandbox.json(&["agents", project.to_str().unwrap(), "--json"]);
+    assert_eq!(agents["drift"][0]["relation"]["kind"], "same");
+    assert_eq!(agents["drift"][0]["relation"]["via"], "import");
+
+    let memory = sandbox.json(&["memory", project.to_str().unwrap(), "--json"]);
+    assert_eq!(memory["problems"].as_array().unwrap().len(), 0);
+    assert_eq!(memory["files"][0]["name"], "note");
+
+    let text = sandbox.fbraid(&[
+        "sessions",
+        project.to_str().unwrap(),
+        "--proc-root",
+        proc_root.to_str().unwrap(),
+    ]);
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("hello there")
+    );
+}

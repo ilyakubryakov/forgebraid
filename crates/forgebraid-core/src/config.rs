@@ -11,6 +11,9 @@ pub struct Config {
     #[serde(default)]
     pub personal_remotes: Vec<String>,
     pub reference_roots: Option<Vec<PathBuf>>,
+    pub tmux_socket: Option<String>,
+    pub launch_via_shell: Option<bool>,
+    pub terminal: Option<Vec<String>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +78,10 @@ impl Config {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    pub fn launch_via_shell(&self) -> bool {
+        self.launch_via_shell.unwrap_or(true)
     }
 
     pub fn ownership(&self, location: &RemoteLocation) -> Ownership {
