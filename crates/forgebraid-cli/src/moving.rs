@@ -112,7 +112,11 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("cannot create {}", parent.display()))?;
             }
-            moves::write_plan(&plan, &path)?;
+            if force {
+                moves::write_plan(&plan, &path)?;
+            } else {
+                moves::write_new_plan(&plan, &path)?;
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {

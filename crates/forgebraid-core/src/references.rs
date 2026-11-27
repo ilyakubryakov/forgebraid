@@ -110,6 +110,7 @@ pub struct Report {
 
 #[derive(Default)]
 struct Collected {
+    history_links: HashSet<PathBuf>,
     files: Vec<PathBuf>,
     symlinks: Vec<PathBuf>,
     unreadable: Vec<PathBuf>,
@@ -149,7 +150,9 @@ pub fn find(search: &Search) -> Report {
     let target = absolute(&search.target);
     let mut collected = Collected::default();
     for root in &search.roots {
-        collect(&absolute(root), &mut collected, true);
+        let root = absolute(root);
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        collect(&root, &mut collected, true);
     }
     collected.files.sort();
     collected.files.dedup();
@@ -160,7 +163,15 @@ pub fn find(search: &Search) -> Report {
     let (mut references, unreadable_files) = scan_files(
         &collected.files,
         |file| !search.include_inside && file.starts_with(&target),
-        |file, bytes| matcher.scan_file(file, bytes),
+        |file, bytes| {
+            let mut found = matcher.scan_file(file, bytes);
+            if collected.history_links.contains(file) {
+                for reference in &mut found {
+                    reference.kind = Kind::History;
+                }
+            }
+            found
+        },
     );
     let failed = Mutex::new(unreadable_files);
     for link in &collected.symlinks {
@@ -225,7 +236,8 @@ pub fn find_outgoing(project: &Path) -> Report {
             continue;
         }
         let base = link.parent().unwrap_or(Path::new("/"));
-        let resolved = normalize(&base.join(&destination));
+        let resolved = std::fs::canonicalize(base.join(&destination))
+            .unwrap_or_else(|_| normalize(&base.join(&destination)));
         if resolved.starts_with(&project) {
             continue;
         }
@@ -318,7 +330,11 @@ fn collect(path: &Path, collected: &mut Collected, is_root: bool) {
     };
     if metadata.is_file() {
         let file = if link.file_type().is_symlink() {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+            let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            if is_history(path) {
+                collected.history_links.insert(target.clone());
+            }
+            target
         } else {
             path.to_owned()
         };
@@ -853,7 +869,7 @@ pub fn percent_encode_unsafe(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
     for character in path.chars() {
         match character {
-            ' ' | '%' | '#' | '?' | '"' | '<' | '>' | '`' => {
+            ' ' | '%' | '#' | '?' | '"' | '<' | '>' | '`' | '(' | ')' | '[' | ']' => {
                 let mut buffer = [0; 4];
                 for byte in character.encode_utf8(&mut buffer).bytes() {
                     encoded.push_str(&format!("%{byte:02X}"));

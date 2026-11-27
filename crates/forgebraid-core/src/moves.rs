@@ -21,6 +21,8 @@ pub struct Plan {
     pub git_before: Vec<GitSnapshot>,
     #[serde(default)]
     pub adopt: bool,
+    #[serde(default)]
+    pub from_identity: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +227,12 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
                 .into(),
         );
     }
+    if !adopt && let Some(repository) = inside_other_repository(&to, &from) {
+        blockers.push(format!(
+            "destination is inside the repository {}; move it there by hand if that is intended",
+            repository.display()
+        ));
+    }
     if !adopt && git::checkout_kind(&from) == Some(CheckoutKind::Submodule) {
         blockers.push(
             "moving a submodule on its own is not supported; use `git mv` in the superproject"
@@ -390,6 +398,7 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
             steps.push(step);
         }
     }
+    let from_identity = identity(if adopt { &to } else { &from });
     if let Some(homes) = &request.agent_homes {
         let old = crate::hub::claude::project_folder(homes, &from);
         let new = crate::hub::claude::project_folder(homes, &to);
@@ -426,6 +435,7 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
         blockers,
         git_before,
         adopt,
+        from_identity,
     })
 }
 
@@ -455,6 +465,7 @@ fn relink(reference: &Reference, context: &Context) -> Step {
                     .ok()
                     .map(|rest| join_rest(to, rest))
             })
+            .map(|new| keep_link_slash(&reference.matched, new))
             .unwrap_or_else(|| context.map(&reference.resolves_to))
     } else {
         let base = link_after.parent().unwrap_or(Path::new("/"));
@@ -470,6 +481,14 @@ fn relink(reference: &Reference, context: &Context) -> Step {
         link_after,
         old,
         new,
+    }
+}
+
+fn keep_link_slash(old: &str, new: PathBuf) -> PathBuf {
+    if old.ends_with('/') {
+        PathBuf::from(format!("{}/", new.display()))
+    } else {
+        new
     }
 }
 
@@ -725,36 +744,36 @@ impl Journal {
     fn append(&self, entry: &LogEntry) -> Result<(), MoveError> {
         use std::io::Write;
         let path = self.log_path();
+        let cut_short = std::fs::read(&path)
+            .map(|bytes| bytes.last().is_some_and(|&byte| byte != b'\n'))
+            .unwrap_or(false);
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(io(&path))?;
-        let line = serde_json::to_string(entry)
+        let mut line = serde_json::to_string(entry)
             .map_err(|error| MoveError::Journal(path.clone(), error.to_string()))?;
+        if cut_short {
+            line.insert(0, '\n');
+        }
         writeln!(file, "{line}").map_err(io(&path))?;
         file.sync_all().map_err(io(&path))
     }
 
     fn entries(&self) -> Result<Vec<LogEntry>, MoveError> {
         let path = self.log_path();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(io(&path)(error)),
         };
-        let lines: Vec<&str> = text.lines().collect();
-        let mut entries = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            match serde_json::from_str(line) {
-                Ok(entry) => entries.push(entry),
-                // A crash can cut the last line short; every step is re-checked against the
-                // file system during rollback, so a lost last line loses no information.
-                Err(_) if index + 1 == lines.len() => {}
-                Err(error) => return Err(MoveError::Journal(path.clone(), error.to_string())),
-            }
-        }
-        Ok(entries)
+        // A crash can leave a cut-off line; rollback checks every step against the file
+        // system anyway, so unreadable lines are skipped instead of blocking a rollback.
+        Ok(bytes
+            .split(|&byte| byte == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .collect())
     }
 
     pub fn plan(&self) -> Result<Plan, MoveError> {
@@ -762,10 +781,16 @@ impl Journal {
     }
 }
 
+pub fn write_new_plan(plan: &Plan, path: &Path) -> Result<(), MoveError> {
+    let text = serde_json::to_string_pretty(plan)
+        .map_err(|error| MoveError::Journal(path.to_owned(), error.to_string()))?;
+    write_new(path, text.as_bytes()).map_err(io(path))
+}
+
 pub fn write_plan(plan: &Plan, path: &Path) -> Result<(), MoveError> {
     let text = serde_json::to_string_pretty(plan)
         .map_err(|error| MoveError::Journal(path.to_owned(), error.to_string()))?;
-    write_atomic(path, text.as_bytes(), None)
+    write_atomic(path, text.as_bytes(), None, None)
 }
 
 pub fn read_plan(path: &Path) -> Result<Plan, MoveError> {
@@ -865,8 +890,12 @@ pub fn apply(
             blockers.push(format!("{} no longer exists", plan.from.display()));
         }
     }
-    let journal_root = references::absolute(journal_root);
-    if journal_root.starts_with(&plan.from) || journal_root.starts_with(&plan.to) {
+    let journal_root = resolve_existing_prefix(&references::absolute(journal_root));
+    let moved = resolve_existing_prefix(&plan.from);
+    if journal_root.starts_with(&moved)
+        || journal_root.starts_with(&plan.from)
+        || journal_root.starts_with(&plan.to)
+    {
         blockers.push("the journal folder must be outside the moved folder".into());
     }
     if !plan.adopt && !same_filesystem(&plan.from, &plan.to) {
@@ -1011,7 +1040,7 @@ fn run_step(step: &Step, created_dirs: &[PathBuf]) -> Result<(), MoveError> {
             if digest(new.as_bytes()) != *after {
                 return Err(MoveError::Changed(file_after.clone()));
             }
-            write_atomic(file_after, new.as_bytes(), Some(file_after))
+            write_atomic(file_after, new.as_bytes(), Some(file_after), Some(before))
         }
         Step::Relink {
             link_after,
@@ -1031,22 +1060,13 @@ fn run_step(step: &Step, created_dirs: &[PathBuf]) -> Result<(), MoveError> {
 pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
     let plan = journal.plan()?;
     let entries = journal.entries()?;
-    let mut touched: Vec<usize> = Vec::new();
     let mut created: std::collections::HashMap<usize, Vec<PathBuf>> = Default::default();
     for entry in &entries {
-        match entry.status {
-            Status::Started | Status::Applied => {
-                if !touched.contains(&entry.step) {
-                    touched.push(entry.step);
-                }
-                if !entry.created_dirs.is_empty() {
-                    created.insert(entry.step, entry.created_dirs.clone());
-                }
-            }
-            Status::RolledBack => touched.retain(|step| *step != entry.step),
+        if !entry.created_dirs.is_empty() {
+            created.insert(entry.step, entry.created_dirs.clone());
         }
     }
-    touched.sort_unstable();
+    let touched: Vec<usize> = (0..plan.steps.len()).collect();
     for &index in touched.iter().rev() {
         let Some(step) = plan.steps.get(index) else {
             return Err(MoveError::Journal(
@@ -1067,6 +1087,9 @@ pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
                     Err(error) => return Err(io(file_after)(error)),
                 };
                 let backup = journal.backup(index);
+                if !backup.exists() {
+                    continue;
+                }
                 match current.as_deref().map(digest) {
                     Some(hash) if hash == *after => {
                         let original = std::fs::read(&backup).map_err(io(&backup))?;
@@ -1076,15 +1099,33 @@ pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
                                 "backup does not match the original; restore by hand".into(),
                             ));
                         }
-                        write_atomic(file_after, &original, Some(file_after))?;
+                        write_atomic(file_after, &original, Some(file_after), Some(after))?;
                     }
                     Some(hash) if hash == *before => {}
+                    None if !(file_after.starts_with(&plan.to) && !plan.to.exists()) => {
+                        return Err(MoveError::Journal(
+                            file_after.clone(),
+                            format!(
+                                "was removed after the move; its original is in {}",
+                                backup.display()
+                            ),
+                        ));
+                    }
                     None => {}
                     Some(_) => return Err(MoveError::NewerEdit(file_after.clone(), backup)),
                 }
             }
             Step::MoveDirectory { from, to } => {
                 let moved = to.symlink_metadata().is_ok() && from.symlink_metadata().is_err();
+                if moved && plan.from_identity.is_some() && identity(to) != plan.from_identity {
+                    return Err(MoveError::Journal(
+                        journal.dir.clone(),
+                        format!(
+                            "{} is not the folder that was moved; resolve by hand",
+                            to.display()
+                        ),
+                    ));
+                }
                 if moved {
                     rename_noreplace(to, from).map_err(io(to))?;
                 } else if to.symlink_metadata().is_ok() {
@@ -1109,8 +1150,8 @@ pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
             } => match std::fs::read_link(link_after) {
                 Ok(current) if current == *new => replace_link(link_after, new, old)?,
                 Ok(current) if current == *old => {}
-                Err(_) => {}
-                Ok(_) => return Err(MoveError::Changed(link_after.clone())),
+                Err(_) if link_after.symlink_metadata().is_err() && !plan.to.exists() => {}
+                Err(_) | Ok(_) => return Err(MoveError::Changed(link_after.clone())),
             },
             Step::MoveAgentData { from, to, .. } => {
                 if to.symlink_metadata().is_ok() && from.symlink_metadata().is_err() {
@@ -1202,7 +1243,11 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
                     .steps
                     .iter()
                     .filter_map(|step| match step {
-                        Step::EditFile { file_after, .. } => file_after
+                        Step::EditFile { file_after, .. }
+                        | Step::Relink {
+                            link_after: file_after,
+                            ..
+                        } => file_after
                             .strip_prefix(&snapshot.path_after)
                             .ok()
                             .map(|rest| rest.to_string_lossy().into_owned()),
@@ -1214,7 +1259,8 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
                         .filter(|entry| {
                             !entry
                                 .split_once(' ')
-                                .is_some_and(|(_, path)| edited.iter().any(|file| file == path))
+                                .and_then(|(_, rest)| rest.rsplit_once(' '))
+                                .is_some_and(|(path, _)| edited.iter().any(|file| file == path))
                         })
                         .collect()
                 };
@@ -1252,6 +1298,19 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
             Step::RepairWorktrees {
                 worktrees: listed, ..
             } => worktrees.extend(listed.iter().cloned()),
+            Step::EditFile {
+                file_after, after, ..
+            } if std::fs::read(file_after)
+                .map(|bytes| digest(&bytes))
+                .ok()
+                .as_deref()
+                != Some(after.as_str()) =>
+            {
+                result.problems.push(format!(
+                    "{} changed or disappeared after the move",
+                    file_after.display()
+                ));
+            }
             Step::MoveAgentData { to, .. } if !to.is_dir() => {
                 result
                     .problems
@@ -1355,6 +1414,48 @@ fn linked_worktrees(repository: &Path) -> Result<Vec<PathBuf>, MoveError> {
         .collect())
 }
 
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let mut existing = path.to_owned();
+    let mut rest = Vec::new();
+    while std::fs::canonicalize(&existing).is_err() {
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name.to_owned());
+                existing = parent.to_owned();
+            }
+            _ => return path.to_owned(),
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for name in rest.into_iter().rev() {
+        resolved.push(name);
+    }
+    resolved
+}
+
+fn inside_other_repository(to: &Path, from: &Path) -> Option<PathBuf> {
+    let mut existing = to.parent()?;
+    while !existing.exists() {
+        existing = existing.parent()?;
+    }
+    let output = git::command(existing)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let toplevel = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end());
+    (!toplevel.starts_with(from)).then_some(toplevel)
+}
+
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    path.symlink_metadata()
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -1374,23 +1475,21 @@ fn module_config_files(modules: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack = vec![modules.to_owned()];
     while let Some(dir) = stack.pop() {
+        let is_git_dir = dir.join("HEAD").is_file() && dir.join("config").is_file();
+        if is_git_dir {
+            found.push(dir.join("config"));
+            let nested = dir.join("modules");
+            if nested.is_dir() {
+                stack.push(nested);
+            }
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir()
-                && !matches!(
-                    entry.file_name().to_str(),
-                    Some("objects" | "refs" | "logs")
-                )
-            {
-                stack.push(path);
-            } else if kind.is_file() && entry.file_name() == "config" {
-                found.push(path);
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                stack.push(entry.path());
             }
         }
     }
@@ -1403,7 +1502,12 @@ fn changed_set(repository: &Path) -> Vec<String> {
         .map(|files| {
             files
                 .into_iter()
-                .map(|file| format!("{}{} {}", file.staged, file.unstaged, file.path))
+                .map(|file| {
+                    let content = std::fs::read(repository.join(&file.raw_path))
+                        .map(|bytes| digest(&bytes))
+                        .unwrap_or_default();
+                    format!("{}{} {} {content}", file.staged, file.unstaged, file.path)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1563,9 +1667,11 @@ fn digest(bytes: &[u8]) -> String {
 
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
@@ -1593,8 +1699,10 @@ fn temporary_name(path: &Path) -> PathBuf {
 fn write_atomic(
     path: &Path,
     bytes: &[u8],
-    keep_permissions_of: Option<&Path>,
+    keep_metadata_of: Option<&Path>,
+    expected: Option<&str>,
 ) -> Result<(), MoveError> {
+    use std::os::unix::fs::MetadataExt;
     if path
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.file_type().is_symlink())
@@ -1604,21 +1712,85 @@ fn write_atomic(
             "refusing to replace a symlink with a file".into(),
         ));
     }
-    let permissions = keep_permissions_of
-        .and_then(|source| std::fs::metadata(source).ok())
-        .map(|metadata| metadata.permissions());
+    let original = keep_metadata_of.and_then(|source| std::fs::metadata(source).ok());
     let temporary = temporary_name(path);
     let result = (|| {
         write_new(&temporary, bytes)?;
-        if let Some(permissions) = permissions {
-            std::fs::set_permissions(&temporary, permissions)?;
+        if let Some(metadata) = &original {
+            std::fs::set_permissions(&temporary, metadata.permissions())?;
+            let _ = std::os::unix::fs::chown(&temporary, None, Some(metadata.gid()));
+            copy_xattrs(keep_metadata_of.unwrap_or(path), &temporary);
         }
-        std::fs::rename(&temporary, path)
+        Ok(())
     })();
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = std::fs::remove_file(&temporary);
+        return Err(io(path)(error));
     }
-    result.map_err(io(path))
+    if let Some(expected) = expected {
+        let current = std::fs::read(path).map_err(io(path))?;
+        if digest(&current) != expected {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(MoveError::Changed(path.to_owned()));
+        }
+    }
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        io(path)(error)
+    })
+}
+
+fn copy_xattrs(from: &Path, to: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(from_c), Ok(to_c)) = (
+        CString::new(from.as_os_str().as_bytes()),
+        CString::new(to.as_os_str().as_bytes()),
+    ) else {
+        return;
+    };
+    // SAFETY: the paths are valid NUL-terminated strings and every buffer passed to the
+    // xattr calls is allocated with the length given to them.
+    unsafe {
+        let size = libc::llistxattr(from_c.as_ptr(), std::ptr::null_mut(), 0);
+        if size <= 0 {
+            return;
+        }
+        let mut names = vec![0u8; size as usize];
+        let size = libc::llistxattr(from_c.as_ptr(), names.as_mut_ptr().cast(), names.len());
+        if size <= 0 {
+            return;
+        }
+        for name in names[..size as usize].split(|&byte| byte == 0) {
+            if name.is_empty() {
+                continue;
+            }
+            let Ok(name_c) = CString::new(name) else {
+                continue;
+            };
+            let length = libc::lgetxattr(from_c.as_ptr(), name_c.as_ptr(), std::ptr::null_mut(), 0);
+            if length < 0 {
+                continue;
+            }
+            let mut value = vec![0u8; length as usize];
+            let length = libc::lgetxattr(
+                from_c.as_ptr(),
+                name_c.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            );
+            if length < 0 {
+                continue;
+            }
+            libc::lsetxattr(
+                to_c.as_ptr(),
+                name_c.as_ptr(),
+                value.as_ptr().cast(),
+                length as usize,
+                0,
+            );
+        }
+    }
 }
 
 fn plan_id() -> String {

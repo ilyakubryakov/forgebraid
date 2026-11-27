@@ -454,3 +454,63 @@ fn adopt_a_folder_that_was_moved_by_hand() {
     let notes = std::fs::read_to_string(world.root.join("personal/other/notes.md")).unwrap();
     assert!(notes.contains(&format!("abs {}/README.md", world.from.display())));
 }
+
+#[test]
+fn journal_reached_through_a_symlink_inside_the_folder_is_refused() {
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    std::fs::create_dir_all(world.from.join(".journal")).unwrap();
+    let alias = world.base.join("journal-alias");
+    std::os::unix::fs::symlink(world.from.join(".journal"), &alias).unwrap();
+    let error = moves::apply(&plan, &request, &alias).unwrap_err();
+    assert!(error.to_string().contains("journal"), "{error}");
+    assert!(world.from.exists());
+}
+
+#[test]
+fn rollback_survives_a_cut_off_journal_line() {
+    let world = world();
+    let before = snapshot(&world.base);
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    let journal = moves::apply(&plan, &request, &world.journal).unwrap();
+    let log = journal.dir.join("log.jsonl");
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes.truncate(bytes.len() - 7);
+    bytes.extend_from_slice(&[0xD0]);
+    std::fs::write(&log, bytes).unwrap();
+    moves::rollback(&journal).unwrap();
+    moves::rollback(&journal).unwrap();
+    assert_same(&before, &snapshot(&world.base));
+}
+
+#[test]
+fn history_behind_a_symlink_is_not_edited() {
+    let world = world();
+    let shared = world.base.join("shared.data");
+    std::fs::write(&shared, format!("{}\n", world.from.display())).unwrap();
+    std::os::unix::fs::symlink(&shared, world.home.join(".config/app/extra.jsonl")).unwrap();
+    let plan = moves::plan(&world.request()).unwrap();
+    assert!(
+        !plan.steps.iter().any(
+            |step| matches!(step, Step::EditFile { file, .. } if file.ends_with("shared.data"))
+        )
+    );
+}
+
+#[test]
+fn verify_notices_an_edited_file_removed_after_the_move() {
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    moves::apply(&plan, &request, &world.journal).unwrap();
+    std::fs::remove_file(world.home.join(".config/app/app.conf")).unwrap();
+    let verification = moves::verify(&plan, &request);
+    assert!(
+        verification
+            .problems
+            .iter()
+            .any(|problem| problem.contains("app.conf"))
+    );
+}
