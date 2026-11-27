@@ -851,6 +851,69 @@ impl Journal {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct JournalSummary {
+    pub id: String,
+    pub dir: PathBuf,
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub adopt: bool,
+    pub total_steps: usize,
+    pub applied_steps: usize,
+    pub rolled_back_steps: usize,
+}
+
+impl JournalSummary {
+    pub fn fully_applied(&self) -> bool {
+        self.applied_steps == self.total_steps && self.rolled_back_steps == 0
+    }
+
+    pub fn rolled_back(&self) -> bool {
+        self.rolled_back_steps > 0
+    }
+}
+
+impl Journal {
+    pub fn summary(&self) -> Result<JournalSummary, MoveError> {
+        let plan = self.plan()?;
+        let entries = self.entries()?;
+        let count = |status: Status| {
+            let mut steps: Vec<usize> = entries
+                .iter()
+                .filter(|entry| entry.status == status)
+                .map(|entry| entry.step)
+                .collect();
+            steps.sort_unstable();
+            steps.dedup();
+            steps.len()
+        };
+        Ok(JournalSummary {
+            id: plan.id.clone(),
+            dir: self.dir.clone(),
+            from: plan.from.clone(),
+            to: plan.to.clone(),
+            adopt: plan.adopt,
+            total_steps: plan.steps.len(),
+            applied_steps: count(Status::Applied),
+            rolled_back_steps: count(Status::RolledBack),
+        })
+    }
+}
+
+pub fn journals(journal_root: &Path) -> Vec<JournalSummary> {
+    let mut found: Vec<JournalSummary> = std::fs::read_dir(journal_root)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_str().is_some_and(valid_id))
+                .filter_map(|entry| Journal { dir: entry.path() }.summary().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort_by(|a, b| b.id.cmp(&a.id));
+    found
+}
+
 pub fn write_new_plan(plan: &Plan, path: &Path) -> Result<(), MoveError> {
     let text = serde_json::to_string_pretty(plan)
         .map_err(|error| MoveError::Journal(path.to_owned(), error.to_string()))?;

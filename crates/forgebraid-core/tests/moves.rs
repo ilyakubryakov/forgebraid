@@ -656,3 +656,17 @@ fn a_codex_config_behind_a_symlink_is_still_a_manual_check() {
         )
     );
 }
+
+#[test]
+fn journals_are_listed_with_their_state() {
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    let journal = moves::apply(&plan, &request, &world.journal).unwrap();
+    let listed = moves::journals(&world.journal);
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].fully_applied());
+    moves::rollback(&journal).unwrap();
+    let listed = moves::journals(&world.journal);
+    assert!(listed[0].rolled_back());
+}

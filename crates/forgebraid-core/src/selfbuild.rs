@@ -32,6 +32,7 @@ pub struct Installed {
     #[serde(serialize_with = "lossy::option")]
     pub previous: Option<PathBuf>,
     pub dirty_source: bool,
+    pub log: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -254,10 +255,11 @@ impl Builder {
         let dirty_source = crate::git::status(&self.source)
             .map(|status| !status.changes.is_clean())
             .unwrap_or(false);
-        self.cargo_step("build", &["build", "--release", "--locked", "--bins"])?;
+        let mut log = self.cargo_step("build", &["build", "--release", "--locked", "--bins"])?;
         if self.run_tests {
-            self.cargo_step("test", &["test", "--release", "--locked"])?;
+            log.push_str(&self.cargo_step("test", &["test", "--release", "--locked"])?);
         }
+        let log = tail(&log, 20_000);
 
         let id = build_id();
         let builds = self.install_root.join("builds");
@@ -290,34 +292,35 @@ impl Builder {
             dir,
             previous,
             dirty_source,
+            log,
         })
     }
 
-    fn cargo_step(&self, step: &str, args: &[&str]) -> Result<(), BuildError> {
-        let mut command = Command::new(&self.cargo);
-        command
-            .current_dir(&self.source)
-            .args(args)
-            .arg("--target-dir")
-            .arg(&self.target_dir);
-        let output =
-            crate::git::output_with_timeout(command, BUILD_TIMEOUT).map_err(
-                |error| match error {
-                    crate::git::GitError::Timeout(seconds) => BuildError::Timeout {
-                        step: step.to_owned(),
-                        seconds,
-                    },
-                    other => BuildError::Step {
-                        step: step.to_owned(),
-                        output: other.to_string(),
-                    },
-                },
-            )?;
+    fn cargo_step(&self, step: &str, args: &[&str]) -> Result<String, BuildError> {
+        let make = || {
+            let mut command = Command::new(&self.cargo);
+            command
+                .current_dir(&self.source)
+                .args(args)
+                .arg("--target-dir")
+                .arg(&self.target_dir);
+            command
+        };
+        let output = run_retrying(make, BUILD_TIMEOUT).map_err(|error| match error {
+            crate::git::GitError::Timeout(seconds) => BuildError::Timeout {
+                step: step.to_owned(),
+                seconds,
+            },
+            other => BuildError::Step {
+                step: step.to_owned(),
+                output: other.to_string(),
+            },
+        })?;
+        let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stdout));
         if output.status.success() {
-            Ok(())
+            Ok(text)
         } else {
-            let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stdout));
             Err(BuildError::Step {
                 step: step.to_owned(),
                 output: tail(&text, 4000),

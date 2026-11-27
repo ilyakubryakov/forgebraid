@@ -20,6 +20,8 @@ pub enum OpError {
     WorkRemoteNeedsConfirmation { remote: String, url: String },
     #[error("{project} is not the root of a git checkout (git would act on {toplevel})")]
     NotCheckoutRoot { project: PathBuf, toplevel: String },
+    #[error("the branch moved after the push was confirmed; confirm again")]
+    HeadChanged,
     #[error("the push destinations changed after they were confirmed; confirm again")]
     DestinationsChanged,
     #[error("no paths given")]
@@ -179,6 +181,20 @@ pub fn push_checked(
         return Err(OpError::DestinationsChanged);
     }
     push(dir, config, request)
+}
+
+pub fn push_confirmed(
+    dir: &Path,
+    config: &Config,
+    request: &PushRequest,
+    confirmed: &[Destination],
+    expected_head: &str,
+) -> Result<(), OpError> {
+    let head = git::status(dir)?.head;
+    if head.as_deref() != Some(expected_head) {
+        return Err(OpError::HeadChanged);
+    }
+    push_checked(dir, config, request, confirmed)
 }
 
 pub fn push(dir: &Path, config: &Config, request: &PushRequest) -> Result<(), OpError> {
