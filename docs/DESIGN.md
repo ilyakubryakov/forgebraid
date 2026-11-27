@@ -1,6 +1,7 @@
 # ForgeBraid design
 
-Status: design stage. Section "Decisions" records what is settled and outranks the rest.
+Status: in development toward 1.0 (see `ROADMAP.md`). Section "Decisions" records what is
+settled and outranks the rest; "Provisional choices" are the team's, awaiting the owner.
 
 ## Goals
 
@@ -142,3 +143,13 @@ Made by the team while building; the owner confirms or changes them.
   if every step is one a fresh plan of the same move would make; removing steps is allowed.
 - Git reads time out after 60 seconds; pushes never recurse into submodules.
 - New dependencies: `serde_json`, `sha2`, `zstd`, `rusqlite` (bundled SQLite).
+- Cross-review runs the reviewing agent read-only (Codex read-only sandbox, Claude Code with
+  read and git read tools only, Antigravity sandboxed); three cycles per series, a fourth
+  needs an explicit flag; work projects need a confirmation because their code goes to an
+  external agent.
+- Deferred past 1.0 (moved to "Later" unless the owner objects): hosting API adapters and
+  the OS keyring (1.0 uses plain git and stores no tokens); the SQLite index with a project
+  UUID, tags and favourites (adopt works from an old and a new path); ACP; offering a
+  feature upstream as a pull request; installing the toolchain (1.0 reports what is
+  missing and how to install it); the "agent is waiting for input" state; handing a drift
+  merge to an agent (1.0 shows the diff).

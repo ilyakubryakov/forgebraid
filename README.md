@@ -71,6 +71,7 @@ fbraid refs ~/Projects/group/tool         # who references this project
 fbraid git -p ~/Projects/group/tool diff|stage|unstage|commit|fetch|pull|push
 fbraid agents|sessions|memory [DIR]       # agent hub (read-only)
 fbraid open claude|codex|antigravity [DIR] [--resume ID | --continue] [--dry-run]
+fbraid review [DIR] --reviewer codex [--commit SHA | --uncommitted]   # cross-review
 fbraid new group/name --init --agents claude,codex [--remote URL]
 fbraid self status|rebuild|rollback
 ```

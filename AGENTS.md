@@ -81,7 +81,12 @@ cargo fmt --check
 cargo run -p forgebraid-cli -- list --root <dir> [--json]
 cargo run -p forgebraid-cli -- refs <project> --root <dir>
 cargo run -p forgebraid-cli -- git -p <project> diff|stage|unstage|commit|fetch|pull|push
-cargo run -p forgebraid-cli -- move plan|apply|verify|rollback ...
+cargo run -p forgebraid-cli -- move plan|adopt|apply|verify|rollback ...
+cargo run -p forgebraid-cli -- agents|sessions|memory [DIR]
+cargo run -p forgebraid-cli -- open claude|codex|antigravity [DIR] --dry-run
+cargo run -p forgebraid-cli -- review [DIR] --reviewer codex [--commit SHA|--uncommitted]
+cargo run -p forgebraid-cli -- new group/name --init --agents claude,codex
+cargo run -p forgebraid-cli -- self status|rebuild|rollback
 cargo run -p forgebraid-gui                    # binary `forgebraid`; checked by a human
 ```
 
