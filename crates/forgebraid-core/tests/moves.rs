@@ -588,3 +588,45 @@ fn a_folder_replaced_after_an_adopt_plan_blocks_apply() {
     let error = moves::apply(&plan, &request, &world.journal).unwrap_err();
     assert!(matches!(error, MoveError::Blocked(_)), "{error}");
 }
+
+#[test]
+fn codex_trust_lock_files_and_sync_become_manual_checks() {
+    let world = world();
+    write(
+        &world.home.join(".config/.codex/config.toml"),
+        &format!(
+            "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            world.from.display()
+        ),
+    );
+    write(
+        &world.root.join("personal/other/flake.lock"),
+        &format!("{{\"path\":\"{}\"}}\n", world.from.display()),
+    );
+    std::fs::create_dir_all(world.root.join(".stfolder")).unwrap();
+    let plan = moves::plan(&world.request()).unwrap();
+    let reasons: Vec<&str> = plan
+        .manual
+        .iter()
+        .map(|item| item.reason.as_str())
+        .collect();
+    assert!(
+        reasons.iter().any(|reason| reason.contains("Codex trust")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|reason| reason.contains("lock file")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|reason| reason.contains("synced")),
+        "{reasons:?}"
+    );
+    assert!(
+        !plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::EditFile { file, .. }
+        if file.ends_with("config.toml") || file.ends_with("flake.lock")))
+    );
+}

@@ -406,6 +406,19 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
             steps.push(step);
         }
     }
+    if let Some(root) = sync_root(&here) {
+        manual.push(Manual {
+            file: root.clone(),
+            line: 0,
+            column: 0,
+            reason: if adopt {
+                "this folder is synced; make sure the other machines have received the move before applying".into()
+            } else {
+                "this folder is synced to other machines: pause syncing elsewhere while applying, then run `fbraid move adopt` with the same paths on each other machine".into()
+            },
+            excerpt: String::new(),
+        });
+    }
     let from_identity = identity(if adopt { &to } else { &from });
     if let Some(homes) = &request.agent_homes {
         let old = crate::hub::claude::project_folder(homes, &from);
@@ -520,6 +533,39 @@ fn join_rest(base: &Path, rest: &Path) -> PathBuf {
     }
 }
 
+const LOCK_FILES: &[&str] = &[
+    "flake.lock",
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "Gemfile.lock",
+    "composer.lock",
+    "go.sum",
+];
+
+fn special_file(file: &Path) -> Option<&'static str> {
+    let name = file.file_name()?.to_str()?;
+    if file.ends_with(".codex/config.toml")
+        || (name == "config.toml" && file.parent()?.ends_with(".codex"))
+    {
+        return Some(
+            "Codex trust for the new path is confirmed explicitly: open Codex in the new folder and accept it; then remove the old entry",
+        );
+    }
+    if LOCK_FILES.contains(&name) || name.ends_with(".lock") {
+        return Some("lock file: regenerate it with its tool after the move instead of editing it");
+    }
+    None
+}
+
+fn sync_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|ancestor| ancestor.join(".stfolder").exists())
+        .map(Path::to_owned)
+}
+
 fn plan_file(
     file: &Path,
     list: &[Reference],
@@ -543,7 +589,7 @@ fn plan_file(
         } else if metadata.uid() != uid {
             Some("file belongs to another user; edit it by hand")
         } else {
-            None
+            special_file(file)
         }
     };
     if let Some(reason) = blocker {
