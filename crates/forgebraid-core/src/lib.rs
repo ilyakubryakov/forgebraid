@@ -9,6 +9,7 @@ mod lossy;
 pub mod moves;
 pub mod references;
 pub mod remote;
+pub mod review;
 pub mod selfbuild;
 
 pub use config::Config;

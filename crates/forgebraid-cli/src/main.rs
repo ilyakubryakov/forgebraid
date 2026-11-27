@@ -12,6 +12,7 @@ use forgebraid_core::git::GitState;
 use forgebraid_core::git_ops::{self, DiffScope, PushRequest};
 use forgebraid_core::references;
 use forgebraid_core::remote::Ownership;
+use forgebraid_core::review;
 use forgebraid_core::{Catalogue, Config, Project, ScanOptions, scan};
 
 #[derive(Parser)]
@@ -79,6 +80,32 @@ enum Command {
     SelfBuild {
         #[command(subcommand)]
         action: selfcmd::SelfAction,
+    },
+    /// Cross-review: a second agent reviews the last change read-only, up to three cycles
+    Review {
+        #[arg(value_name = "PROJECT_DIR", default_value = ".")]
+        project: PathBuf,
+        /// claude, codex or antigravity
+        #[arg(long)]
+        reviewer: String,
+        /// Review this commit (default: HEAD)
+        #[arg(long, conflicts_with_all = ["uncommitted", "base"])]
+        commit: Option<String>,
+        #[arg(long, conflicts_with = "base")]
+        uncommitted: bool,
+        /// Review the changes against this branch
+        #[arg(long)]
+        base: Option<String>,
+        /// Name of the review series (default: the branch)
+        #[arg(long)]
+        series: Option<String>,
+        #[arg(long)]
+        confirm_work: bool,
+        #[arg(long)]
+        extra_cycle: bool,
+        /// Show past reviews instead of running one
+        #[arg(long)]
+        history: bool,
     },
     /// Move a project safely: plan, apply, verify, rollback
     Move {
@@ -224,6 +251,73 @@ fn main() -> Result<()> {
         }
         Command::Git { project, action } => run_git(&project, &config, action)?,
         Command::Move { action } => moving::run(action, &config)?,
+        Command::Review {
+            project,
+            reviewer,
+            commit,
+            uncommitted,
+            base,
+            series,
+            confirm_work,
+            extra_cycle,
+            history,
+        } => {
+            let store = Config::state_dir()
+                .context("cannot find a state folder")?
+                .join("reviews");
+            if history {
+                let project = std::fs::canonicalize(&project)?;
+                for record in review::history(&store, &project) {
+                    println!(
+                        "{}  cycle {} ({})  {:?}  {}  {}",
+                        record.id,
+                        record.cycle,
+                        record.series,
+                        record.reviewer,
+                        record.target.describe(),
+                        record.report.display()
+                    );
+                }
+                return Ok(());
+            }
+            let reviewer = match reviewer.as_str() {
+                "claude" => Agent::ClaudeCode,
+                "codex" => Agent::Codex,
+                "antigravity" => Agent::Antigravity,
+                other => anyhow::bail!("unknown reviewer {other}"),
+            };
+            let target = match (commit, uncommitted, base) {
+                (Some(sha), _, _) => review::Target::Commit(sha),
+                (None, true, _) => review::Target::Uncommitted,
+                (None, false, Some(branch)) => review::Target::Base(branch),
+                (None, false, None) => review::Target::Commit("HEAD".into()),
+            };
+            let record = review::run(
+                &review::ReviewRequest {
+                    project,
+                    reviewer,
+                    target,
+                    series,
+                    program: None,
+                    store,
+                    confirm_work,
+                    allow_extra_cycle: extra_cycle,
+                },
+                &config,
+            )?;
+            println!(
+                "cycle {} of {} in series {}: {:?}",
+                record.cycle,
+                review::MAX_CYCLES,
+                record.series,
+                record.outcome
+            );
+            print!(
+                "{}",
+                std::fs::read_to_string(&record.report).unwrap_or_default()
+            );
+            println!("\nreport: {}", record.report.display());
+        }
         Command::SelfBuild { action } => selfcmd::run(action, &config)?,
         Command::New {
             path,
