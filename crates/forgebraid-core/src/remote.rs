@@ -5,9 +5,17 @@ use serde::Serialize;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemoteLocation {
-    Hosted { host: String, path: String },
-    Local { path: PathBuf },
-    Unknown { url: String },
+    Hosted {
+        host: String,
+        path: String,
+    },
+    Local {
+        #[serde(serialize_with = "crate::lossy::path")]
+        path: PathBuf,
+    },
+    Unknown {
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -21,10 +29,21 @@ pub enum Ownership {
 impl RemoteLocation {
     pub fn parse(url: &str) -> Self {
         let url = url.trim();
+        if let Some((helper, _)) = url.split_once("::")
+            && !helper.contains('/')
+        {
+            return unknown(url);
+        }
         if let Some((scheme, rest)) = url.split_once("://") {
             return match scheme.to_ascii_lowercase().as_str() {
-                "file" => Self::Local {
-                    path: PathBuf::from(rest),
+                "file" => match rest.find('/') {
+                    Some(0) | None => Self::Local {
+                        path: PathBuf::from(rest),
+                    },
+                    Some(start) if rest[..start].eq_ignore_ascii_case("localhost") => Self::Local {
+                        path: PathBuf::from(&rest[start..]),
+                    },
+                    Some(_) => unknown(url),
                 },
                 "ssh" | "git" | "http" | "https" | "git+ssh" | "ssh+git" => {
                     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -77,6 +96,7 @@ fn host_of(authority: &str) -> &str {
 
 fn hosted(host: &str, path: &str) -> Option<RemoteLocation> {
     let path = path.trim_matches('/');
+    let path = path.strip_prefix('~').unwrap_or(path);
     let path = path
         .strip_suffix(".git")
         .unwrap_or(path)
@@ -125,6 +145,22 @@ mod tests {
                 hosted("host.test", "a/b"),
             ),
             ("ssh://git@[::1]:22/a/b", hosted("::1", "a/b")),
+            (
+                "ssh://host.test/~alice/tool",
+                hosted("host.test", "alice/tool"),
+            ),
+            (
+                "ext::ssh -i key host %S repo",
+                RemoteLocation::Unknown {
+                    url: "ext::ssh -i key host %S repo".into(),
+                },
+            ),
+            (
+                "file://server/share/tool",
+                RemoteLocation::Unknown {
+                    url: "file://server/share/tool".into(),
+                },
+            ),
             (
                 "/srv/git/tool.git",
                 RemoteLocation::Local {

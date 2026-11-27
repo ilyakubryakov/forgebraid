@@ -3,13 +3,16 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use crate::remote::RemoteLocation;
+use crate::config::Config;
+use crate::remote::{Ownership, RemoteLocation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckoutKind {
     Repository,
-    Linked,
+    Worktree,
+    Submodule,
+    Gitfile,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -36,11 +39,25 @@ pub struct Status {
     pub changes: Changes,
 }
 
+impl Status {
+    pub fn upstream_gone(&self) -> bool {
+        self.upstream.is_some() && self.ahead.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Remote {
     pub name: String,
     pub url: String,
     pub location: RemoteLocation,
+    pub push_urls: Vec<String>,
+    pub push_locations: Vec<RemoteLocation>,
+}
+
+impl Remote {
+    pub fn locations(&self) -> impl Iterator<Item = &RemoteLocation> {
+        std::iter::once(&self.location).chain(&self.push_locations)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -48,7 +65,22 @@ pub struct GitState {
     pub checkout: CheckoutKind,
     pub status: Option<Status>,
     pub remotes: Vec<Remote>,
+    pub remotes_known: bool,
     pub errors: Vec<String>,
+}
+
+impl GitState {
+    pub fn ownership(&self, config: &Config) -> Ownership {
+        if !self.remotes_known {
+            return Ownership::Work;
+        }
+        self.remotes
+            .iter()
+            .flat_map(Remote::locations)
+            .map(|location| config.ownership(location))
+            .max()
+            .unwrap_or(Ownership::Local)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,11 +92,23 @@ pub enum GitError {
 }
 
 pub fn checkout_kind(dir: &Path) -> Option<CheckoutKind> {
-    let metadata = dir.join(".git").symlink_metadata().ok()?;
-    Some(if metadata.is_dir() {
-        CheckoutKind::Repository
+    let dot_git = dir.join(".git");
+    let metadata = std::fs::metadata(&dot_git).ok()?;
+    if metadata.is_dir() {
+        return Some(CheckoutKind::Repository);
+    }
+    let text = std::fs::read_to_string(&dot_git).unwrap_or_default();
+    let target = text
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))
+        .map(|target| target.trim().replace('\\', "/"))
+        .unwrap_or_default();
+    Some(if target.contains("/worktrees/") {
+        CheckoutKind::Worktree
+    } else if target.contains("/modules/") {
+        CheckoutKind::Submodule
     } else {
-        CheckoutKind::Linked
+        CheckoutKind::Gitfile
     })
 }
 
@@ -73,13 +117,12 @@ pub fn inspect(dir: &Path, checkout: CheckoutKind) -> GitState {
     let status = status(dir)
         .map_err(|error| errors.push(error.to_string()))
         .ok();
-    let remotes = remotes(dir)
-        .map_err(|error| errors.push(error.to_string()))
-        .unwrap_or_default();
+    let remotes = remotes(dir).map_err(|error| errors.push(error.to_string()));
     GitState {
         checkout,
         status,
-        remotes,
+        remotes_known: remotes.is_ok(),
+        remotes: remotes.unwrap_or_default(),
         errors,
     }
 }
@@ -93,6 +136,7 @@ pub fn status(dir: &Path) -> Result<Status, GitError> {
             "--branch",
             "-z",
             "--ignore-submodules=dirty",
+            "--untracked-files=normal",
         ],
         &[0],
     )?;
@@ -100,30 +144,92 @@ pub fn status(dir: &Path) -> Result<Status, GitError> {
 }
 
 pub fn remotes(dir: &Path) -> Result<Vec<Remote>, GitError> {
-    let output = run(
-        dir,
-        &[
-            "config",
-            "--local",
-            "-z",
-            "--get-regexp",
-            r"^remote\..*\.url$",
-        ],
-        &[0, 1],
-    )?;
-    Ok(parse_remotes(&output))
+    let names = run(dir, &["remote"], &[0])?;
+    names
+        .lines()
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            let fetch = urls(dir, name, false)?;
+            let push = urls(dir, name, true)?;
+            let url = fetch.first().cloned().unwrap_or_default();
+            let push_urls: Vec<String> = push.into_iter().filter(|push| *push != url).collect();
+            Ok(Remote {
+                name: name.to_owned(),
+                location: RemoteLocation::parse(&url),
+                url: redact_url(&url),
+                push_locations: push_urls
+                    .iter()
+                    .map(|url| RemoteLocation::parse(url))
+                    .collect(),
+                push_urls: push_urls.iter().map(|url| redact_url(url)).collect(),
+            })
+        })
+        .collect()
+}
+
+fn urls(dir: &Path, name: &str, push: bool) -> Result<Vec<String>, GitError> {
+    let mut args = vec!["remote", "get-url", "--all"];
+    if push {
+        args.push("--push");
+    }
+    args.extend(["--", name]);
+    Ok(run(dir, &args, &[0])?.lines().map(str::to_owned).collect())
+}
+
+pub fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_owned();
+    };
+    let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    let userinfo = match userinfo.split_once(':') {
+        Some((user, _)) if !is_http => format!("{user}:***"),
+        _ if is_http => "***".to_owned(),
+        _ => userinfo.to_owned(),
+    };
+    format!("{scheme}://{userinfo}@{host}{path}")
+}
+
+const REPOSITORY_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_QUARANTINE_PATH",
+];
+
+pub(crate) fn command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    for name in REPOSITORY_ENV {
+        command.env_remove(name);
+    }
+    command
+        .arg("-C")
+        .arg(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    command
 }
 
 fn run(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String, GitError> {
-    // --no-optional-locks keeps `git status` from refreshing the index, so reading a
-    // repository never writes to it and never races the user's own git commands.
-    let output = Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(dir)
+    // Reads must not write: --no-optional-locks keeps `git status` from refreshing the
+    // index, and fsmonitor is off because it can start a daemon or run a configured hook.
+    let output = command(dir)
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
         .output()?;
     match output.status.code() {
         Some(code) if ok_codes.contains(&code) => {
@@ -187,21 +293,6 @@ fn parse_header(header: &str, status: &mut Status) {
     }
 }
 
-fn parse_remotes(output: &str) -> Vec<Remote> {
-    output
-        .split('\0')
-        .filter_map(|entry| {
-            let (key, url) = entry.split_once('\n')?;
-            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
-            Some(Remote {
-                name: name.into(),
-                url: url.into(),
-                location: RemoteLocation::parse(url),
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,11 +338,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_remote_names_with_dots() {
-        let remotes = parse_remotes(
-            "remote.origin.url\ngit@github.com:alice/tool.git\0remote.my.fork.url\n/srv/tool\0",
+    fn redacts_credentials() {
+        assert_eq!(
+            redact_url("https://alice:token@git.example.org/a/b.git"),
+            "https://***@git.example.org/a/b.git"
         );
-        let names: Vec<_> = remotes.iter().map(|remote| remote.name.as_str()).collect();
-        assert_eq!(names, ["origin", "my.fork"]);
+        assert_eq!(
+            redact_url("https://ghp_token@github.com/a/b"),
+            "https://***@github.com/a/b"
+        );
+        assert_eq!(
+            redact_url("ssh://git@git.example.org:22/a/b"),
+            "ssh://git@git.example.org:22/a/b"
+        );
+        assert_eq!(redact_url("git@github.com:a/b"), "git@github.com:a/b");
     }
 }

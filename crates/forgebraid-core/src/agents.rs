@@ -41,6 +41,7 @@ impl Agent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentSetup {
     pub agent: Agent,
+    #[serde(serialize_with = "crate::lossy::paths")]
     pub files: Vec<PathBuf>,
 }
 

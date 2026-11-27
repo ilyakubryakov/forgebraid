@@ -9,6 +9,9 @@ use forgebraid_core::{Config, ScanOptions, scan};
 
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .arg("-C")
         .arg(dir)
         .args([
@@ -146,7 +149,7 @@ fn linked_worktree_is_reported_as_linked() {
         .find(|project| project.relative == Path::new("tool-feature"))
         .unwrap();
     let git = feature.git.as_ref().unwrap();
-    assert_eq!(git.checkout, CheckoutKind::Linked);
+    assert_eq!(git.checkout, CheckoutKind::Worktree);
     assert_eq!(
         git.status.as_ref().unwrap().branch.as_deref(),
         Some("feature")
@@ -182,4 +185,118 @@ fn depth_limit_stops_the_walk() {
     };
     let catalogue = scan(root.path(), &config(), &shallow).unwrap();
     assert!(catalogue.projects.is_empty());
+}
+
+fn find<'a>(
+    catalogue: &'a forgebraid_core::Catalogue,
+    relative: &str,
+) -> &'a forgebraid_core::Project {
+    catalogue
+        .projects
+        .iter()
+        .find(|project| project.relative == Path::new(relative))
+        .unwrap_or_else(|| panic!("{relative} not found"))
+}
+
+#[test]
+fn work_push_url_makes_the_project_work() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = root.path().join("tool");
+    repo(&tool, Some("ssh://git@git.example.org/alice/tool.git"));
+    git(
+        &tool,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "git@gitlab.example.com:corp/tool.git",
+        ],
+    );
+    let catalogue = scan(root.path(), &config(), &ScanOptions::default()).unwrap();
+    let project = find(&catalogue, "tool");
+    assert_eq!(project.ownership, Some(Ownership::Work));
+    let remote = &project.git.as_ref().unwrap().remotes[0];
+    assert_eq!(remote.push_urls, ["git@gitlab.example.com:corp/tool.git"]);
+}
+
+#[test]
+fn unreadable_git_config_counts_as_work() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = root.path().join("tool");
+    repo(&tool, Some("ssh://git@git.example.org/alice/tool.git"));
+    let config_path = tool.join(".git/config");
+    let mut text = std::fs::read_to_string(&config_path).unwrap();
+    text.push_str("[broken\n");
+    std::fs::write(&config_path, text).unwrap();
+    let catalogue = scan(root.path(), &config(), &ScanOptions::default()).unwrap();
+    let project = find(&catalogue, "tool");
+    assert!(!project.git.as_ref().unwrap().remotes_known);
+    assert_eq!(project.ownership, Some(Ownership::Work));
+}
+
+#[test]
+fn credentials_in_remote_urls_are_not_exposed() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = root.path().join("tool");
+    repo(
+        &tool,
+        Some("https://alice:SECRET@git.example.org/alice/tool.git"),
+    );
+    let catalogue = scan(root.path(), &config(), &ScanOptions::default()).unwrap();
+    let project = find(&catalogue, "tool");
+    assert_eq!(project.ownership, Some(Ownership::Personal));
+    let text = format!("{project:?}");
+    assert!(!text.contains("SECRET"), "{text}");
+}
+
+#[test]
+fn group_folder_with_agent_files_stays_a_group() {
+    let root = tempfile::tempdir().unwrap();
+    write(&root.path().join("team/CLAUDE.md"), "shared");
+    repo(&root.path().join("team/service"), None);
+    write(&root.path().join("solo/AGENTS.md"), "x");
+    write(&root.path().join("solo/sub/Cargo.toml"), "x");
+
+    let catalogue = scan(root.path(), &config(), &ScanOptions::default()).unwrap();
+    let names: Vec<_> = catalogue
+        .projects
+        .iter()
+        .map(|project| project.relative.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["solo", "team/service"]);
+    assert_eq!(
+        find(&catalogue, "team/service").group.as_deref(),
+        Some(Path::new("team"))
+    );
+    assert_eq!(catalogue.groups.len(), 1);
+    assert_eq!(catalogue.groups[0].relative, Path::new("team"));
+}
+
+#[test]
+fn project_file_marks_a_nested_project() {
+    let root = tempfile::tempdir().unwrap();
+    repo(&root.path().join("mono"), None);
+    write(&root.path().join("mono/apps/site/.project.toml"), "");
+    let catalogue = scan(root.path(), &config(), &ScanOptions::default()).unwrap();
+    let site = find(&catalogue, "mono/apps/site");
+    assert_eq!(site.nested_in.as_deref(), Some(Path::new("mono")));
+}
+
+#[test]
+fn untracked_files_are_counted_even_when_hidden_by_config() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = root.path().join("tool");
+    repo(&tool, None);
+    git(&tool, &["config", "status.showUntrackedFiles", "no"]);
+    write(&tool.join("new.txt"), "x");
+    let catalogue = scan(root.path(), &config(), &ScanOptions::default()).unwrap();
+    let status = find(&catalogue, "tool")
+        .git
+        .as_ref()
+        .unwrap()
+        .status
+        .clone()
+        .unwrap();
+    assert_eq!(status.changes.untracked, 1);
 }

@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use forgebraid_core::agents::Agent;
 use forgebraid_core::git::GitState;
+use forgebraid_core::git_ops::{self, DiffScope, PushRequest};
 use forgebraid_core::remote::Ownership;
 use forgebraid_core::{Catalogue, Config, Project, ScanOptions, scan};
 
@@ -31,6 +32,55 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Git actions on one project; nothing is pushed unless asked
+    Git {
+        #[arg(long, short = 'p', value_name = "DIR", default_value = ".")]
+        project: PathBuf,
+        #[command(subcommand)]
+        action: GitAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum GitAction {
+    /// Show unstaged changes, or staged ones with --staged
+    Diff {
+        #[arg(long)]
+        staged: bool,
+    },
+    /// Stage paths
+    Stage {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Unstage paths, keeping the working tree
+    Unstage {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Commit what is staged
+    Commit {
+        #[arg(long, short)]
+        message: String,
+    },
+    /// Fetch one remote or all of them
+    Fetch {
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Fast-forward the current branch to its upstream
+    Pull,
+    /// Push a branch; work remotes need --confirm-work
+    Push {
+        #[arg(long, default_value = "origin")]
+        remote: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        set_upstream: bool,
+        #[arg(long)]
+        confirm_work: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -56,6 +106,41 @@ fn main() -> Result<()> {
                 print_table(&catalogue);
             }
         }
+        Command::Git { project, action } => run_git(&project, &config, action)?,
+    }
+    Ok(())
+}
+
+fn run_git(project: &std::path::Path, config: &Config, action: GitAction) -> Result<()> {
+    match action {
+        GitAction::Diff { staged } => {
+            let scope = if staged {
+                DiffScope::Staged
+            } else {
+                DiffScope::Unstaged
+            };
+            print!("{}", git_ops::diff(project, scope)?);
+        }
+        GitAction::Stage { paths } => git_ops::stage(project, &paths)?,
+        GitAction::Unstage { paths } => git_ops::unstage(project, &paths)?,
+        GitAction::Commit { message } => println!("{}", git_ops::commit(project, &message)?),
+        GitAction::Fetch { remote } => git_ops::fetch(project, remote.as_deref())?,
+        GitAction::Pull => git_ops::pull_ff_only(project)?,
+        GitAction::Push {
+            remote,
+            branch,
+            set_upstream,
+            confirm_work,
+        } => git_ops::push(
+            project,
+            config,
+            &PushRequest {
+                remote: &remote,
+                branch: branch.as_deref(),
+                set_upstream,
+                confirm_work,
+            },
+        )?,
     }
     Ok(())
 }
@@ -144,6 +229,7 @@ fn state(git: &GitState) -> String {
                 parts.push(format!("↓{behind}"));
             }
         }
+        _ if status.upstream_gone() => parts.push("upstream gone".into()),
         _ if status.branch.is_some() && !git.remotes.is_empty() => parts.push("no upstream".into()),
         _ => {}
     }

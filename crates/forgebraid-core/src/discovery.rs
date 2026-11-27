@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::agents::{self, AgentSetup};
 use crate::config::Config;
 use crate::git::{self, CheckoutKind, GitState};
+use crate::lossy;
 use crate::remote::Ownership;
 
 pub const BUILD_FILES: &[&str] = &[
@@ -45,9 +46,13 @@ pub enum Marker {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Project {
+    #[serde(serialize_with = "lossy::path")]
     pub path: PathBuf,
+    #[serde(serialize_with = "lossy::path")]
     pub relative: PathBuf,
+    #[serde(serialize_with = "lossy::option")]
     pub group: Option<PathBuf>,
+    #[serde(serialize_with = "lossy::option")]
     pub nested_in: Option<PathBuf>,
     pub markers: Vec<Marker>,
     pub agents: Vec<AgentSetup>,
@@ -81,11 +86,23 @@ pub enum ScanError {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Group {
+    #[serde(serialize_with = "lossy::path")]
+    pub relative: PathBuf,
+    pub agents: Vec<AgentSetup>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Catalogue {
+    #[serde(serialize_with = "lossy::path")]
     pub root: PathBuf,
     pub projects: Vec<Project>,
+    pub groups: Vec<Group>,
+    #[serde(serialize_with = "lossy::paths")]
     pub unreadable: Vec<PathBuf>,
+    #[serde(serialize_with = "lossy::paths")]
+    pub skipped_symlinks: Vec<PathBuf>,
 }
 
 pub fn scan(root: &Path, config: &Config, options: &ScanOptions) -> Result<Catalogue, ScanError> {
@@ -96,36 +113,59 @@ pub fn scan(root: &Path, config: &Config, options: &ScanOptions) -> Result<Catal
     if !root.is_dir() {
         return Err(ScanError::NotADirectory(root));
     }
+    std::fs::read_dir(&root).map_err(|source| ScanError::Root {
+        path: root.clone(),
+        source,
+    })?;
 
     let mut walker = Walker {
         root: &root,
         options,
-        projects: Vec::new(),
-        unreadable: Vec::new(),
+        found: Found::default(),
     };
     walker.visit_children(&root, 1, None);
-    let Walker {
+    let Found {
         mut projects,
+        mut groups,
         unreadable,
-        ..
-    } = walker;
+        skipped_symlinks,
+    } = walker.found;
 
     if options.inspect_git {
         inspect_all(&mut projects, config);
     }
     projects.sort_by(|a, b| a.relative.cmp(&b.relative));
+    groups.sort_by(|a, b| a.relative.cmp(&b.relative));
     Ok(Catalogue {
         root,
         projects,
+        groups,
         unreadable,
+        skipped_symlinks,
     })
+}
+
+#[derive(Default)]
+struct Found {
+    projects: Vec<Project>,
+    groups: Vec<Group>,
+    unreadable: Vec<PathBuf>,
+    skipped_symlinks: Vec<PathBuf>,
+}
+
+impl Found {
+    fn append(&mut self, other: Found) {
+        self.projects.extend(other.projects);
+        self.groups.extend(other.groups);
+        self.unreadable.extend(other.unreadable);
+        self.skipped_symlinks.extend(other.skipped_symlinks);
+    }
 }
 
 struct Walker<'a> {
     root: &'a Path,
     options: &'a ScanOptions,
-    projects: Vec<Project>,
-    unreadable: Vec<PathBuf>,
+    found: Found,
 }
 
 impl Walker<'_> {
@@ -136,20 +176,26 @@ impl Walker<'_> {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(_) => {
-                self.unreadable.push(dir.to_owned());
+                self.found.unreadable.push(dir.to_owned());
                 return;
             }
         };
-        let mut children: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_ref())
-            })
-            .map(|entry| entry.path())
-            .collect();
+        let mut children = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_ref()) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                children.push(entry.path());
+            } else if kind.is_symlink() && entry.path().is_dir() {
+                self.found.skipped_symlinks.push(entry.path());
+            }
+        }
         children.sort();
         for child in children {
             self.visit(&child, depth, enclosing);
@@ -158,16 +204,61 @@ impl Walker<'_> {
 
     fn visit(&mut self, dir: &Path, depth: usize, enclosing: Option<&Path>) {
         let checkout = git::checkout_kind(dir);
-        let is_project = match enclosing {
-            None => checkout.is_some() || !markers(dir, None).is_empty(),
-            Some(_) => checkout.is_some(),
-        };
-        if !is_project {
-            self.visit_children(dir, depth + 1, enclosing);
+        if enclosing.is_some() {
+            if checkout.is_some() || dir.join(PROJECT_FILE).is_file() {
+                self.add_project(dir, checkout, enclosing);
+            } else {
+                self.visit_children(dir, depth + 1, enclosing);
+            }
+            return;
+        }
+        if checkout.is_some() || dir.join(PROJECT_FILE).is_file() {
+            self.add_project(dir, checkout, None);
+            return;
+        }
+        if markers(dir, None).is_empty() {
+            self.visit_children(dir, depth + 1, None);
             return;
         }
 
-        let relative = dir.strip_prefix(self.root).unwrap_or(dir).to_owned();
+        // A folder with agent or build files but no git is a project only if no
+        // repository lives below it; otherwise it is a group that shares those files.
+        let mut below = Walker {
+            root: self.root,
+            options: self.options,
+            found: Found::default(),
+        };
+        below.visit_children(dir, depth + 1, None);
+        let holds_repositories = below
+            .found
+            .projects
+            .iter()
+            .any(|project| project.markers.contains(&Marker::Git));
+        if holds_repositories {
+            let agents = agents::detect(dir);
+            if !agents.is_empty() {
+                self.found.groups.push(Group {
+                    relative: self.relative(dir),
+                    agents,
+                });
+            }
+            self.found.append(below.found);
+        } else {
+            self.add_project(dir, None, None);
+        }
+    }
+
+    fn relative(&self, dir: &Path) -> PathBuf {
+        dir.strip_prefix(self.root).unwrap_or(dir).to_owned()
+    }
+
+    fn add_project(
+        &mut self,
+        dir: &Path,
+        checkout: Option<CheckoutKind>,
+        enclosing: Option<&Path>,
+    ) {
+        let relative = self.relative(dir);
         let group = match enclosing {
             None => relative
                 .parent()
@@ -175,7 +266,7 @@ impl Walker<'_> {
                 .map(Path::to_owned),
             Some(_) => None,
         };
-        self.projects.push(Project {
+        self.found.projects.push(Project {
             path: dir.to_owned(),
             relative: relative.clone(),
             group,
@@ -185,6 +276,7 @@ impl Walker<'_> {
             git: None,
             ownership: None,
         });
+        let depth = relative.components().count();
         self.visit_children(dir, depth + 1, Some(&relative));
     }
 }
@@ -236,12 +328,7 @@ fn inspect_all(projects: &mut [Project], config: &Config) {
     });
     for (index, state) in results.into_inner().unwrap() {
         let project = &mut projects[index];
-        project.ownership = state
-            .remotes
-            .iter()
-            .map(|remote| config.ownership(&remote.location))
-            .max()
-            .or(Some(Ownership::Local));
+        project.ownership = Some(state.ownership(config));
         project.git = Some(state);
     }
 }

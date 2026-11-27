@@ -2,6 +2,8 @@ pub mod agents;
 pub mod config;
 pub mod discovery;
 pub mod git;
+pub mod git_ops;
+mod lossy;
 pub mod remote;
 
 pub use config::Config;

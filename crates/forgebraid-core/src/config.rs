@@ -91,9 +91,11 @@ fn matches_personal(pattern: &str, host: &str, path: &str) -> bool {
     }
     match pattern_owner {
         None => true,
-        Some(owner) => path
-            .strip_prefix(owner)
-            .is_some_and(|rest| rest.starts_with('/')),
+        Some(owner) => {
+            path.get(..owner.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(owner))
+                && path[owner.len()..].starts_with('/')
+        }
     }
 }
 
