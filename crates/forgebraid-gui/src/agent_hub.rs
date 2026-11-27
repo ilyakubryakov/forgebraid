@@ -211,7 +211,7 @@ fn build_report(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use forgebraid_core::hub::{Attribution, Live, LiveProcess, Session};
@@ -228,12 +228,12 @@ mod tests {
         check_exited_pid(true);
     }
 
-    fn check_exited_pid(live_unverified: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let homes =
-            AgentHomes::under(&temp.path().join("home")).with_proc_root(&temp.path().join("proc"));
-        let project = temp.path().join("project");
-        fs::create_dir(&project).unwrap();
+    pub(crate) fn live_report(
+        root: &Path,
+        project: &Path,
+        live_unverified: bool,
+    ) -> (HubReport, PathBuf) {
+        let homes = AgentHomes::under(&root.join("home")).with_proc_root(&root.join("proc"));
         let pid_dir = homes.proc_root.join("42");
         fs::create_dir_all(&pid_dir).unwrap();
         fs::write(pid_dir.join("cmdline"), b"claude\0").unwrap();
@@ -257,7 +257,7 @@ mod tests {
             first_prompt: None,
             started: None,
             updated: None,
-            cwd: Some(project.clone()),
+            cwd: Some(project.to_owned()),
             attribution: Attribution::Exact,
             interactive: true,
             branch: None,
@@ -274,12 +274,12 @@ mod tests {
             live_unverified,
         };
         let sessions = SessionReport {
-            project: project.clone(),
+            project: project.to_owned(),
             sessions: vec![session],
             live: vec![LiveProcess {
                 agent: Agent::ClaudeCode,
                 pid: 42,
-                cwd: Some(project),
+                cwd: Some(project.to_owned()),
                 session_id: Some("session-id".into()),
                 status: None,
                 tmux: None,
@@ -289,7 +289,15 @@ mod tests {
             ambiguous_with: Vec::new(),
             hidden_non_interactive: 0,
         };
-        let mut report = build_report(&homes, sessions, procs, &LaunchOptions::default());
+        let report = build_report(&homes, sessions, procs, &LaunchOptions::default());
+        (report, pid_dir)
+    }
+
+    fn check_exited_pid(live_unverified: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let (mut report, pid_dir) = live_report(temp.path(), &project, live_unverified);
         assert!(report.has_live_sessions());
         assert!(report.resume_plan(0).unwrap().is_err());
 

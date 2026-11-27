@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.0-rc.2
+
+- Moves: one move or rollback at a time per journal folder (an exclusive lock on the
+  folder), journals created atomically, rollback reverses only the steps its own journal
+  started, journal folders synced to disk; a busy journal is its own error.
+- Desktop app: live sessions re-checked only while the project card is on screen, closing
+  blocked during rebuilds, build rollbacks and restarts, finished worktree repairs no longer
+  offered again, a clear message for a busy journal.
+- Docs: `self update` and every config key, the cross-machine scope of moves, known
+  limitations.
+
 ## 1.0.0-rc.1
 
 First release candidate. The command line and the library are complete for the first

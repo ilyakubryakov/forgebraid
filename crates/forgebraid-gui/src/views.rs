@@ -423,7 +423,7 @@ fn project_button(theme: &Theme, status: button::Status, selected: bool) -> butt
 }
 
 fn details(app: &App) -> Element<'_, Message> {
-    let content: Element<'_, Message> = match (app.selected(), app.snapshot.as_ref()) {
+    let content: Element<'_, Message> = match (app.visible_card_project(), app.snapshot.as_ref()) {
         (Some(project), Some(snapshot)) => scrollable(project::card(
             project,
             &snapshot.config,

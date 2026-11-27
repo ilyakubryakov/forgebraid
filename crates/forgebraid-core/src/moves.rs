@@ -162,6 +162,8 @@ pub enum MoveError {
     Journal(PathBuf, String),
     #[error("rollback stopped: {0} was edited after the move; restore it by hand from {1}")]
     NewerEdit(PathBuf, PathBuf),
+    #[error("another move or rollback is running in the journal folder {0}")]
+    JournalBusy(PathBuf),
     #[error("the plan contains a step a fresh plan would not make: {0}")]
     Untrusted(String),
     #[error("apply failed: {error}; rollback: {rollback}")]
@@ -1256,10 +1258,7 @@ impl JournalLock {
         if locked == 0 {
             Ok(Self { _file: file })
         } else {
-            Err(MoveError::Journal(
-                dir.to_owned(),
-                "another apply or rollback is using this journal folder".into(),
-            ))
+            Err(MoveError::JournalBusy(dir.to_owned()))
         }
     }
 }

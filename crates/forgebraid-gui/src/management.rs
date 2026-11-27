@@ -334,7 +334,7 @@ pub fn apply(
             "{error}\nJournal: {}",
             Journal::for_plan(root, plan).dir.display()
         )),
-        _ => display_error(error),
+        _ => move_error(error),
     })?;
     let verification = moves::verify(plan, request);
     Ok(Arc::new(MoveResult {
@@ -343,6 +343,16 @@ pub fn apply(
         to: plan.to.clone(),
         verification,
     }))
+}
+
+fn move_error(error: moves::MoveError) -> String {
+    match error {
+        moves::MoveError::JournalBusy(path) => display_error(format!(
+            "Another move or rollback is running in this journal folder. Wait for it to finish and try again.\nJournal folder: {}",
+            path.display()
+        )),
+        _ => display_error(error),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -399,13 +409,15 @@ impl RollbackTarget {
         }
         let plan = journal.plan().map_err(display_error)?;
         let summary = journal.summary().map_err(display_error)?;
-        if summary.rolled_back_steps >= summary.total_steps && !can_retry_worktree_repair(&plan) {
+        if summary.rolled_back_steps >= summary.total_steps
+            && (summary.repaired_after_rollback || !can_retry_worktree_repair(&plan))
+        {
             return Err("This move journal has no remaining rollback steps.".into());
         }
         if !self.work && rollback_affects_work(&plan, config, known_work) {
             return Err("Work remotes are now configured. Review the rollback again to see the work-project warning.".into());
         }
-        moves::rollback(&journal).map_err(display_error)?;
+        moves::rollback(&journal).map_err(move_error)?;
         Ok(if plan.adopt { plan.to } else { plan.from })
     }
 }
@@ -544,6 +556,7 @@ pub fn list_journals(root: &Path) -> Result<Arc<JournalList>, String> {
             Ok(summary) if name == OsStr::new(&summary.id) => {
                 let can_retry_worktree_repair = has_log
                     && summary.rolled_back_steps == summary.total_steps
+                    && !summary.repaired_after_rollback
                     && journal
                         .plan()
                         .is_ok_and(|plan| can_retry_worktree_repair(&plan));
@@ -889,6 +902,15 @@ impl BuildDialog {
 pub enum BuildAction {
     Rebuild,
     Rollback,
+}
+
+impl BuildAction {
+    pub fn progress_label(self) -> &'static str {
+        match self {
+            Self::Rebuild => "Building, testing, and installing ForgeBraid",
+            Self::Rollback => "Restoring the previous ForgeBraid build",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1391,6 +1413,28 @@ mod tests {
     }
 
     #[test]
+    fn rollback_explains_a_journal_lock_and_can_retry_after_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = move_request(&root);
+        let plan = moves::plan(&request).unwrap();
+        let journal = moves::apply(&plan, &request, &root.join("journal")).unwrap();
+        let target = RollbackTarget::review(journal.dir.clone(), &config(), &[]).unwrap();
+        let journal_root = journal.dir.parent().unwrap().to_owned();
+        let lock = fs::File::open(&journal_root).unwrap();
+        lock.try_lock().unwrap();
+
+        let error = target.clone().run(&config(), &[]).unwrap_err();
+        assert!(error.starts_with("Another move or rollback is running in this journal folder."));
+        assert!(error.contains("Wait for it to finish and try again."));
+        assert!(error.contains(journal_root.to_str().unwrap()));
+        assert!(plan.to.is_dir());
+
+        drop(lock);
+        assert_eq!(target.run(&config(), &[]).unwrap(), plan.from);
+    }
+
+    #[test]
     fn a_worktree_repair_retry_requires_the_original_source_and_no_destination() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -1408,6 +1452,48 @@ mod tests {
         fs::rename(&plan.to, root.join("different-path")).unwrap();
         fs::create_dir(&plan.from).unwrap();
         assert!(!can_retry_worktree_repair(&plan));
+    }
+
+    #[test]
+    fn journals_stop_offering_rollback_after_worktree_repair_completes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = move_request(&root);
+        let mut plan = moves::plan(&request).unwrap();
+        plan.steps.push(Step::RepairWorktrees {
+            repository: plan.to.clone(),
+            repository_before: plan.from.clone(),
+            worktrees: Vec::new(),
+            worktrees_before: Vec::new(),
+        });
+        let journal_root = root.join("journal");
+        let journal = Journal::for_plan(&journal_root, &plan);
+        fs::create_dir_all(&journal.dir).unwrap();
+        moves::write_plan(&plan, &journal.dir.join("plan.json")).unwrap();
+        let log_path = journal.dir.join("log.jsonl");
+        let mut log = fs::File::create(&log_path).unwrap();
+        for step in 0..plan.steps.len() {
+            writeln!(log, "{{\"step\":{step},\"status\":\"rolled_back\"}}").unwrap();
+        }
+        let listed = list_journals(&journal_root).unwrap();
+        assert!(listed.entries[0].can_rollback);
+        assert!(listed.entries[0].can_retry_worktree_repair);
+        let target = RollbackTarget::review(journal.dir.clone(), &config(), &[]).unwrap();
+
+        writeln!(
+            log,
+            "{{\"step\":{},\"status\":\"repaired\"}}",
+            plan.steps.len()
+        )
+        .unwrap();
+        let listed = list_journals(&journal_root).unwrap();
+        assert!(listed.entries[0].summary.repaired_after_rollback);
+        assert!(!listed.entries[0].can_rollback);
+        assert!(!listed.entries[0].can_retry_worktree_repair);
+        assert_eq!(
+            target.run(&config(), &[]).unwrap_err(),
+            "This move journal has no remaining rollback steps."
+        );
     }
 
     #[test]

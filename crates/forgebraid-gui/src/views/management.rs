@@ -624,10 +624,7 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
     } else if dialog.restarting {
         Some("Starting ForgeBraid…")
     } else {
-        dialog.busy.map(|action| match action {
-            BuildAction::Rebuild => "Building, testing, and checking the new build…",
-            BuildAction::Rollback => "Restoring previous build…",
-        })
+        dialog.busy.map(BuildAction::progress_label)
     };
     let result = dialog.result.as_ref().map(|result| match result {
         Ok(message) => caption(message.as_str(), 14).into(),

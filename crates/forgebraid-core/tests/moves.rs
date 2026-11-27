@@ -686,10 +686,7 @@ fn a_journal_in_use_cannot_be_rolled_back_twice_at_once() {
         0
     );
     let error = moves::rollback(&journal).unwrap_err();
-    assert!(
-        error.to_string().contains("another apply or rollback"),
-        "{error}"
-    );
+    assert!(matches!(error, MoveError::JournalBusy(_)), "{error}");
     assert!(world.to.exists(), "nothing was rolled back");
     drop(holder);
     moves::rollback(&journal).unwrap();

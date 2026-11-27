@@ -15,6 +15,7 @@ impl App {
             Some(Screen::Move(dialog)) => dialog.applying || dialog.rollback.busy,
             Some(Screen::Journal(dialog)) => dialog.rollback.busy,
             Some(Screen::New(dialog)) => dialog.busy,
+            Some(Screen::Builds(dialog)) => dialog.busy.is_some() || dialog.restarting,
             _ => false,
         }
     }
@@ -26,11 +27,7 @@ impl App {
             Screen::Journal(dialog) if dialog.rollback.busy => Some("Rolling back a move"),
             Screen::New(dialog) if dialog.busy => Some("Creating a project"),
             Screen::Builds(dialog) if dialog.restarting => Some("Restarting ForgeBraid"),
-            Screen::Builds(dialog) => match dialog.busy {
-                Some(BuildAction::Rebuild) => Some("Rebuilding ForgeBraid"),
-                Some(BuildAction::Rollback) => Some("Rolling back the ForgeBraid build"),
-                None => None,
-            },
+            Screen::Builds(dialog) => dialog.busy.map(BuildAction::progress_label),
             _ => None,
         }
     }
@@ -575,6 +572,7 @@ mod tests {
     use forgebraid_core::moves::Step;
 
     use super::*;
+    use crate::app::tests::test_args;
     use crate::management::{BuildSuccess, RestartTarget};
 
     #[test]
@@ -680,12 +678,7 @@ mod tests {
     #[test]
     fn build_confirmation_and_restart_are_gated_by_dialog_state() {
         let temp = tempfile::tempdir().unwrap();
-        let args = Args {
-            root: Some(temp.path().into()),
-            config: None,
-            theme_file: None,
-            scan_timeout_secs: 120,
-        };
+        let args = test_args(temp.path());
         let mut dialog = BuildDialog {
             loading: true,
             ..BuildDialog::default()

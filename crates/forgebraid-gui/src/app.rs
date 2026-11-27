@@ -347,7 +347,7 @@ impl App {
     }
 
     fn selected_hub_report(&mut self) -> Option<&mut Arc<HubReport>> {
-        let path = self.selected()?.path.clone();
+        let path = self.visible_card_project()?.path.clone();
         self.activity
             .get_mut(&path)?
             .hub
@@ -355,6 +355,14 @@ impl App {
             .as_mut()?
             .as_mut()
             .ok()
+    }
+
+    pub fn visible_card_project(&self) -> Option<&Project> {
+        if self.management.is_none() && self.close_warning.is_none() {
+            self.selected()
+        } else {
+            None
+        }
     }
 
     pub fn can_refresh(&self) -> bool {
@@ -807,7 +815,7 @@ impl App {
                     .map(Message::ThemeLoaded)
             });
         let hub = self
-            .selected()
+            .visible_card_project()
             .and_then(|project| self.activity(&project.path).hub.report.as_ref())
             .and_then(|report| report.as_ref().ok())
             .filter(|report| report.has_live_sessions())
@@ -929,11 +937,112 @@ fn load_catalogue(args: Args) -> Result<Snapshot> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::fs;
 
     use clap::Parser;
 
     use super::*;
+
+    pub(super) fn test_args(root: &Path) -> Args {
+        Args::parse_from([
+            OsStr::new("forgebraid"),
+            OsStr::new("--root"),
+            root.as_os_str(),
+        ])
+    }
+
+    #[test]
+    fn live_session_ticks_only_run_for_the_visible_project_card() {
+        use management::Message as Manage;
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config.toml");
+        fs::write(&config, "").unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join(".project.toml"), "").unwrap();
+        let mut args = test_args(temp.path());
+        args.config = Some(config);
+        let snapshot = load_catalogue(args.clone()).unwrap();
+        let path = snapshot.projects[0].path.clone();
+        let (mut app, _) = App::new(args, None);
+        let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
+        let base_subscriptions = app.subscription().units();
+
+        let (report, pid_dir) = agent_hub::tests::live_report(temp.path(), &path, false);
+        let _ = app.update(Message::Project(path.clone(), ProjectMessage::LoadHub));
+        let _ = app.update(Message::HubLoaded(path.clone(), Ok(Arc::new(report))));
+        assert_eq!(app.subscription().units(), base_subscriptions + 1);
+        let _ = app.update(Message::CheckLiveSessions);
+        assert_eq!(app.subscription().units(), base_subscriptions + 1);
+
+        let _ = app.update(Message::Search("unmatched".into()));
+        assert_eq!(app.subscription().units(), base_subscriptions);
+        let _ = app.update(Message::ClearFilters);
+        assert_eq!(app.subscription().units(), base_subscriptions + 1);
+
+        fs::remove_dir_all(pid_dir).unwrap();
+        let _ = app.update(Message::Manage(Manage::New));
+        assert_eq!(app.subscription().units(), base_subscriptions);
+        let _ = app.update(Message::CheckLiveSessions);
+        let _ = app.update(Message::Manage(Manage::Back));
+        assert_eq!(app.subscription().units(), base_subscriptions + 1);
+
+        let activity = app.activity.get_mut(&path).unwrap();
+        activity.git_busy = Some("Commit");
+        activity.git_needs_close_warning = true;
+        let _ = app.update(Message::CloseRequested(window::Id::unique()));
+        assert_eq!(app.subscription().units(), base_subscriptions);
+        let _ = app.update(Message::CheckLiveSessions);
+        let _ = app.update(Message::WaitForOperations);
+        assert_eq!(app.subscription().units(), base_subscriptions + 1);
+
+        let _ = app.update(Message::CheckLiveSessions);
+        assert_eq!(app.subscription().units(), base_subscriptions);
+        let report = app.selected_hub_report().unwrap();
+        assert!(report.sessions.live.is_empty());
+        assert!(report.sessions.sessions[0].live.is_none());
+        assert!(report.resume_plan(0).unwrap().is_ok());
+    }
+
+    #[test]
+    fn rollback_reviews_are_only_accepted_while_reviewing() {
+        use management::{JournalDialog, Message as Manage, RollbackTarget, Screen};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::new(test_args(temp.path()), None);
+        let target = RollbackTarget {
+            dir: temp.path().join("journal"),
+            work: false,
+        };
+        app.management = Some(Screen::Journal(JournalDialog::default()));
+
+        let reviewed = Message::Manage(Manage::RollbackReviewed(Ok(target.clone())));
+        assert_eq!(app.update(reviewed.clone()).units(), 0);
+        let Some(Screen::Journal(dialog)) = app.management.as_mut() else {
+            panic!("Expected the journal screen");
+        };
+        assert!(dialog.rollback.confirmation.is_none());
+        dialog.rollback.reviewing = true;
+
+        assert_eq!(app.update(reviewed.clone()).units(), 1);
+        let Some(Screen::Journal(dialog)) = app.management.as_ref() else {
+            panic!("Expected the journal screen");
+        };
+        assert!(!dialog.rollback.reviewing);
+        assert_eq!(
+            dialog.rollback.confirmation.as_ref().unwrap().0.dir,
+            target.dir
+        );
+
+        let _ = app.update(Message::Manage(Manage::CancelRollback));
+        assert_eq!(app.update(reviewed).units(), 0);
+        let Some(Screen::Journal(dialog)) = app.management.as_ref() else {
+            panic!("Expected the journal screen");
+        };
+        assert!(dialog.rollback.confirmation.is_none());
+    }
 
     #[test]
     fn opening_the_window_schedules_startup_confirmation_and_shows_its_result() {
@@ -951,7 +1060,7 @@ mod tests {
         symlink(&active, selfbuild::current_link(&root)).unwrap();
         symlink(&previous, selfbuild::previous_link(&root)).unwrap();
         fs::write(selfbuild::pending_marker(&root), "active\n0\n").unwrap();
-        let (mut app, _task) = App::new(Args::try_parse_from(["forgebraid"]).unwrap(), None);
+        let (mut app, _task) = App::new(test_args(temp.path()), None);
         assert!(app.startup_notice.is_none());
         assert_eq!(app.update(Message::WindowOpened).units(), 1);
         assert!(app.startup_notice.is_none());
@@ -974,10 +1083,13 @@ mod tests {
     }
 
     #[test]
-    fn close_anyway_waits_for_move_and_create_workers() {
-        use management::{JournalDialog, MoveDialog, NewDialog, Rollback, Screen};
+    fn close_anyway_waits_for_mutating_workers() {
+        use management::{
+            BuildAction, BuildDialog, JournalDialog, MoveDialog, NewDialog, Rollback, Screen,
+        };
 
-        let (mut app, _task) = App::new(Args::try_parse_from(["forgebraid"]).unwrap(), None);
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _task) = App::new(test_args(temp.path()), None);
         let id = window::Id::unique();
         for screen in [
             Screen::Move(MoveDialog {
@@ -1002,6 +1114,18 @@ mod tests {
                 busy: true,
                 ..NewDialog::default()
             }),
+            Screen::Builds(BuildDialog {
+                busy: Some(BuildAction::Rebuild),
+                ..BuildDialog::default()
+            }),
+            Screen::Builds(BuildDialog {
+                busy: Some(BuildAction::Rollback),
+                ..BuildDialog::default()
+            }),
+            Screen::Builds(BuildDialog {
+                restarting: true,
+                ..BuildDialog::default()
+            }),
         ] {
             app.management = Some(screen);
             assert_eq!(app.update(Message::CloseRequested(id)).units(), 0);
@@ -1018,7 +1142,8 @@ mod tests {
 
     #[test]
     fn create_notice_clears_on_dismiss_or_the_next_action() {
-        let (mut app, _task) = App::new(Args::try_parse_from(["forgebraid"]).unwrap(), None);
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _task) = App::new(test_args(temp.path()), None);
         for message in [
             Message::DismissCreateNotice,
             Message::Refresh,
