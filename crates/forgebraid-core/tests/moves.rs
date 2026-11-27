@@ -671,3 +671,30 @@ fn journals_are_listed_with_their_state() {
     assert!(listed[0].rolled_back());
     assert!(listed[0].repaired_after_rollback);
 }
+
+#[test]
+fn a_journal_in_use_cannot_be_rolled_back_twice_at_once() {
+    use std::os::fd::AsRawFd;
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    let journal = moves::apply(&plan, &request, &world.journal).unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .write(true)
+        .open(journal.dir.join(".lock"))
+        .unwrap();
+    // SAFETY: flock on a descriptor owned by `holder`, which outlives the call.
+    assert_eq!(
+        unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let error = moves::rollback(&journal).unwrap_err();
+    assert!(
+        error.to_string().contains("another apply or rollback"),
+        "{error}"
+    );
+    assert!(world.to.exists(), "nothing was rolled back");
+    drop(holder);
+    moves::rollback(&journal).unwrap();
+    assert!(world.from.exists());
+}

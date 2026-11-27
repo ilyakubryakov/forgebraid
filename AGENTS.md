@@ -86,10 +86,11 @@ cargo run -p forgebraid-cli -- agents|sessions|memory [DIR]
 cargo run -p forgebraid-cli -- open claude|codex|antigravity [DIR] --dry-run
 cargo run -p forgebraid-cli -- review [DIR] --reviewer codex [--commit SHA|--uncommitted]
 cargo run -p forgebraid-cli -- new group/name --init --agents claude,codex
-cargo run -p forgebraid-cli -- self status|rebuild|rollback
+cargo run -p forgebraid-cli -- self status|rebuild|rollback|update
 cargo run -p forgebraid-gui                    # binary `forgebraid`; checked by a human
 ```
 
 Config: `$XDG_CONFIG_HOME/forgebraid/config.toml` (`projects_root`, `personal_remotes`,
-for example `["github.com/alice", "git.example.org"]`, `reference_roots`). Move journals
+for example `["github.com/alice", "git.example.org"]`, `reference_roots`, `tmux_socket`,
+`launch_via_shell`, `terminal`, `source_dir`, `upstream_remote`). Move journals
 live in `$XDG_STATE_HOME/forgebraid/journal`.

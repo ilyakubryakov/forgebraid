@@ -153,3 +153,7 @@ Made by the team while building; the owner confirms or changes them.
   feature upstream as a pull request; installing the toolchain (1.0 reports what is
   missing and how to install it); the "agent is waiting for input" state; handing a drift
   merge to an agent (1.0 shows the diff).
+- Moves across machines in 1.0: the plan runs on one machine; every other machine that
+  receives the folder through file sync runs `fbraid move adopt` with the same paths for its
+  own references, links and agent data. Pausing the sync tool and reporting back are left
+  to the user (the plan says so); automating them comes later.

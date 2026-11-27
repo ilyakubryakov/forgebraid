@@ -48,3 +48,17 @@ release; the desktop app is waiting for a hands-on check.
 - Catalogue with search and filters, project card with git actions and references, the
   agent hub, move and adopt dialogs, new project, build management, system and custom
   themes with a live palette file.
+
+### Known limitations
+
+- Moves across machines: run `fbraid move adopt` on each other machine yourself and pause
+  file sync while applying; ForgeBraid does not pause it or collect reports.
+- Agent hub: a Claude Code folder whose name is cut at 200 characters can be attributed to
+  the wrong project when the other project is unknown to Claude; a Claude process that
+  replaced itself after the process snapshot can still show as live until the next
+  refresh; an Antigravity WAL file closed during a read can leave one session list empty;
+  stale paths are also reported from non-document files linked from `MEMORY.md`.
+- Not in 1.0: hosting API adapters and the OS keyring (no tokens are stored), a project
+  index with stable ids, tags and favourites, ACP, offering changes upstream, installing
+  the toolchain, the "waiting for input" state, handing drift merges to an agent.
+- Windows and macOS are not supported yet.

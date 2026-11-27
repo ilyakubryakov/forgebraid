@@ -61,6 +61,10 @@ personal_remotes = ["github.com/alice", "git.example.org"]
 
 # Where the app's own source lives, if not where it was built from.
 # source_dir = "~/Projects/forgebraid"
+# upstream_remote = "origin"            # what `fbraid self update` fast-forwards from
+
+# Replace kitty: an argv template; {dir}, {title} and {class} must be whole arguments.
+# terminal = ["foot", "--app-id", "{class}", "--title", "{title}", "--working-directory", "{dir}"]
 ```
 
 ## Use
@@ -73,7 +77,7 @@ fbraid agents|sessions|memory [DIR]       # agent hub (read-only)
 fbraid open claude|codex|antigravity [DIR] [--resume ID | --continue] [--dry-run]
 fbraid review [DIR] --reviewer codex [--commit SHA | --uncommitted]   # cross-review
 fbraid new group/name --init --agents claude,codex [--remote URL]
-fbraid self status|rebuild|rollback
+fbraid self status|rebuild|rollback|update
 ```
 
 ### Moving a project

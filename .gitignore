@@ -7,3 +7,5 @@ CLAUDE.local.md
 AGENTS.override.md
 /docs/local/
 .claude/worktrees/
+.claude/settings.local.json
+.claude/*.lock

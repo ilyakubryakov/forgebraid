@@ -1418,11 +1418,11 @@ fn rollback_locked(journal: &Journal) -> Result<(), MoveError> {
             .iter()
             .any(|step| matches!(step, Step::RepairWorktrees { .. }))
         {
-            let _ = journal.append(&LogEntry {
+            journal.append(&LogEntry {
                 step: plan.steps.len(),
                 status: Status::Repaired,
                 created_dirs: Vec::new(),
-            });
+            })?;
         }
     }
     Ok(())
