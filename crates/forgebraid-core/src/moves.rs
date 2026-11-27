@@ -1083,15 +1083,20 @@ pub fn apply(
     }
     check_against_fresh_plan(plan, request)?;
 
+    std::fs::create_dir_all(&journal_root).map_err(io(&journal_root))?;
+    let _lock = JournalLock::take(&journal_root)?;
     let journal = Journal::for_plan(&journal_root, plan);
-    if journal.dir.exists() {
-        return Err(MoveError::Journal(
-            journal.dir.clone(),
-            "this plan was applied before; make a new plan".into(),
-        ));
+    match std::fs::create_dir(&journal.dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(MoveError::Journal(
+                journal.dir.clone(),
+                "this plan was applied before; make a new plan".into(),
+            ));
+        }
+        Err(error) => return Err(io(&journal.dir)(error)),
     }
-    std::fs::create_dir_all(journal.dir.join("backups")).map_err(io(&journal.dir))?;
-    let _lock = JournalLock::take(&journal.dir)?;
+    std::fs::create_dir(journal.dir.join("backups")).map_err(io(&journal.dir))?;
     write_plan(plan, &journal.dir.join("plan.json"))?;
     for (index, step) in plan.steps.iter().enumerate() {
         if let Step::MoveAgentData { from, .. } = step {
@@ -1113,6 +1118,9 @@ pub fn apply(
             write_new(&backup, &bytes).map_err(io(&backup))?;
         }
     }
+    sync_dir(&journal.dir.join("backups"))?;
+    sync_dir(&journal.dir)?;
+    sync_dir(&journal_root)?;
 
     for (index, step) in plan.steps.iter().enumerate() {
         let created_dirs = match step {
@@ -1228,7 +1236,8 @@ fn run_step(step: &Step, created_dirs: &[PathBuf]) -> Result<(), MoveError> {
 }
 
 pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
-    let _lock = JournalLock::take(&journal.dir)?;
+    let root = journal.dir.parent().unwrap_or(Path::new("/")).to_owned();
+    let _lock = JournalLock::take(&root)?;
     rollback_locked(journal)
 }
 
@@ -1239,13 +1248,9 @@ struct JournalLock {
 impl JournalLock {
     fn take(dir: &Path) -> Result<Self, MoveError> {
         use std::os::fd::AsRawFd;
-        let path = dir.join(".lock");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(io(&path))?;
+        // The lock is on the journal folder itself, so deleting a lock file cannot let a
+        // second process in; one move or rollback runs at a time per journal folder.
+        let file = std::fs::File::open(dir).map_err(io(dir))?;
         // SAFETY: flock on a file descriptor owned by `file` for its whole lifetime.
         let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if locked == 0 {
@@ -1253,7 +1258,7 @@ impl JournalLock {
         } else {
             Err(MoveError::Journal(
                 dir.to_owned(),
-                "another apply or rollback is using this journal".into(),
+                "another apply or rollback is using this journal folder".into(),
             ))
         }
     }
@@ -1268,7 +1273,20 @@ fn rollback_locked(journal: &Journal) -> Result<(), MoveError> {
             created.insert(entry.step, entry.created_dirs.clone());
         }
     }
-    let touched: Vec<usize> = (0..plan.steps.len()).collect();
+    let mut touched: Vec<usize> = entries
+        .iter()
+        .filter(|entry| matches!(entry.status, Status::Started | Status::Applied))
+        .map(|entry| entry.step)
+        .filter(|step| *step < plan.steps.len())
+        .collect();
+    // The record of the step that was running when a crash cut the journal can be lost, so
+    // the step after the last recorded one is checked as well.
+    let next = touched.iter().max().map_or(0, |last| last + 1);
+    if next < plan.steps.len() {
+        touched.push(next);
+    }
+    touched.sort_unstable();
+    touched.dedup();
     let moved_back_target = &plan.to;
     if plan.from_identity.is_some()
         && moved_back_target.symlink_metadata().is_ok()
@@ -1396,11 +1414,11 @@ fn rollback_locked(journal: &Journal) -> Result<(), MoveError> {
             }
             Step::RepairWorktrees { .. } => {}
         }
-        let _ = journal.append(&LogEntry {
+        journal.append(&LogEntry {
             step: index,
             status: Status::RolledBack,
             created_dirs: Vec::new(),
-        });
+        })?;
     }
     if plan.from.exists() && !plan.to.exists() {
         for step in &plan.steps {
@@ -1703,6 +1721,12 @@ fn inside_other_repository(to: &Path, from: &Path) -> Option<PathBuf> {
     }
     let toplevel = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end());
     (!toplevel.starts_with(from)).then_some(toplevel)
+}
+
+fn sync_dir(dir: &Path) -> Result<(), MoveError> {
+    std::fs::File::open(dir)
+        .and_then(|folder| folder.sync_all())
+        .map_err(io(dir))
 }
 
 fn identity(path: &Path) -> Option<(u64, u64)> {

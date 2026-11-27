@@ -679,10 +679,7 @@ fn a_journal_in_use_cannot_be_rolled_back_twice_at_once() {
     let request = world.request();
     let plan = moves::plan(&request).unwrap();
     let journal = moves::apply(&plan, &request, &world.journal).unwrap();
-    let holder = std::fs::OpenOptions::new()
-        .write(true)
-        .open(journal.dir.join(".lock"))
-        .unwrap();
+    let holder = std::fs::File::open(&world.journal).unwrap();
     // SAFETY: flock on a descriptor owned by `holder`, which outlives the call.
     assert_eq!(
         unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
@@ -697,4 +694,22 @@ fn a_journal_in_use_cannot_be_rolled_back_twice_at_once() {
     drop(holder);
     moves::rollback(&journal).unwrap();
     assert!(world.from.exists());
+}
+
+#[test]
+fn the_same_plan_cannot_be_applied_twice() {
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    moves::apply(&plan, &request, &world.journal).unwrap();
+    std::fs::rename(&world.to, &world.from).unwrap();
+    let error = moves::apply(&plan, &request, &world.journal).unwrap_err();
+    assert!(
+        error.to_string().contains("applied before")
+            || matches!(
+                error,
+                MoveError::Changed(_) | MoveError::Untrusted(_) | MoveError::Blocked(_)
+            ),
+        "{error}"
+    );
 }
