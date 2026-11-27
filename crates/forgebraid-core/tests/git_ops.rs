@@ -189,8 +189,8 @@ fn pull_refuses_to_merge_diverged_history() {
 fn push_to_work_remote_needs_confirmation() {
     let fixture = with_remote(Some("git@gitlab.example.com:corp/service.git"));
     let config = Config {
-        projects_root: None,
         personal_remotes: vec!["git.example.org/alice".into()],
+        ..Config::default()
     };
     let request = PushRequest {
         remote: "origin",

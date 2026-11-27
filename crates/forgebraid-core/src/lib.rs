@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod git;
 pub mod git_ops;
 mod lossy;
+pub mod references;
 pub mod remote;
 
 pub use config::Config;

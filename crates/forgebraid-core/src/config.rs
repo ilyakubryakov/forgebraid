@@ -10,6 +10,7 @@ pub struct Config {
     pub projects_root: Option<PathBuf>,
     #[serde(default)]
     pub personal_remotes: Vec<String>,
+    pub reference_roots: Option<Vec<PathBuf>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +62,21 @@ impl Config {
         }
     }
 
+    pub fn resolved_reference_roots(&self) -> Vec<PathBuf> {
+        match &self.reference_roots {
+            Some(roots) => roots.iter().map(|root| expand_home(root)).collect(),
+            None => home_dir()
+                .map(|home| {
+                    DEFAULT_REFERENCE_ROOTS
+                        .iter()
+                        .map(|relative| home.join(relative))
+                        .filter(|path| path.exists())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
     pub fn ownership(&self, location: &RemoteLocation) -> Ownership {
         match location {
             RemoteLocation::Local { .. } => Ownership::Local,
@@ -79,6 +95,21 @@ impl Config {
         }
     }
 }
+
+const DEFAULT_REFERENCE_ROOTS: &[&str] = &[
+    ".config",
+    ".local/share/applications",
+    ".local/bin",
+    ".profile",
+    ".bashrc",
+    ".bash_profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".codex/config.toml",
+    ".claude/settings.json",
+    ".claude.json",
+];
 
 fn matches_personal(pattern: &str, host: &str, path: &str) -> bool {
     let pattern = pattern.trim().trim_end_matches('/');
@@ -99,7 +130,7 @@ fn matches_personal(pattern: &str, host: &str, path: &str) -> bool {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub fn home_dir() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
@@ -124,8 +155,8 @@ mod tests {
     #[test]
     fn owner_pattern_matches_whole_path_segment() {
         let config = Config {
-            projects_root: None,
             personal_remotes: vec!["github.com/alice".into(), "git.example.org".into()],
+            ..Config::default()
         };
         assert_eq!(
             config.ownership(&hosted("github.com", "alice/tool")),

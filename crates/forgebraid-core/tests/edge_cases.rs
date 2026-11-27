@@ -63,8 +63,8 @@ fn commit(path: &Path, file: &str) {
 
 fn config() -> Config {
     Config {
-        projects_root: None,
         personal_remotes: vec!["git.example.org/alice".into()],
+        ..Config::default()
     }
 }
 

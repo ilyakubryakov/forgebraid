@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use forgebraid_core::agents::Agent;
 use forgebraid_core::git::GitState;
 use forgebraid_core::git_ops::{self, DiffScope, PushRequest};
+use forgebraid_core::references;
 use forgebraid_core::remote::Ownership;
 use forgebraid_core::{Catalogue, Config, Project, ScanOptions, scan};
 
@@ -29,6 +30,21 @@ enum Command {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = ScanOptions::default().max_depth)]
         max_depth: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find every reference to a project's path (read-only)
+    Refs {
+        #[arg(value_name = "PROJECT_DIR", default_value = ".")]
+        project: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Extra files or folders to search, in addition to the configured ones
+        #[arg(long, value_name = "PATH")]
+        extra: Vec<PathBuf>,
+        /// Also list references from inside the project itself
+        #[arg(long)]
+        inside: bool,
         #[arg(long)]
         json: bool,
     },
@@ -104,6 +120,53 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&catalogue)?);
             } else {
                 print_table(&catalogue);
+            }
+        }
+        Command::Refs {
+            project,
+            root,
+            extra,
+            inside,
+            json,
+        } => {
+            let target = std::fs::canonicalize(&project)
+                .with_context(|| format!("cannot resolve {}", project.display()))?;
+            let projects_root = root.or_else(|| config.resolved_projects_root());
+            let mut roots: Vec<PathBuf> = projects_root.iter().cloned().collect();
+            roots.extend(config.resolved_reference_roots());
+            roots.extend(extra);
+            let report = references::find(&references::Search {
+                target,
+                roots,
+                projects_root,
+                home: forgebraid_core::config::home_dir(),
+                include_inside: inside,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for reference in &report.references {
+                    let tag = match reference.kind {
+                        references::Kind::History => " [history]",
+                        references::Kind::Inside => " [inside]",
+                        references::Kind::Text => "",
+                    };
+                    println!(
+                        "{}:{}:{}{tag}  {}",
+                        reference.file.display(),
+                        reference.line,
+                        reference.column,
+                        reference.excerpt
+                    );
+                }
+                eprintln!(
+                    "{} references in {} files scanned",
+                    report.references.len(),
+                    report.files_scanned
+                );
+                for path in &report.unreadable {
+                    eprintln!("warning: cannot read {}", path.display());
+                }
             }
         }
         Command::Git { project, action } => run_git(&project, &config, action)?,
