@@ -1,0 +1,1272 @@
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
+
+use forgebraid_core::agents::Agent;
+use forgebraid_core::config::home_dir;
+use forgebraid_core::create::{self, NewProject, Source};
+use forgebraid_core::discovery::PROJECT_FILE;
+use forgebraid_core::moves::{self, Journal, Plan, PlanRequest, Step, Verification};
+use forgebraid_core::remote::{Ownership, RemoteLocation, redact_url};
+use forgebraid_core::selfbuild::{self, Builder, Status};
+use forgebraid_core::{Config, git};
+
+use crate::project_actions::{display_error, spawn_detached};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DestinationMode {
+    #[default]
+    GroupAndName,
+    Path,
+}
+
+impl DestinationMode {
+    pub const ALL: [Self; 2] = [Self::GroupAndName, Self::Path];
+}
+
+impl fmt::Display for DestinationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::GroupAndName => "Group and name",
+            Self::Path => "Absolute path",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CreateMode {
+    Empty,
+    #[default]
+    Init,
+    Clone,
+}
+
+impl CreateMode {
+    pub const ALL: [Self; 3] = [Self::Empty, Self::Init, Self::Clone];
+}
+
+impl fmt::Display for CreateMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "Empty project",
+            Self::Init => "Initialize Git",
+            Self::Clone => "Clone repository",
+        })
+    }
+}
+
+pub enum Screen {
+    Move(MoveDialog),
+    New(NewDialog),
+    Journal(JournalDialog),
+    Builds(BuildDialog),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TextField {
+    Group,
+    Name,
+    OldPath,
+    Destination,
+    CloneUrl,
+    Remote,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Move(PathBuf),
+    Adopt,
+    New,
+    Journal,
+    Builds,
+    Back,
+    Text(TextField, String),
+    DestinationMode(DestinationMode),
+    CreateMode(CreateMode),
+    Agent(Agent, bool),
+    Plan,
+    Planned(Result<Arc<PlannedMove>, String>),
+    ToggleFile(usize, bool),
+    ReviewApply,
+    CancelApply,
+    Apply,
+    Applied(Result<Arc<MoveResult>, String>),
+    Create,
+    Created(Result<CreatedProject, String>),
+    JournalsLoaded(Result<Arc<JournalList>, String>),
+    ReviewRollback(PathBuf),
+    CancelRollback,
+    Rollback,
+    RolledBack(Result<PathBuf, String>),
+    BuildStatus(Result<Arc<BuildInfo>, String>),
+    Rebuild,
+    RollbackBuild,
+    Restart,
+    BuildFinished(Arc<BuildCompletion>),
+    RestartFailed(String),
+}
+
+#[derive(Default)]
+pub struct MoveDialog {
+    pub from: Option<PathBuf>,
+    pub old_path: String,
+    pub adopt: bool,
+    pub mode: DestinationMode,
+    pub group: String,
+    pub name: String,
+    pub destination: String,
+    pub planning: bool,
+    pub error: Option<String>,
+    pub draft: Option<MoveDraft>,
+    pub applying: bool,
+    pub result: Option<Arc<MoveResult>>,
+    pub rollback: Rollback,
+}
+
+impl MoveDialog {
+    pub fn set_text(&mut self, field: TextField, value: String) {
+        match field {
+            TextField::Group => self.group = value,
+            TextField::Name => self.name = value,
+            TextField::OldPath => self.old_path = value,
+            TextField::Destination => self.destination = value,
+            _ => return,
+        }
+        self.invalidate();
+    }
+
+    pub fn invalidate(&mut self) {
+        self.error = None;
+        self.draft = None;
+        self.result = None;
+        self.rollback = Rollback::default();
+    }
+
+    pub fn request(
+        &self,
+        root: &Path,
+        written_root: &Path,
+        config: &Config,
+    ) -> Result<PlanRequest, String> {
+        let from = match &self.from {
+            Some(path) => path.clone(),
+            None => absolute_input(&self.old_path, "Enter the former project's absolute path.")?,
+        };
+        let to = match self.mode {
+            DestinationMode::GroupAndName => root.join(relative_project(&self.group, &self.name)?),
+            DestinationMode::Path => {
+                absolute_input(&self.destination, "Enter an absolute destination path.")?
+            }
+        };
+        if from == to {
+            return Err("Choose a destination different from the source.".into());
+        }
+        Ok(PlanRequest {
+            from,
+            to,
+            search_roots: std::iter::once(root.to_owned())
+                .chain(config.resolved_reference_roots())
+                .collect(),
+            projects_root: Some(written_root.to_owned()),
+            home: home_dir(),
+            agent_homes: forgebraid_core::hub::AgentHomes::from_env(),
+            adopt: self.adopt,
+        })
+    }
+}
+
+fn absolute_input(value: &str, error: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value.trim());
+    if path.is_absolute() && !value.contains('\0') {
+        Ok(path)
+    } else {
+        Err(error.into())
+    }
+}
+
+#[derive(Debug)]
+pub struct PlannedMove {
+    pub plan: Plan,
+    pub request: PlanRequest,
+    pub work: bool,
+}
+
+impl PlannedMove {
+    pub fn load(
+        request: PlanRequest,
+        config: &Config,
+        known_work: &[PathBuf],
+        group_root: Option<&Path>,
+    ) -> Result<Arc<Self>, String> {
+        let mut plan = moves::plan(&request).map_err(display_error)?;
+        if let Some(root) = group_root
+            && (!plan.to.starts_with(root) || plan.to == root)
+        {
+            plan.blockers.push("This group resolves outside the projects root. Choose a group inside it or use an absolute destination.".into());
+        }
+        let work = known_work.iter().any(|work| {
+            work.starts_with(&plan.from)
+                || work.starts_with(&plan.to)
+                || plan.steps.iter().any(|step| touches_checkout(step, work))
+        }) || has_work_checkout(&plan, config);
+        Ok(Arc::new(Self {
+            plan,
+            request,
+            work,
+        }))
+    }
+}
+
+fn touches_checkout(step: &Step, root: &Path) -> bool {
+    match step {
+        Step::MoveDirectory { from, to } | Step::MoveAgentData { from, to, .. } => [from, to]
+            .iter()
+            .any(|path| path.starts_with(root) || root.starts_with(path)),
+        Step::EditFile { file, .. } => file.starts_with(root),
+        Step::Relink { link, .. } => link.starts_with(root),
+        Step::RepairWorktrees {
+            repository_before,
+            worktrees_before,
+            ..
+        } => std::iter::once(repository_before)
+            .chain(worktrees_before)
+            .any(|path| path.starts_with(root)),
+    }
+}
+
+fn has_work_checkout(plan: &Plan, config: &Config) -> bool {
+    let source = if plan.adopt { &plan.to } else { &plan.from };
+    plan.git_before
+        .iter()
+        .map(|snapshot| {
+            if plan.adopt {
+                &snapshot.path_after
+            } else {
+                &snapshot.path
+            }
+        })
+        .chain(std::iter::once(source).filter(|path| git::checkout_kind(path).is_some()))
+        .any(|path| {
+            git::remotes(path).map_or(true, |remotes| {
+                remotes
+                    .iter()
+                    .flat_map(|remote| remote.locations())
+                    .any(|location| config.ownership(location) == Ownership::Work)
+            })
+        })
+}
+
+pub struct MoveDraft {
+    pub data: Arc<PlannedMove>,
+    pub included: Vec<bool>,
+    pub confirmation: Option<Instant>,
+}
+
+impl MoveDraft {
+    pub fn new(data: Arc<PlannedMove>) -> Self {
+        Self {
+            included: vec![true; data.plan.steps.len()],
+            data,
+            confirmation: None,
+        }
+    }
+
+    pub fn toggle(&mut self, index: usize, enabled: bool) {
+        if self.confirmation.is_none()
+            && matches!(self.data.plan.steps.get(index), Some(Step::EditFile { .. }))
+        {
+            self.included[index] = enabled;
+        }
+    }
+
+    pub fn applicable(&self) -> bool {
+        self.data.plan.blockers.is_empty() && self.included.iter().any(|included| *included)
+    }
+
+    pub fn selected_plan(&self) -> Plan {
+        let mut plan = self.data.plan.clone();
+        let mut included = self.included.iter();
+        plan.steps.retain(|_| included.next() == Some(&true));
+        plan
+    }
+}
+
+#[derive(Debug)]
+pub struct MoveResult {
+    pub journal: Journal,
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub verification: Verification,
+}
+
+pub fn apply(
+    plan: &Plan,
+    request: &PlanRequest,
+    root: &Path,
+    config: &Config,
+    confirmed_work: bool,
+) -> Result<Arc<MoveResult>, String> {
+    if !confirmed_work && has_work_checkout(plan, config) {
+        return Err("Work remotes are now configured. Generate a new plan to review the work-project warning.".into());
+    }
+    let journal = moves::apply(plan, request, root).map_err(|error| match error {
+        moves::MoveError::Failed { .. } => display_error(format!(
+            "{error}\nJournal: {}",
+            Journal::for_plan(root, plan).dir.display()
+        )),
+        _ => display_error(error),
+    })?;
+    let verification = moves::verify(plan, request);
+    Ok(Arc::new(MoveResult {
+        journal,
+        from: plan.from.clone(),
+        to: plan.to.clone(),
+        verification,
+    }))
+}
+
+#[derive(Debug)]
+pub struct JournalEntry {
+    pub journal: Journal,
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub adopt: bool,
+    pub can_rollback: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct JournalList {
+    pub entries: Vec<JournalEntry>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct JournalDialog {
+    pub loading: bool,
+    pub list: Option<Result<Arc<JournalList>, String>>,
+    pub rollback: Rollback,
+}
+
+#[derive(Default)]
+pub struct Rollback {
+    pub confirmation: Option<(PathBuf, Instant)>,
+    pub busy: bool,
+    pub result: Option<Result<PathBuf, String>>,
+}
+
+pub fn journal_root() -> Result<PathBuf, String> {
+    Config::state_dir()
+        .map(|path| path.join("journal"))
+        .ok_or_else(|| "Cannot find the ForgeBraid state directory.".into())
+}
+
+pub fn list_journals(root: &Path) -> Result<Arc<JournalList>, String> {
+    let mut list = JournalList::default();
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Arc::new(list)),
+        Err(error) => return Err(display_error(error)),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                list.errors.push(display_error(error));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        if name.is_empty()
+            || !name
+                .as_encoded_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || *byte == b'-')
+        {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                list.errors.push(display_error(error));
+                continue;
+            }
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let journal = Journal { dir: entry.path() };
+        match journal.plan() {
+            Ok(plan) if name == OsStr::new(&plan.id) => list.entries.push(JournalEntry {
+                can_rollback: journal_is_fully_applied(&journal, &plan),
+                journal,
+                from: plan.from,
+                to: plan.to,
+                adopt: plan.adopt,
+            }),
+            Ok(_) => list.errors.push(display_error(format!(
+                "Journal {} has a mismatched plan ID.",
+                journal.dir.display()
+            ))),
+            Err(error) => list.errors.push(display_error(error)),
+        }
+    }
+    list.entries
+        .sort_by(|left, right| right.journal.dir.cmp(&left.journal.dir));
+    Ok(Arc::new(list))
+}
+
+pub fn journal_is_fully_applied(journal: &Journal, plan: &Plan) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        step: usize,
+        status: Status,
+    }
+
+    #[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    enum Status {
+        Started,
+        Applied,
+        RolledBack,
+    }
+
+    // Core rollback currently walks the entire plan, so it is unsafe to call it on unstarted steps.
+    let log = journal.dir.join("log.jsonl");
+    if !log.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
+        return false;
+    }
+    let Ok(log) = fs::read_to_string(log) else {
+        return false;
+    };
+    let mut steps = vec![None; plan.steps.len()];
+    for line in log.lines().filter(|line| !line.is_empty()) {
+        let Ok(entry) = serde_json::from_str::<Entry>(line) else {
+            return false;
+        };
+        let Some(status) = steps.get_mut(entry.step) else {
+            return false;
+        };
+        *status = Some(entry.status);
+    }
+    !steps.is_empty()
+        && steps
+            .into_iter()
+            .all(|status| status == Some(Status::Applied))
+}
+
+#[derive(Default)]
+pub struct NewDialog {
+    pub group: String,
+    pub name: String,
+    pub mode: CreateMode,
+    pub clone_url: String,
+    pub remote: String,
+    pub agents: Vec<Agent>,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl NewDialog {
+    pub fn request(&self, root: &Path) -> Result<NewProject, String> {
+        let relative = relative_project(&self.group, &self.name)?;
+        let source = match self.mode {
+            CreateMode::Empty => Source::Empty,
+            CreateMode::Init => Source::Init,
+            CreateMode::Clone => Source::Clone(git_address(
+                &self.clone_url,
+                "Enter a clone URL or local repository path.",
+            )?),
+        };
+        let remote = match (source == Source::Empty, self.remote.trim().is_empty()) {
+            (true, false) => return Err("An optional remote requires Git.".into()),
+            (_, true) => None,
+            (false, false) => Some(git_address(&self.remote, "Enter a remote address.")?),
+        };
+        Ok(NewProject {
+            root: root.to_owned(),
+            relative,
+            source,
+            agents: self.agents.clone(),
+            remote,
+            claude_home: None,
+        })
+    }
+}
+
+fn relative_project(group: &str, name: &str) -> Result<PathBuf, String> {
+    let group = group.trim();
+    let name = name.trim();
+    let visible = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.contains(['\\', '\0', '\n', '\r'])
+            && !matches!(part, "node_modules" | "target" | "vendor" | "__pycache__")
+    };
+    if !visible(name) || name.contains('/') {
+        return Err("Enter one visible folder name for the project.".into());
+    }
+    if !group.is_empty() && (!group.split('/').all(visible) || group.split('/').count() > 5) {
+        return Err("Enter a relative group path with up to five visible folders.".into());
+    }
+    let path = Path::new(group).join(name);
+    if !path
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err("Use a group and name inside the projects root.".into());
+    }
+    Ok(path)
+}
+
+fn git_address(value: &str, empty: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || value.starts_with('-') || value.contains(['\n', '\r', '\0']) {
+        return Err(empty.into());
+    }
+    if (value.contains("://") && value.contains(['?', '#'])) || redact_url(value) != value {
+        return Err(
+            "Use a Git address without embedded credentials, query parameters, or fragments."
+                .into(),
+        );
+    }
+    if value.contains("::")
+        && matches!(RemoteLocation::parse(value), RemoteLocation::Unknown { .. })
+        && !Path::new(value).is_absolute()
+    {
+        return Err("Use a standard Git URL or a local repository path.".into());
+    }
+    Ok(value.into())
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedProject {
+    pub path: PathBuf,
+    pub memory_error: Option<String>,
+}
+
+pub fn create_project(mut request: NewProject) -> Result<CreatedProject, String> {
+    let mut created_dirs = CreatedDirs::default();
+    let parent = prepare_parent(
+        &request.root,
+        request.relative.parent().unwrap_or(Path::new("")),
+        &mut created_dirs,
+    )?;
+    let name = request
+        .relative
+        .file_name()
+        .ok_or("The project name is missing.")?
+        .to_owned();
+    let destination = parent.join(&name);
+    if destination.symlink_metadata().is_ok() {
+        return Err(display_error(format!(
+            "{} already exists.",
+            destination.display()
+        )));
+    }
+    let memory_index = if request.claude_home.is_some() {
+        let plan = create::plan(&request).map_err(display_error)?;
+        plan.files
+            .into_iter()
+            .find(|path| !path.starts_with(&plan.path))
+    } else {
+        None
+    };
+    request.claude_home = None;
+    // Create in a private sibling staging directory so a concurrent creator cannot be overwritten.
+    let stage = tempfile::Builder::new()
+        .prefix(".forgebraid-new-")
+        .tempdir_in(&parent)
+        .map_err(display_error)?;
+    request.root = stage.path().to_owned();
+    request.relative = PathBuf::from(&name);
+    let agents = if let Source::Clone(url) = &mut request.source {
+        if let RemoteLocation::Local { path } = RemoteLocation::parse(url)
+            && !path.is_absolute()
+        {
+            *url = parent
+                .join(path)
+                .to_str()
+                .ok_or("The local clone path is not UTF-8.")?
+                .to_owned();
+        }
+        std::mem::take(&mut request.agents)
+    } else {
+        Vec::new()
+    };
+    let clone_remote = matches!(request.source, Source::Clone(_))
+        .then(|| request.remote.take())
+        .flatten();
+    let created = create::create(&request).map_err(display_error)?;
+    if matches!(request.source, Source::Clone(_)) {
+        write_clone_templates(&created.path, name.to_string_lossy().as_ref(), &agents)?;
+        if let Some(url) = clone_remote {
+            add_clone_remote(&created.path, &url)?;
+        }
+    }
+    if request.source == Source::Empty {
+        fs::File::create_new(created.path.join(PROJECT_FILE)).map_err(display_error)?;
+    }
+    moves::rename_noreplace(&created.path, &destination).map_err(|error| {
+        display_error(format!(
+            "Could not create {}: {error}",
+            destination.display()
+        ))
+    })?;
+    created_dirs.0.clear();
+    let memory_error = memory_index.and_then(|index| initialize_memory(&index).err());
+    Ok(CreatedProject {
+        path: destination,
+        memory_error,
+    })
+}
+
+fn initialize_memory(index: &Path) -> Result<(), String> {
+    let memory = index
+        .parent()
+        .ok_or("The Claude memory folder is missing.")?;
+    let parent = memory
+        .parent()
+        .ok_or("The Claude project data folder is missing.")?;
+    if memory.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    fs::create_dir_all(parent).map_err(display_error)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".forgebraid-memory-")
+        .tempdir_in(parent)
+        .map_err(display_error)?;
+    let pending = staging.path().join("memory");
+    fs::create_dir(&pending).map_err(display_error)?;
+    let name = index
+        .file_name()
+        .ok_or("The Claude memory index name is missing.")?;
+    fs::write(pending.join(name), "# Memory\n").map_err(display_error)?;
+    match moves::rename_noreplace(&pending, memory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(display_error(format!(
+            "Could not initialize {}: {error}",
+            index.display()
+        ))),
+    }
+}
+
+#[derive(Default)]
+struct CreatedDirs(Vec<PathBuf>);
+
+impl Drop for CreatedDirs {
+    fn drop(&mut self) {
+        for path in self.0.iter().rev() {
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+fn prepare_parent(
+    root: &Path,
+    relative: &Path,
+    created: &mut CreatedDirs,
+) -> Result<PathBuf, String> {
+    let mut parent = root.canonicalize().map_err(display_error)?;
+    for part in relative.components() {
+        let Component::Normal(part) = part else {
+            return Err("Use a group path inside the projects root.".into());
+        };
+        parent.push(part);
+        match fs::create_dir(&parent) {
+            Ok(()) => created.0.push(parent.clone()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(display_error(error)),
+        }
+        if !parent.symlink_metadata().map_err(display_error)?.is_dir() {
+            return Err(display_error(format!(
+                "{} must be a directory, without a symbolic link.",
+                parent.display()
+            )));
+        }
+    }
+    Ok(parent)
+}
+
+fn write_clone_templates(project: &Path, name: &str, agents: &[Agent]) -> Result<(), String> {
+    for (relative, template) in create::plan_files(name, agents) {
+        let path = project.join(&relative);
+        match fs::File::create_new(&path) {
+            Ok(mut file) => file.write_all(template.as_bytes()).map_err(display_error)?,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if relative == Path::new(".gitignore")
+                    && path.symlink_metadata().map_err(display_error)?.is_file()
+                {
+                    let existing = fs::read_to_string(&path).map_err(display_error)?;
+                    let missing = template
+                        .lines()
+                        .filter(|line| !existing.lines().any(|entry| entry.trim() == *line))
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        let mut writer = fs::OpenOptions::new()
+                            .append(true)
+                            .open(&path)
+                            .map_err(display_error)?;
+                        if !existing.is_empty() && !existing.ends_with('\n') {
+                            writeln!(writer).map_err(display_error)?;
+                        }
+                        writeln!(writer, "{}", missing.join("\n")).map_err(display_error)?;
+                    }
+                }
+            }
+            Err(error) => return Err(display_error(error)),
+        }
+    }
+    Ok(())
+}
+
+fn add_clone_remote(path: &Path, url: &str) -> Result<(), String> {
+    let mut command = Command::new("git");
+    for (key, _) in
+        std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_"))
+    {
+        command.env_remove(key);
+    }
+    command
+        .current_dir(path)
+        .args(["remote", "add", "--", "publish", url]);
+    let output = git::output_with_timeout(command, forgebraid_core::git_ops::WRITE_TIMEOUT)
+        .map_err(display_error)?;
+    if !output.status.success() {
+        return Err(display_error(format!(
+            "Could not add the publish remote: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct BuildInfo {
+    pub source: PathBuf,
+    pub source_exists: bool,
+    pub status: Status,
+    install_root: PathBuf,
+    cargo: PathBuf,
+}
+
+#[derive(Default)]
+pub struct BuildDialog {
+    pub loading: bool,
+    pub info: Option<Result<Arc<BuildInfo>, String>>,
+    pub busy: Option<BuildAction>,
+    pub result: Option<Result<String, String>>,
+    pub restart: Option<RestartTarget>,
+    pub restarting: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BuildAction {
+    Rebuild,
+    Rollback,
+}
+
+#[derive(Debug)]
+pub struct BuildCompletion {
+    pub info: Result<Arc<BuildInfo>, String>,
+    pub result: Result<(String, RestartTarget), String>,
+}
+
+pub fn built_from() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("GUI crate is in the workspace")
+}
+
+impl BuildInfo {
+    pub fn load(config: &Config) -> Result<Arc<Self>, String> {
+        let source = config.resolved_source_dir(built_from());
+        let install_root =
+            Config::data_dir().ok_or("Cannot find the ForgeBraid data directory.")?;
+        let cargo = PathBuf::from(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        Ok(Arc::new(Self {
+            source_exists: selfbuild::is_source(&source),
+            status: selfbuild::status(&install_root, &cargo),
+            source,
+            install_root,
+            cargo,
+        }))
+    }
+
+    pub fn can_rebuild(&self) -> bool {
+        self.source_exists
+            && self.status.toolchain.cargo.is_some()
+            && self.status.toolchain.rustc.is_some()
+    }
+
+    pub fn run(&self, action: BuildAction, config: &Config) -> BuildCompletion {
+        let result = match action {
+            BuildAction::Rebuild => self.rebuild(),
+            BuildAction::Rollback => selfbuild::rollback(&self.install_root)
+                .map(|path| (format!("Restored build at {}.", path.display()), path))
+                .map_err(display_error),
+        }
+        .and_then(|(message, build)| {
+            let exe = selfbuild::current_binary(&self.install_root, "forgebraid");
+            if !exe.is_file() {
+                return Err("The active build has no ForgeBraid GUI executable.".into());
+            }
+            Ok((
+                message,
+                RestartTarget {
+                    install_root: self.install_root.clone(),
+                    build,
+                },
+            ))
+        });
+        BuildCompletion {
+            info: Self::load(config),
+            result,
+        }
+    }
+
+    fn rebuild(&self) -> Result<(String, PathBuf), String> {
+        let builder = Builder {
+            source: self.source.clone(),
+            install_root: self.install_root.clone(),
+            target_dir: Config::cache_dir()
+                .ok_or("Cannot find the ForgeBraid cache directory.")?
+                .join("target"),
+            cargo: self.cargo.clone(),
+            run_tests: true,
+        };
+        let installed = builder.rebuild().map_err(display_error)?;
+        let note = if installed.dirty_source {
+            " Includes uncommitted source changes."
+        } else {
+            ""
+        };
+        Ok((
+            format!(
+                "Build, tests, and health check passed. Installed {}.{note}",
+                installed.dir.display()
+            ),
+            installed.dir,
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RestartTarget {
+    install_root: PathBuf,
+    build: PathBuf,
+}
+
+impl RestartTarget {
+    pub fn restart(&self) -> Result<(), String> {
+        let current = selfbuild::current_link(&self.install_root)
+            .canonicalize()
+            .map_err(display_error)?;
+        if self.build.canonicalize().map_err(display_error)? != current {
+            return Err("The active build changed since the last build operation.".into());
+        }
+        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+        let argv = selfbuild::restart_command(&self.install_root, "forgebraid", &args);
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        spawn_detached(command).map_err(|error| {
+            if selfbuild::pending(&self.install_root)
+                .is_some_and(|pending| pending.dir == self.build)
+                && let Some(previous) =
+                    selfbuild::recover(&self.install_root, std::time::Duration::ZERO)
+            {
+                return display_error(format!("{error} Restored {}.", previous.display()));
+            }
+            error
+        })
+    }
+}
+
+pub fn confirm_started() -> Result<Option<String>, String> {
+    let Some(install_root) = Config::data_dir() else {
+        return Ok(None);
+    };
+    let exe = std::env::current_exe().map_err(display_error)?;
+    if let Some(dir) = exe.parent() {
+        selfbuild::mark_started(&install_root, dir).map_err(display_error)?;
+    }
+    Ok(
+        selfbuild::recover(&install_root, selfbuild::RESTART_GRACE).map(|previous| {
+            format!(
+                "ForgeBraid restored the previous build at {}.",
+                previous.display()
+            )
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            reference_roots: Some(Vec::new()),
+            ..Config::default()
+        }
+    }
+
+    fn move_request(root: &Path) -> PlanRequest {
+        let from = root.join("source");
+        fs::create_dir(&from).unwrap();
+        PlanRequest {
+            from,
+            to: root.join("destination"),
+            projects_root: Some(root.to_owned()),
+            search_roots: vec![root.to_owned()],
+            home: None,
+            agent_homes: None,
+            adopt: false,
+        }
+    }
+
+    #[test]
+    fn move_subset_keeps_the_required_steps_and_the_full_original_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = move_request(&root);
+        for name in ["one.md", "two.md"] {
+            fs::write(root.join(name), format!("See {}\n", request.from.display())).unwrap();
+        }
+        let data = PlannedMove::load(request, &config(), &[], Some(&root)).unwrap();
+        assert_eq!(data.plan.steps.len(), 3);
+        let mut draft = MoveDraft::new(data.clone());
+        draft.toggle(0, false);
+        draft.toggle(usize::MAX, false);
+        draft.toggle(1, false);
+        assert!(draft.applicable());
+        assert_eq!(
+            draft.selected_plan().steps,
+            [data.plan.steps[0].clone(), data.plan.steps[2].clone()]
+        );
+        assert_eq!(data.plan.steps.len(), 3);
+        draft.confirmation = Some(Instant::now());
+        draft.toggle(2, false);
+        assert_eq!(draft.selected_plan().steps.len(), 2);
+    }
+
+    #[test]
+    fn apply_verifies_selected_steps_and_keeps_the_journal_for_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("projects");
+        fs::create_dir(&root).unwrap();
+        let request = move_request(&root);
+        let included = root.join("included.md");
+        let skipped = root.join("skipped.md");
+        let before = format!("Project: {}\n", request.from.display());
+        for file in [&included, &skipped] {
+            fs::write(file, &before).unwrap();
+        }
+        let data = PlannedMove::load(request, &config(), &[], Some(&root)).unwrap();
+        let mut draft = MoveDraft::new(data.clone());
+        let index = data
+            .plan
+            .steps
+            .iter()
+            .position(|step| matches!(step, Step::EditFile { file, .. } if *file == skipped))
+            .unwrap();
+        draft.toggle(index, false);
+        let result = apply(
+            &draft.selected_plan(),
+            &data.request,
+            &temp.path().join("journal"),
+            &config(),
+            false,
+        )
+        .unwrap();
+        assert!(result.to.is_dir());
+        assert!(journal_is_fully_applied(
+            &result.journal,
+            &result.journal.plan().unwrap()
+        ));
+        assert!(
+            result
+                .verification
+                .remaining_references
+                .iter()
+                .any(|reference| reference.file == skipped)
+        );
+        assert_eq!(fs::read_to_string(&skipped).unwrap(), before);
+        assert!(
+            fs::read_to_string(&included)
+                .unwrap()
+                .contains(result.to.to_str().unwrap())
+        );
+        moves::rollback(&result.journal).unwrap();
+        assert!(!journal_is_fully_applied(
+            &result.journal,
+            &result.journal.plan().unwrap()
+        ));
+        assert!(result.from.is_dir());
+        assert_eq!(fs::read_to_string(included).unwrap(), before);
+    }
+
+    #[test]
+    fn move_validation_distinguishes_group_paths_and_adoption() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let request = move_request(&root);
+        let config = config();
+        let mut dialog = MoveDialog {
+            from: Some(request.from.clone()),
+            name: "source".into(),
+            ..MoveDialog::default()
+        };
+        assert!(
+            dialog
+                .request(&root, &root, &config)
+                .unwrap_err()
+                .contains("different")
+        );
+        dialog.set_text(TextField::Name, "../escape".into());
+        assert!(dialog.request(&root, &root, &config).is_err());
+        dialog.set_text(TextField::Name, "new name".into());
+        dialog.set_text(TextField::Group, "team/sub".into());
+        let request = dialog.request(&root, &root, &config).unwrap();
+        assert_eq!(request.to, root.join("team/sub/new name"));
+        assert!(!request.adopt);
+
+        let mut adopted = MoveDialog {
+            adopt: true,
+            mode: DestinationMode::Path,
+            old_path: root.join("old").to_string_lossy().into_owned(),
+            destination: "relative/destination".into(),
+            ..MoveDialog::default()
+        };
+        assert!(adopted.request(&root, &root, &config).is_err());
+        adopted.set_text(
+            TextField::Destination,
+            root.join("source").display().to_string(),
+        );
+        assert!(adopted.request(&root, &root, &config).unwrap().adopt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_mode_blocks_a_destination_through_an_outside_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().canonicalize().unwrap().join("projects");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&projects).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, projects.join("team")).unwrap();
+
+        let mut request = move_request(&projects);
+        request.to = projects.join("team/destination");
+        let plan = PlannedMove::load(request, &config(), &[], Some(&projects)).unwrap();
+        let draft = MoveDraft::new(plan);
+        assert!(!draft.applicable());
+        assert!(
+            draft
+                .data
+                .plan
+                .blockers
+                .iter()
+                .any(|blocker| blocker.contains("outside the projects root"))
+        );
+    }
+
+    #[test]
+    fn journals_list_valid_applies_and_report_broken_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        fs::create_dir(&projects).unwrap();
+        let request = move_request(&projects);
+        let mut plan = moves::plan(&request).unwrap();
+        let root = temp.path().join("journal");
+        assert!(list_journals(&root).unwrap().entries.is_empty());
+        for id in ["100-1", "200-1", "400-1"] {
+            let journal = root.join(id);
+            fs::create_dir_all(&journal).unwrap();
+            plan.id = if id == "400-1" { "999-1" } else { id }.into();
+            moves::write_plan(&plan, &journal.join("plan.json")).unwrap();
+        }
+        fs::write(
+            root.join("200-1/log.jsonl"),
+            "{\"step\":0,\"status\":\"started\"}\n{\"step\":0,\"status\":\"applied\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("100-1/log.jsonl"),
+            "{\"step\":0,\"status\":\"started\"}\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join("300-1")).unwrap();
+        fs::create_dir(root.join("plans")).unwrap();
+        let listed = list_journals(&root).unwrap();
+        assert_eq!(listed.entries.len(), 2);
+        assert_eq!(listed.entries[0].journal.dir, root.join("200-1"));
+        assert_eq!(listed.entries[1].journal.dir, root.join("100-1"));
+        assert!(listed.entries[0].can_rollback);
+        assert!(!listed.entries[1].can_rollback);
+        assert_eq!(listed.entries[0].from, plan.from);
+        assert_eq!(listed.entries[0].to, plan.to);
+        assert_eq!(listed.errors.len(), 2);
+    }
+
+    #[test]
+    fn new_project_validates_modes_and_creates_a_discoverable_empty_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut dialog = NewDialog {
+            name: "notes".into(),
+            group: "../outside".into(),
+            ..NewDialog::default()
+        };
+        assert!(dialog.request(root).is_err());
+        dialog.group = "team".into();
+        dialog.mode = CreateMode::Clone;
+        assert!(dialog.request(root).is_err());
+        dialog.clone_url = "https://token@example.invalid/team/repo".into();
+        let error = dialog.request(root).unwrap_err();
+        assert!(!error.contains("token@"));
+        dialog.mode = CreateMode::Empty;
+        dialog.remote = "git@example.invalid:repo.git".into();
+        assert!(dialog.request(root).is_err());
+        dialog.remote.clear();
+        let path = create_project(dialog.request(root).unwrap()).unwrap().path;
+        let catalogue =
+            forgebraid_core::scan(root, &config(), &forgebraid_core::ScanOptions::default())
+                .unwrap();
+        assert_eq!(catalogue.projects[0].path, path);
+        assert!(path.join(PROJECT_FILE).is_file());
+        assert!(create_project(dialog.request(root).unwrap()).is_err());
+    }
+
+    #[test]
+    fn claude_memory_is_initialized_for_the_final_project_path() {
+        use forgebraid_core::hub::{AgentHomes, claude};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let homes = AgentHomes::under(&root.join("agent-data"));
+        let dialog = NewDialog {
+            group: "team".into(),
+            name: "project".into(),
+            mode: CreateMode::Empty,
+            agents: vec![Agent::ClaudeCode],
+            ..NewDialog::default()
+        };
+        let mut request = dialog.request(&root).unwrap();
+        request.claude_home = Some(homes.claude.clone());
+        let project = create_project(request).unwrap();
+        assert!(project.memory_error.is_none());
+        let memory = claude::project_folder(&homes, &project.path).join("memory/MEMORY.md");
+        assert_eq!(fs::read_to_string(&memory).unwrap(), "# Memory\n");
+        fs::write(&memory, "existing memory").unwrap();
+        initialize_memory(&memory).unwrap();
+        assert_eq!(fs::read_to_string(memory).unwrap(), "existing memory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_rejects_a_build_that_has_been_replaced_since_confirmation() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let previous = root.join("previous-build");
+        let active = root.join("active-build");
+        fs::create_dir(&previous).unwrap();
+        fs::create_dir(&active).unwrap();
+        symlink(&active, selfbuild::current_link(root)).unwrap();
+        let restart = RestartTarget {
+            install_root: root.to_owned(),
+            build: previous,
+        };
+        assert!(
+            restart
+                .restart()
+                .unwrap_err()
+                .contains("active build changed")
+        );
+    }
+
+    #[test]
+    fn a_failed_clone_cleans_up_empty_new_group_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dialog = NewDialog {
+            group: "new/group".into(),
+            name: "clone".into(),
+            mode: CreateMode::Clone,
+            clone_url: root.join("missing").display().to_string(),
+            ..NewDialog::default()
+        };
+        assert!(create_project(dialog.request(root).unwrap()).is_err());
+        assert!(!root.join("new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_templates_leave_symlinked_ignore_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let outside = temp.path().join("external");
+        fs::create_dir(&project).unwrap();
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, project.join(".gitignore")).unwrap();
+        write_clone_templates(&project, "project", &[Agent::ClaudeCode]).unwrap();
+        assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
+        assert!(project.join("AGENTS.md").is_file());
+        assert!(project.join("CLAUDE.md").is_file());
+    }
+
+    #[test]
+    fn a_clone_can_keep_origin_and_add_a_publish_remote() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let origin = create_project(
+            NewDialog {
+                name: "origin".into(),
+                ..NewDialog::default()
+            }
+            .request(root)
+            .unwrap(),
+        )
+        .unwrap()
+        .path;
+        let url = "ssh://git@example.invalid/team/publish.git";
+        let cloned = create_project(
+            NewDialog {
+                name: "cloned".into(),
+                mode: CreateMode::Clone,
+                clone_url: origin.display().to_string(),
+                remote: url.into(),
+                agents: vec![Agent::Codex],
+                ..NewDialog::default()
+            }
+            .request(root)
+            .unwrap(),
+        )
+        .unwrap()
+        .path;
+        let remotes = git::remotes(&cloned).unwrap();
+        assert!(
+            remotes
+                .iter()
+                .any(|item| item.name == "origin" && item.url == origin.to_string_lossy())
+        );
+        assert!(
+            remotes
+                .iter()
+                .any(|item| item.name == "publish" && item.url == url)
+        );
+        assert!(cloned.join("AGENTS.md").is_file());
+    }
+}

@@ -9,19 +9,20 @@ use iced::{Element, Fill, Font};
 
 use crate::app::{DIFF_SCROLL, Message, ProjectMessage};
 use crate::project_actions::{
-    GitAction, ProjectActivity, PushConfirmation, file_path_is_lossy, stage_file, unstage_file,
+    Confirmation, ConfirmationAction, GitAction, ProjectActivity, stage_file, unstage_file,
 };
 
-use super::{action_button, caption, disabled_action, heading, mono, section};
+use super::{action_button, caption, heading, mono, section};
+use crate::catalogue::remote_address;
 use crate::views::notice;
+use forgebraid_core::remote::Ownership;
 
 pub(super) fn panel<'a>(
     path: &Path,
     git: &'a GitState,
     activity: &'a ProjectActivity,
-    scanning: bool,
 ) -> Element<'a, Message> {
-    let ready = !scanning && activity.git_busy.is_none();
+    let ready = activity.git_busy.is_none();
     let enabled = ready && activity.confirmation.is_none();
     let git_button =
         |label, action| action_button(path, label, enabled.then_some(ProjectMessage::Git(action)));
@@ -53,7 +54,7 @@ pub(super) fn panel<'a>(
             .wrap(),
             activity
                 .git_busy
-                .map(|action| caption(format!("Running {action}…"), 13)),
+                .map(|action| caption(format!("Still running: {action}…"), 13)),
             feedback,
             activity
                 .diff
@@ -64,12 +65,13 @@ pub(super) fn panel<'a>(
             action_button(
                 path,
                 "Commit",
-                (enabled && !activity.commit_message.text().trim().is_empty()).then(|| {
-                    ProjectMessage::Git(GitAction::Commit(activity.commit_message.text()))
-                }),
+                (enabled
+                    && git.status.is_some()
+                    && !activity.commit_message.text().trim().is_empty())
+                .then_some(ProjectMessage::PrepareCommit),
             ),
             match &activity.confirmation {
-                Some(confirmation) => push_confirmation(path, confirmation, ready),
+                Some(confirmation) => confirmation_view(path, confirmation, ready),
                 None => push_controls(path, git, activity, enabled),
             },
         ]
@@ -130,16 +132,11 @@ fn changed_files<'a>(
                 |original| format!("{original} → {}", file.path),
             );
             let file_button = |label, action: Option<GitAction>| {
-                if file_path_is_lossy(file) {
-                    disabled_action(label, "Git reported an ambiguous filename.")
-                } else {
-                    action_button(
-                        path,
-                        label,
-                        action.filter(|_| enabled).map(ProjectMessage::Git),
-                    )
-                    .into()
-                }
+                action_button(
+                    path,
+                    label,
+                    action.filter(|_| enabled).map(ProjectMessage::Git),
+                )
             };
             row![
                 mono(format!("{}{}", file.staged, file.unstaged)),
@@ -227,39 +224,56 @@ fn push_controls<'a>(
     .into()
 }
 
-fn push_confirmation<'a>(
+fn confirmation_view<'a>(
     path: &Path,
-    confirmation: &'a PushConfirmation,
+    confirmation: &'a Confirmation,
     ready: bool,
 ) -> Element<'a, Message> {
-    let target = &confirmation.target;
-    let summary = format!("Push branch {} to {}?", target.branch, target.remote.name);
-    let destinations = column(
-        target
-            .destinations()
-            .into_iter()
-            .map(|route| mono(route).into()),
-    )
-    .spacing(2);
-    let warning = confirmation
-        .work_destination
-        .as_deref()
-        .map(|destination| notice("Confirm push to a work remote", destination));
+    let (summary, body, label): (_, Element<'_, Message>, _) = match &confirmation.action {
+        ConfirmationAction::Push(push) => {
+            let target = &push.target;
+            let branch = target.revision.branch.as_deref().unwrap_or("Detached HEAD");
+            let head = target.revision.head.as_deref().unwrap_or_default();
+            let destinations = column(push.destinations.iter().map(|route| {
+                let address = remote_address(&route.url);
+                if route.ownership == Ownership::Work {
+                    notice("Work destination", address)
+                } else {
+                    mono(address).into()
+                }
+            }))
+            .spacing(3);
+            let label = if push.is_work() {
+                "Confirm work push"
+            } else {
+                "Confirm push"
+            };
+            (
+                format!("Push {branch} at {head} to {}?", target.remote),
+                destinations.into(),
+                label,
+            )
+        }
+        ConfirmationAction::Commit(target) => {
+            let branch = target.revision.branch.as_deref().unwrap_or("Detached HEAD");
+            let head = target.revision.head.as_deref().unwrap_or("unborn");
+            (
+                format!("Commit the staged changes on {branch} at {head}?"),
+                mono(target.message.as_str()).into(),
+                "Confirm commit",
+            )
+        }
+    };
     column![
         heading(summary, 14),
-        destinations,
-        warning,
+        body,
         row![
             action_button(
                 path,
-                if confirmation.work_destination.is_some() {
-                    "Confirm work push"
-                } else {
-                    "Confirm push"
-                },
-                ready.then(|| ProjectMessage::ConfirmPush(confirmation.clone())),
+                label,
+                ready.then_some(ProjectMessage::ConfirmGit(confirmation.id))
             ),
-            action_button(path, "Cancel", Some(ProjectMessage::CancelPush)),
+            action_button(path, "Cancel", Some(ProjectMessage::CancelGit)),
         ]
         .spacing(6),
     ]

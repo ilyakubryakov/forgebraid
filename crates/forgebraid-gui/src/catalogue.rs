@@ -229,6 +229,15 @@ impl Placement {
     pub fn depth(&self) -> usize {
         self.ancestry.len() - 1
     }
+
+    pub fn visible_depth(&self, visible: &std::collections::HashSet<&Path>) -> usize {
+        self.ancestry
+            .iter()
+            .rev()
+            .skip(1)
+            .take_while(|(_, path)| visible.contains(path.as_path()))
+            .count()
+    }
 }
 
 pub fn placements(projects: &[Project]) -> Vec<Placement> {

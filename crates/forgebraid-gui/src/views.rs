@@ -1,3 +1,4 @@
+mod management;
 mod project;
 
 use std::path::Path;
@@ -17,9 +18,58 @@ use iced::{Element, Fill, Font, Theme};
 
 use crate::app::{App, DETAILS_SCROLL, LIST_SCROLL, Message};
 use crate::catalogue::{GitFilter, Placement, ProjectKind, Sort, group_label, name};
+use crate::management::Message as Manage;
+use crate::project_actions::display_error;
 use crate::theme::ThemeChoice;
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    if let Some(id) = app.close_warning {
+        let running = app.running_operations();
+        if running.is_empty() {
+            return container(
+                column![
+                    heading("Operations finished", 24),
+                    row![
+                        button("Keep window open").on_press(Message::WaitForOperations),
+                        button("Close window").on_press(Message::CloseAnyway(id)),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(12),
+            )
+            .center(Fill)
+            .into();
+        }
+        return container(
+            column![
+                heading("Operations are still running", 24),
+                caption(
+                    "Closing now can interrupt an operation or leave it running in the background.",
+                    14
+                ),
+                column(
+                    running
+                        .into_iter()
+                        .map(|operation| caption(operation, 14).into())
+                )
+                .spacing(5),
+                row![
+                    button("Wait").on_press(Message::WaitForOperations),
+                    button("Close anyway")
+                        .style(button::danger)
+                        .on_press(Message::CloseAnyway(id)),
+                ]
+                .spacing(10),
+            ]
+            .spacing(12)
+            .padding(20),
+        )
+        .center(Fill)
+        .into();
+    }
+    if let Some(screen) = &app.management {
+        return management::view(app, screen);
+    }
     let alerts = column(
         [
             app.scan_error.as_deref().map(|error| {
@@ -36,6 +86,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .as_deref()
                 .filter(|_| app.theme_choice == ThemeChoice::File || app.theme_file.is_none())
                 .map(|error| notice("Theme file", error)),
+            app.startup_notice
+                .as_ref()
+                .map(|message| notice("Build startup", message)),
+            app.create_notice.as_ref().map(|error| {
+                notice(
+                    "Project created. Claude memory could not be initialized.",
+                    error,
+                )
+            }),
             unreadable(app),
         ]
         .into_iter()
@@ -78,20 +137,29 @@ fn toolbar(app: &App) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Vertical::Center);
 
+    let refresh = button(if app.scanning {
+        "Scanning…"
+    } else {
+        "Refresh"
+    })
+    .padding([8, 14])
+    .on_press_maybe(app.can_refresh().then_some(Message::Refresh));
+    let actions = row![
+        button("New project").on_press_maybe(root.map(|_| Message::Manage(Manage::New))),
+        button("Adopt moved folder").on_press_maybe(root.map(|_| Message::Manage(Manage::Adopt))),
+        button("Journal").on_press(Message::Manage(Manage::Journal)),
+        button("ForgeBraid builds").on_press(Message::Manage(Manage::Builds)),
+    ]
+    .spacing(6)
+    .wrap();
     container(
-        row![
-            title,
-            theme_menu,
-            button(if app.scanning {
-                "Scanning…"
-            } else {
-                "Refresh"
-            })
-            .padding([8, 14])
-            .on_press_maybe(app.can_refresh().then_some(Message::Refresh)),
+        column![
+            row![title, theme_menu, refresh]
+                .align_y(Vertical::Center)
+                .spacing(16),
+            actions,
         ]
-        .align_y(Vertical::Center)
-        .spacing(16),
+        .spacing(9),
     )
     .padding([15, 22])
     .width(Fill)
@@ -208,6 +276,10 @@ fn project_list(app: &App) -> Element<'_, Message> {
     }
 
     let selected = app.selected().map(|project| &project.path);
+    let visible: std::collections::HashSet<_> = app
+        .visible()
+        .map(|(project, _)| project.relative.as_path())
+        .collect();
     let mut last_group: Option<Option<&Path>> = None;
     let mut list = Column::new().spacing(4).width(Fill);
     for (project, placement) in app.visible() {
@@ -221,6 +293,7 @@ fn project_list(app: &App) -> Element<'_, Message> {
             placement,
             selected == Some(&project.path),
             app.sort,
+            placement.visible_depth(&visible),
         ));
     }
     list.into()
@@ -231,6 +304,7 @@ fn project_row<'a>(
     placement: &Placement,
     selected: bool,
     sort: Sort,
+    depth: usize,
 ) -> Element<'a, Message> {
     let project_name = name(project);
     let kind = ProjectKind::of(project);
@@ -240,7 +314,10 @@ fn project_row<'a>(
         .and_then(|git| git.status.as_ref())
         .map(|status| status.branch.as_deref().unwrap_or("Detached HEAD"));
 
-    let path_context = if sort == Sort::Group && placement.group.is_some() && placement.depth() == 0
+    let path_context = if sort == Sort::Group
+        && placement.group.is_some()
+        && placement.depth() == 0
+        && project.nested_in.is_none()
     {
         None
     } else {
@@ -303,9 +380,9 @@ fn project_row<'a>(
     .width(Fill)
     .style(move |theme, status| project_button(theme, status, selected))
     .on_press(Message::Select(project.path.clone()));
-    if sort == Sort::Group && placement.depth() > 0 {
+    if sort == Sort::Group && depth > 0 {
         container(content)
-            .padding(iced::Padding::ZERO.left(14.0 * placement.depth() as f32))
+            .padding(iced::Padding::ZERO.left(14.0 * depth as f32))
             .width(Fill)
             .into()
     } else {
@@ -343,7 +420,7 @@ fn details(app: &App) -> Element<'_, Message> {
             app.selected_group(),
             app.activity(&project.path),
             app.editor.is_some(),
-            app.scanning,
+            app.self_source() == Some(project.path.as_path()),
         ))
         .id(DETAILS_SCROLL)
         .width(Fill)
@@ -392,12 +469,14 @@ fn unreadable(app: &App) -> Option<Element<'_, Message>> {
 
 fn notice<'a>(
     title: impl iced::widget::text::IntoFragment<'a>,
-    body: impl iced::widget::text::IntoFragment<'a>,
+    body: impl AsRef<str>,
 ) -> Element<'a, Message> {
     container(
         column![
             heading(title, 13),
-            text(body).size(13).wrapping(Wrapping::WordOrGlyph)
+            text(display_error(body.as_ref()))
+                .size(13)
+                .wrapping(Wrapping::WordOrGlyph)
         ]
         .spacing(2),
     )

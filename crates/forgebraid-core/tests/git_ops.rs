@@ -241,3 +241,27 @@ fn push_checked_refuses_changed_destinations() {
     let now = git_ops::push_destinations(&fixture.work, &config, "origin").unwrap();
     assert_eq!(now[0].url, "git@gitlab.example.com:corp/x.git");
 }
+
+#[test]
+fn push_confirmed_pushes_exactly_the_confirmed_commit() {
+    let fixture = with_remote(None);
+    let config = Config::default();
+    let confirmed = git_ops::push_destinations(&fixture.work, &config, "origin").unwrap();
+    let head = git_out(&fixture.work, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    let request = PushRequest {
+        remote: "origin",
+        branch: None,
+        set_upstream: true,
+        confirm_work: false,
+    };
+    git_ops::push_confirmed(&fixture.work, &config, &request, &confirmed, &head).unwrap();
+    assert_eq!(git_out(&fixture.bare, &["rev-parse", "main"]).trim(), head);
+    commit_file(&fixture.work, "later.txt", "x");
+    assert!(matches!(
+        git_ops::push_confirmed(&fixture.work, &config, &request, &confirmed, &head),
+        Err(OpError::HeadChanged)
+    ));
+    assert_eq!(git_out(&fixture.bare, &["rev-parse", "main"]).trim(), head);
+}

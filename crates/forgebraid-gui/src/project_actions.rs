@@ -2,16 +2,21 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use forgebraid_core::Config;
 use forgebraid_core::config::home_dir;
-use forgebraid_core::git::{self, ChangeKind, ChangedFile, CheckoutKind, GitState, Remote};
-use forgebraid_core::git_ops::{self, DiffScope, OpError, PushRequest};
+use forgebraid_core::git::{self, ChangeKind, ChangedFile, CheckoutKind, GitState, Status};
+use forgebraid_core::git_ops::{self, Destination, DiffScope, PushRequest};
 use forgebraid_core::references::{self, Report, Search};
-use forgebraid_core::remote::Ownership;
+use forgebraid_core::remote::{Ownership, redact_url};
 use iced::widget::text_editor;
 
-use crate::catalogue::remote_address;
+use crate::agent_hub::{HubActivity, OpenRequest};
+
+pub fn display_error(error: impl std::fmt::Display) -> String {
+    redact_url(&error.to_string())
+}
 
 #[derive(Debug, Clone)]
 pub enum GitAction {
@@ -19,10 +24,11 @@ pub enum GitAction {
     Diff(DiffScope),
     Stage(ChangedFile),
     Unstage(ChangedFile),
-    Commit(String),
+    Commit(CommitTarget),
     Fetch,
     Pull,
-    Push(PushTarget, bool),
+    PreparePush(PushTarget),
+    Push(PushConfirmation),
 }
 
 impl GitAction {
@@ -36,43 +42,102 @@ impl GitAction {
             Self::Commit(_) => "Commit",
             Self::Fetch => "Fetch",
             Self::Pull => "Pull",
-            Self::Push(..) => "Push",
+            Self::PreparePush(_) => "Checking push destinations",
+            Self::Push(_) => "Push",
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PushTarget {
-    pub branch: String,
-    pub remote: Remote,
+pub struct Revision {
+    pub branch: Option<String>,
+    pub head: Option<String>,
 }
 
-impl PushTarget {
-    pub fn destinations(&self) -> Vec<String> {
-        if self.remote.push_urls.is_empty() {
-            vec![remote_address(&self.remote.url)]
-        } else {
-            self.remote
-                .push_urls
-                .iter()
-                .map(|url| remote_address(url))
-                .chain(std::iter::once(self.possible_fetch_destination()))
-                .collect()
+impl From<&Status> for Revision {
+    fn from(status: &Status) -> Self {
+        Self {
+            branch: status.branch.clone(),
+            head: status.head.clone(),
         }
     }
+}
 
-    fn possible_fetch_destination(&self) -> String {
-        format!(
-            "{} (may also receive pushes)",
-            remote_address(&self.remote.url)
-        )
+impl Revision {
+    fn check(&self, path: &Path) -> Result<(), String> {
+        let live = git::status(path).map_err(display_error)?;
+        if Self::from(&live) != *self {
+            return Err(
+                "The branch or HEAD changed. Review the refreshed status and confirm again.".into(),
+            );
+        }
+        Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitTarget {
+    pub revision: Revision,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushTarget {
+    pub revision: Revision,
+    pub remote: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushConfirmation {
     pub target: PushTarget,
-    pub work_destination: Option<String>,
+    pub destinations: Vec<Destination>,
+}
+
+impl PushConfirmation {
+    pub fn is_work(&self) -> bool {
+        self.destinations
+            .iter()
+            .any(|route| route.ownership == Ownership::Work)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ConfirmationAction {
+    Commit(CommitTarget),
+    Push(PushConfirmation),
+}
+
+pub fn prompt_ready(shown: Instant, now: Instant) -> bool {
+    now.duration_since(shown) >= Duration::from_millis(500)
+}
+
+#[derive(Debug)]
+pub struct Confirmation {
+    pub id: u64,
+    pub action: ConfirmationAction,
+    shown_at: Instant,
+}
+
+impl Confirmation {
+    pub fn new(id: u64, action: ConfirmationAction, shown_at: Instant) -> Self {
+        Self {
+            id,
+            action,
+            shown_at,
+        }
+    }
+
+    pub fn accepts(&self, id: u64, now: Instant) -> bool {
+        let work_push = matches!(&self.action, ConfirmationAction::Push(push) if push.is_work());
+        self.id == id && (!work_push || prompt_ready(self.shown_at, now))
+    }
+
+    pub fn into_git_action(self) -> GitAction {
+        match self.action {
+            ConfirmationAction::Commit(target) => GitAction::Commit(target),
+            ConfirmationAction::Push(target) => GitAction::Push(target),
+        }
+    }
 }
 
 pub fn stage_file(file: &ChangedFile) -> Option<GitAction> {
@@ -86,24 +151,17 @@ pub fn unstage_file(file: &ChangedFile) -> Option<GitAction> {
     file_paths(file, file.staged).map(|_| GitAction::Unstage(file.clone()))
 }
 
-pub fn file_path_is_lossy(file: &ChangedFile) -> bool {
-    std::iter::once(file.path.as_str())
-        .chain(file.original_path.as_deref())
-        .any(|path| path.contains('\u{fffd}'))
-}
-
 fn file_paths(file: &ChangedFile, status: char) -> Option<Vec<PathBuf>> {
-    // The status API uses lossy UTF-8. A replacement character can alias a different file.
-    if status == '.' || file_path_is_lossy(file) || file.path.ends_with('/') {
+    if status == '.' || file.raw_path.as_os_str().as_encoded_bytes().ends_with(b"/") {
         return None;
     }
-    let mut paths = vec![PathBuf::from(&file.path)];
+    let mut paths = vec![file.raw_path.clone()];
     if status == 'R' {
         let source = file
-            .original_path
+            .raw_original_path
             .as_ref()
-            .filter(|path| !path.ends_with('/'))?;
-        paths.push(PathBuf::from(source));
+            .filter(|path| !path.as_os_str().as_encoded_bytes().ends_with(b"/"))?;
+        paths.push(source.clone());
     }
     Some(paths)
 }
@@ -114,7 +172,7 @@ pub enum GitOutcome {
     Diff(DiffScope, Arc<str>),
     Done(String),
     Committed(String),
-    WorkConfirmation(PushConfirmation),
+    PreparedPush(PushConfirmation),
 }
 
 #[derive(Debug, Clone)]
@@ -127,15 +185,20 @@ pub struct GitCompletion {
 #[derive(Default)]
 pub struct ProjectActivity {
     pub git_busy: Option<&'static str>,
+    pub git_needs_close_warning: bool,
+    pub push_selection_epoch: u64,
     pub git_result: Option<Result<String, String>>,
     pub diff: Option<(DiffScope, Arc<str>)>,
     pub commit_message: text_editor::Content,
     pub push_remote: Option<String>,
-    pub confirmation: Option<PushConfirmation>,
+    pub confirmation: Option<Confirmation>,
     pub files: Option<Result<Arc<[ChangedFile]>, String>>,
     pub finding_references: bool,
     pub references: Option<Result<Arc<Report>, String>>,
     pub open_error: Option<String>,
+    pub opening: bool,
+    pub pending_open: Option<(u64, OpenRequest, Instant)>,
+    pub hub: HubActivity,
 }
 
 pub fn git_action(
@@ -149,7 +212,7 @@ pub fn git_action(
         state: git::inspect(path, checkout),
         files: git::changed_files(path)
             .map(Arc::from)
-            .map_err(|error| error.to_string()),
+            .map_err(display_error),
         outcome,
     }
 }
@@ -160,26 +223,28 @@ fn run_git_action(path: &Path, config: &Config, action: GitAction) -> Result<Git
         GitAction::Diff(scope) => {
             return git_ops::diff(path, scope)
                 .map(|diff| GitOutcome::Diff(scope, Arc::from(diff)))
-                .map_err(|error| error.to_string());
+                .map_err(display_error);
         }
         GitAction::Stage(file) => return change_file(path, &file, true),
         GitAction::Unstage(file) => return change_file(path, &file, false),
-        GitAction::Commit(message) => {
-            return git_ops::commit(path, &message)
+        GitAction::Commit(target) => {
+            target.revision.check(path)?;
+            return git_ops::commit(path, &target.message)
                 .map(GitOutcome::Committed)
-                .map_err(|error| error.to_string());
+                .map_err(display_error);
         }
         GitAction::Fetch => git_ops::fetch(path, None).map(|()| "Fetch complete."),
         GitAction::Pull => git_ops::pull_ff_only(path).map(|()| "Pull complete."),
-        GitAction::Push(target, confirm_work) => return push(path, config, target, confirm_work),
+        GitAction::PreparePush(target) => return prepare_push(path, config, target),
+        GitAction::Push(confirmation) => return push(path, config, &confirmation),
     };
     result
         .map(|message| GitOutcome::Done(message.into()))
-        .map_err(|error| error.to_string())
+        .map_err(display_error)
 }
 
 fn change_file(path: &Path, file: &ChangedFile, stage: bool) -> Result<GitOutcome, String> {
-    let files = git::changed_files(path).map_err(|error| error.to_string())?;
+    let files = git::changed_files(path).map_err(display_error)?;
     if !files.contains(file) {
         return Err("The selected change is stale. Review the refreshed file list.".into());
     }
@@ -190,12 +255,12 @@ fn change_file(path: &Path, file: &ChangedFile, stage: bool) -> Result<GitOutcom
         match std::fs::symlink_metadata(&full_path) {
             Ok(metadata) if metadata.is_dir() => {
                 // Git pathspecs match directory contents. An existing gitlink is a single entry.
-                let gitlink = entry == Path::new(&file.path)
+                let gitlink = entry == &file.raw_path
                     && matches!(file.kind, ChangeKind::Ordinary)
                     && (status == 'M' || !stage && status == 'A')
                     && git::checkout_kind(&full_path).is_some()
                     && !files.iter().any(|other| {
-                        let other_path = Path::new(&other.path);
+                        let other_path = &other.raw_path;
                         other_path != entry && other_path.starts_with(entry)
                     });
                 if !gitlink {
@@ -216,52 +281,47 @@ fn change_file(path: &Path, file: &ChangedFile, stage: bool) -> Result<GitOutcom
     };
     message
         .map(|message| GitOutcome::Done(message.into()))
-        .map_err(|error| error.to_string())
+        .map_err(display_error)
+}
+
+fn prepare_push(path: &Path, config: &Config, target: PushTarget) -> Result<GitOutcome, String> {
+    target.revision.check(path)?;
+    let destinations =
+        git_ops::push_destinations(path, config, &target.remote).map_err(display_error)?;
+    Ok(GitOutcome::PreparedPush(PushConfirmation {
+        target,
+        destinations,
+    }))
 }
 
 fn push(
     path: &Path,
     config: &Config,
-    target: PushTarget,
-    confirm_work: bool,
+    confirmation: &PushConfirmation,
 ) -> Result<GitOutcome, String> {
-    let remotes = git::remotes(path).map_err(|error| error.to_string())?;
-    if !remotes.contains(&target.remote) {
-        return Err("The push remote changed. Review the refreshed remotes and try again.".into());
-    }
-    // Core omits push URLs equal to the fetch URL even when other push URLs exist.
-    if !confirm_work
-        && !target.remote.push_urls.is_empty()
-        && config.ownership(&target.remote.location) == Ownership::Work
-    {
-        let work_destination = Some(target.possible_fetch_destination());
-        return Ok(GitOutcome::WorkConfirmation(PushConfirmation {
-            target,
-            work_destination,
-        }));
-    }
-    match git_ops::push(
+    let target = &confirmation.target;
+    target.revision.check(path)?;
+    let branch = target
+        .revision
+        .branch
+        .as_deref()
+        .ok_or("HEAD is detached.")?;
+    git_ops::push_checked(
         path,
         config,
         &PushRequest {
-            remote: &target.remote.name,
-            branch: Some(&target.branch),
+            remote: &target.remote,
+            branch: Some(branch),
             set_upstream: false,
-            confirm_work,
+            confirm_work: confirmation.is_work(),
         },
-    ) {
-        Ok(()) => Ok(GitOutcome::Done(format!(
-            "Pushed {} to {}.",
-            target.branch, target.remote.name
-        ))),
-        Err(OpError::WorkRemoteNeedsConfirmation { url, .. }) => {
-            Ok(GitOutcome::WorkConfirmation(PushConfirmation {
-                target,
-                work_destination: Some(remote_address(&url)),
-            }))
-        }
-        Err(error) => Err(error.to_string()),
-    }
+        &confirmation.destinations,
+    )
+    .map_err(display_error)?;
+    Ok(GitOutcome::Done(format!(
+        "Pushed {branch} to {}.",
+        target.remote
+    )))
 }
 
 pub fn find_references(
@@ -316,30 +376,117 @@ pub fn open(path: &Path, action: OpenAction, editor: Option<&OsStr>) -> Result<(
         OpenAction::Editor => {
             let editor = editor.ok_or("Set VISUAL or EDITOR to open a project in an editor.")?;
             let (program, args) = editor_args(editor)?;
+            if terminal_editor(&program, &args) {
+                return Err("This editor or wrapper may need a terminal. Set VISUAL to a GUI editor executable or open it from your terminal.".into());
+            }
             let mut command = Command::new(program);
             command.args(args);
             command
         }
     };
 
-    let status = command
-        .arg(path)
+    if !path.exists() {
+        return Err(display_error(format!(
+            "{} no longer exists.",
+            path.display()
+        )));
+    }
+    command.arg(path);
+    spawn_detached(command)
+}
+
+fn terminal_editor(program: &OsStr, args: &[String]) -> bool {
+    let terminal = |program: &OsStr| {
+        let name = Path::new(program)
+            .file_name()
+            .unwrap_or(program)
+            .to_string_lossy();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        let name = name
+            .trim_start_matches('.')
+            .strip_suffix("-wrapped")
+            .unwrap_or(name);
+        let emacs = name.starts_with("emacs") || name == "emacsclient";
+        let terminal_flag = args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-nw" | "-t" | "--no-window-system" | "--tty" | "--terminal" | "--batch" | "-batch"
+            )
+        });
+        let graphical_client = args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-c" | "--create-frame"));
+        matches!(
+            name,
+            "vi" | "vim"
+                | "vim.basic"
+                | "vim.tiny"
+                | "nvim"
+                | "nano"
+                | "pico"
+                | "helix"
+                | "hx"
+                | "micro"
+                | "kak"
+                | "kakoune"
+                | "ne"
+                | "ed"
+                | "joe"
+                | "mcedit"
+                | "notepad-tui"
+                | "neovim"
+                | "view"
+                | "vimdiff"
+                | "nvimdiff"
+                | "rview"
+                | "rvim"
+                | "env"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "dash"
+                | "ksh"
+        ) || emacs
+            && (name.contains("nox") || terminal_flag || name == "emacsclient" && !graphical_client)
+    };
+    if terminal(program) {
+        return true;
+    }
+    let path = Path::new(program);
+    let resolved = if path.components().count() > 1 {
+        path.canonicalize().ok()
+    } else {
+        std::env::var_os("PATH").and_then(|search| {
+            std::env::split_paths(&search)
+                .map(|dir| dir.join(path))
+                .find(|candidate| candidate.is_file())
+                .and_then(|candidate| candidate.canonicalize().ok())
+        })
+    };
+    resolved.is_some_and(|path| terminal(path.as_os_str()))
+}
+
+pub fn spawn_detached(mut command: Command) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .map_err(|error| {
-            format!(
+            display_error(format!(
                 "Could not launch {}: {error}",
                 command.get_program().to_string_lossy()
-            )
+            ))
         })?;
-    if !status.success() {
-        return Err(format!(
-            "{} exited with {status}.",
-            command.get_program().to_string_lossy()
-        ));
-    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -386,18 +533,90 @@ mod tests {
 
     use super::*;
 
+    fn test_git(path: &Path) -> Command {
+        let mut command = Command::new("git");
+        for (key, _) in
+            std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_"))
+        {
+            command.env_remove(key);
+        }
+        command.arg("-C").arg(path);
+        command
+    }
+
     fn init_repo(path: &Path) {
         assert!(
-            Command::new("git")
-                .arg("init")
-                .args(["-q", "--template="])
-                .arg(path)
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_COMMON_DIR")
+            test_git(path)
+                .args(["init", "-q", "--template=", "-b", "main"])
                 .status()
                 .unwrap()
                 .success()
+        );
+    }
+
+    #[test]
+    fn confirmed_commit_rechecks_both_branch_and_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        init_repo(path);
+        fs::write(path.join("staged"), "new content").unwrap();
+        git_ops::stage(path, &[PathBuf::from("staged")]).unwrap();
+        let unborn = Revision::from(&git::status(path).unwrap());
+
+        assert!(
+            test_git(path)
+                .args(["symbolic-ref", "HEAD", "refs/heads/other"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let check = |revision| {
+            run_git_action(
+                path,
+                &Config::default(),
+                GitAction::Commit(CommitTarget {
+                    revision,
+                    message: "should not be committed".into(),
+                }),
+            )
+        };
+        assert!(
+            check(unborn.clone())
+                .unwrap_err()
+                .contains("branch or HEAD changed")
+        );
+        assert!(git::status(path).unwrap().head.is_none());
+
+        assert!(
+            test_git(path)
+                .args(["symbolic-ref", "HEAD", "refs/heads/main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            test_git(path)
+                .args([
+                    "-c",
+                    "user.name=Test User",
+                    "-c",
+                    "user.email=test@invalid.example",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "-qm",
+                    "first commit"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            check(unborn)
+                .unwrap_err()
+                .contains("branch or HEAD changed")
         );
     }
 
@@ -453,33 +672,101 @@ mod tests {
     }
 
     #[test]
-    fn a_work_push_returns_a_second_confirmation_for_the_destination() {
+    fn pushurl_equal_to_work_fetch_is_in_the_confirmed_list() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         init_repo(path);
         let destination = "https://work.example/team/project.git";
-        assert!(
-            Command::new("git")
-                .arg("-C")
-                .arg(path)
-                .args(["remote", "add", "origin", destination])
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_COMMON_DIR")
-                .status()
-                .unwrap()
-                .success()
-        );
-        let target = PushTarget {
-            branch: "unborn".into(),
-            remote: git::remotes(path).unwrap().remove(0),
+        let local = dir.path().join("local.git");
+        let configure = |args: &[&str]| {
+            assert!(test_git(path).args(args).status().unwrap().success());
         };
-        assert!(matches!(
-            push(path, &Config::default(), target.clone(), false),
-            Ok(GitOutcome::WorkConfirmation(confirmation))
-                if confirmation.target == target
-                    && confirmation.work_destination.as_deref() == Some(destination)
-        ));
+        configure(&["remote", "add", "origin", destination]);
+        configure(&[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            local.to_str().unwrap(),
+        ]);
+        configure(&[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            destination,
+        ]);
+
+        let target = PushTarget {
+            revision: Revision::from(&git::status(path).unwrap()),
+            remote: "origin".into(),
+        };
+        let Ok(GitOutcome::PreparedPush(confirmation)) =
+            prepare_push(path, &Config::default(), target)
+        else {
+            panic!("expected a push confirmation");
+        };
+        assert!(confirmation.is_work());
+        assert_eq!(
+            confirmation.destinations,
+            [
+                Destination {
+                    url: local.display().to_string(),
+                    ownership: Ownership::Local
+                },
+                Destination {
+                    url: destination.into(),
+                    ownership: Ownership::Work
+                },
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stages_and_unstages_a_non_utf8_path_without_touching_its_lossy_alias() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        init_repo(path);
+        let raw = Path::new(OsStr::from_bytes(b"file-\xff"));
+        let alias = raw.to_string_lossy();
+        fs::write(path.join(raw), "raw").unwrap();
+        fs::write(path.join(alias.as_ref()), "alias").unwrap();
+        let files = git::changed_files(path).unwrap();
+        let selected = files.iter().find(|file| file.raw_path == raw).unwrap();
+        change_file(path, selected, true).unwrap();
+        let files = git::changed_files(path).unwrap();
+        let selected = files.iter().find(|file| file.raw_path == raw).unwrap();
+        assert_eq!(selected.staged, 'A');
+        assert!(
+            files
+                .iter()
+                .any(|file| file.raw_path == Path::new(alias.as_ref())
+                    && file.kind == ChangeKind::Untracked)
+        );
+        change_file(path, selected, false).unwrap();
+        assert!(
+            git::changed_files(path)
+                .unwrap()
+                .iter()
+                .all(|file| file.kind == ChangeKind::Untracked)
+        );
+    }
+
+    #[test]
+    fn terminal_editors_are_refused_before_spawning() {
+        for editor in ["vim", "nvim", "nano", "helix", "emacs -nw", "micro", "kak"] {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                open(dir.path(), OpenAction::Editor, Some(OsStr::new(editor)))
+                    .unwrap_err()
+                    .contains("need a terminal")
+            );
+        }
     }
 
     #[test]
@@ -505,7 +792,7 @@ mod tests {
             [PathBuf::from("new name")]
         );
         file.staged = 'R';
-        file.original_path = Some("bad\u{fffd}name".into());
+        file.raw_original_path = None;
         assert!(unstage_file(&file).is_none());
     }
 

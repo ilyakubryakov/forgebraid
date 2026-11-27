@@ -1,4 +1,5 @@
 mod git_actions;
+mod hub;
 
 use std::path::Path;
 
@@ -14,7 +15,8 @@ use iced::{Element, Fill, Font, border};
 
 use crate::app::{Message, ProjectMessage};
 use crate::catalogue::{ProjectKind, group_label, name, remote_address};
-use crate::project_actions::{OpenAction, ProjectActivity};
+use crate::management::Message as Manage;
+use crate::project_actions::{OpenAction, ProjectActivity, display_error};
 
 use super::{Tone, badge, caption, heading};
 
@@ -24,7 +26,7 @@ pub(super) fn card<'a>(
     group: Option<&Path>,
     activity: &'a ProjectActivity,
     has_editor: bool,
-    scanning: bool,
+    self_source: bool,
 ) -> Element<'a, Message> {
     let kind = ProjectKind::of(project);
     let header = column![
@@ -71,22 +73,32 @@ pub(super) fn card<'a>(
     container(
         column![
             header,
-            open_actions(&project.path, has_editor),
+            row![
+                open_actions(&project.path, has_editor, activity),
+                button("Move project…")
+                    .style(button::secondary)
+                    .on_press(Message::Manage(Manage::Move(project.path.clone()))),
+                self_source.then(|| button("ForgeBraid builds")
+                    .style(button::secondary)
+                    .on_press(Message::Manage(Manage::Builds))),
+            ]
+            .spacing(6)
+            .wrap(),
+            activity.opening.then(|| caption("Opening…", 13)),
             activity
                 .open_error
                 .as_deref()
                 .map(|error| super::notice("Open failed", error)),
             overview,
             git_section(project.git.as_ref()),
-            project.git.as_ref().map(|git| git_actions::panel(
-                &project.path,
-                git,
-                activity,
-                scanning
-            )),
+            project
+                .git
+                .as_ref()
+                .map(|git| git_actions::panel(&project.path, git, activity)),
             project.git.as_ref().map(|git| remotes(git, config)),
             incoming_references(&project.path, activity),
             agents(project),
+            hub::panel(project, activity, has_editor),
         ]
         .spacing(14)
         .width(Fill),
@@ -112,7 +124,7 @@ fn git_section(git: Option<&GitState>) -> Element<'_, Message> {
         .as_ref()
         .map_or_else(|| caption("Git status unavailable.", 14).into(), git_status);
     let errors = column(git.errors.iter().map(|error| {
-        container(column![badge("Git error", Tone::Danger), mono(error.as_str()),].spacing(5))
+        container(column![badge("Git error", Tone::Danger), mono(display_error(error)),].spacing(5))
             .padding([4, 0])
             .into()
     }))
@@ -235,12 +247,17 @@ fn agents(project: &Project) -> Element<'_, Message> {
     section("Coding agents", body)
 }
 
-fn open_actions(path: &Path, has_editor: bool) -> Element<'static, Message> {
+fn open_actions(
+    path: &Path,
+    has_editor: bool,
+    activity: &ProjectActivity,
+) -> Element<'static, Message> {
+    let ready = !activity.opening && activity.pending_open.is_none();
     let editor = if has_editor {
         action_button(
             path,
             "Open in editor",
-            Some(ProjectMessage::Open(OpenAction::Editor)),
+            ready.then_some(ProjectMessage::Open(OpenAction::Editor)),
         )
         .into()
     } else {
@@ -253,11 +270,9 @@ fn open_actions(path: &Path, has_editor: bool) -> Element<'static, Message> {
         action_button(
             path,
             "Open folder",
-            Some(ProjectMessage::Open(OpenAction::Folder))
+            ready.then_some(ProjectMessage::Open(OpenAction::Folder))
         ),
         editor,
-        disabled_action("Open terminal", "coming soon"),
-        disabled_action("Agent sessions", "coming soon"),
     ]
     .spacing(6)
     .wrap()

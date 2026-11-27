@@ -1,5 +1,7 @@
+mod agent_hub;
 mod app;
 mod catalogue;
+mod management;
 mod project_actions;
 mod theme;
 mod views;
@@ -60,6 +62,7 @@ fn main() -> iced::Result {
 fn window_settings() -> window::Settings {
     window::Settings {
         size: Size::new(1200.0, 800.0),
+        exit_on_close_request: false,
         min_size: Some(Size::new(820.0, 500.0)),
         #[cfg(target_os = "linux")]
         platform_specific: window::settings::PlatformSpecific {

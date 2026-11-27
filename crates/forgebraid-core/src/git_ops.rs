@@ -191,13 +191,27 @@ pub fn push_confirmed(
     expected_head: &str,
 ) -> Result<(), OpError> {
     let head = git::status(dir)?.head;
-    if head.as_deref() != Some(expected_head) {
+    if head.as_deref() != Some(expected_head)
+        || !expected_head.chars().all(|c| c.is_ascii_hexdigit())
+    {
         return Err(OpError::HeadChanged);
     }
-    push_checked(dir, config, request, confirmed)
+    if push_destinations(dir, config, request.remote)? != confirmed {
+        return Err(OpError::DestinationsChanged);
+    }
+    push_source(dir, config, request, Some(expected_head))
 }
 
 pub fn push(dir: &Path, config: &Config, request: &PushRequest) -> Result<(), OpError> {
+    push_source(dir, config, request, None)
+}
+
+fn push_source(
+    dir: &Path,
+    config: &Config,
+    request: &PushRequest,
+    source: Option<&str>,
+) -> Result<(), OpError> {
     ensure_checkout_root(dir)?;
     let remote = git::remotes(dir)?
         .into_iter()
@@ -248,7 +262,8 @@ pub fn push(dir: &Path, config: &Config, request: &PushRequest) -> Result<(), Op
     if request.set_upstream {
         args.push("--set-upstream");
     }
-    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let source = source.map_or_else(|| format!("refs/heads/{branch}"), str::to_owned);
+    let refspec = format!("{source}:refs/heads/{branch}");
     args.extend(["--", request.remote, refspec.as_str()]);
     run(dir, &args, &[], None)?;
     Ok(())
