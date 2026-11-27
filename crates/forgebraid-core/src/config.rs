@@ -140,6 +140,10 @@ const DEFAULT_REFERENCE_ROOTS: &[&str] = &[
     ".codex/config.toml",
     ".claude/settings.json",
     ".claude.json",
+    ".gitconfig",
+    ".gemini/antigravity-cli/settings.json",
+    ".gemini/antigravity-cli/cache/last_conversations.json",
+    ".gemini/config",
 ];
 
 fn matches_personal(pattern: &str, host: &str, path: &str) -> bool {
