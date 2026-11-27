@@ -1,0 +1,338 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use forgebraid_core::git;
+use forgebraid_core::moves::{self, Journal, MoveError, PlanRequest, Step};
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+struct World {
+    _temp: tempfile::TempDir,
+    base: PathBuf,
+    root: PathBuf,
+    home: PathBuf,
+    from: PathBuf,
+    to: PathBuf,
+    journal: PathBuf,
+}
+
+impl World {
+    fn request(&self) -> PlanRequest {
+        PlanRequest {
+            from: self.from.clone(),
+            to: self.to.clone(),
+            search_roots: vec![self.root.clone(), self.home.join(".config")],
+            projects_root: Some(self.root.clone()),
+            home: Some(self.home.clone()),
+        }
+    }
+}
+
+fn world() -> World {
+    let temp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let home = base.join("home");
+    let root = home.join("Projects");
+    let from = root.join("personal/tool");
+    let to = root.join("work/new group/tool");
+
+    std::fs::create_dir_all(&from).unwrap();
+    git_out(&from, &["init", "-q"]);
+    git_out(&from, &["config", "user.name", "Test User"]);
+    git_out(&from, &["config", "user.email", "test@example.invalid"]);
+    write(&from.join("README.md"), "tool\n");
+    write(
+        &from.join("docs/self.md"),
+        &format!(
+            "own path {}/src\nsee ../../other/notes.md\n",
+            from.display()
+        ),
+    );
+    write(&root.join("personal/other/notes.md"), "");
+    git_out(&from, &["add", "."]);
+    git_out(&from, &["commit", "-q", "-m", "init"]);
+    git_out(
+        &from,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            "../../worktrees/tool-feature",
+        ],
+    );
+    write(&from.join("dirty.txt"), "uncommitted\n");
+
+    write(
+        &root.join("personal/other/notes.md"),
+        &format!(
+            "abs {from}/README.md\nhome ~/Projects/personal/tool\nrel [r](../tool/README.md)\nmaybe personal/tool\n",
+            from = from.display()
+        ),
+    );
+    write(
+        &home.join(".config/app/app.conf"),
+        &format!(
+            "dir=$HOME/Projects/personal/tool\nurl=file://{}\n",
+            from.display()
+        ),
+    );
+    write(
+        &home.join(".config/app/sessions.jsonl"),
+        &format!("{{\"cwd\":\"{}\"}}\n", from.display()),
+    );
+    std::fs::create_dir_all(root.join("links")).unwrap();
+    std::os::unix::fs::symlink("../personal/tool", root.join("links/tool")).unwrap();
+
+    World {
+        journal: base.join("journal"),
+        _temp: temp,
+        base,
+        root,
+        home,
+        from,
+        to,
+    }
+}
+
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut stack = vec![dir.to_owned()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if path.ends_with("journal") {
+                continue;
+            }
+            if kind.is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                files.insert(path, target.to_string_lossy().as_bytes().to_vec());
+            } else if kind.is_dir() {
+                if path.file_name().is_some_and(|name| name == "index") {
+                    continue;
+                }
+                stack.push(path);
+            } else if !path.ends_with("index") {
+                files.insert(path.clone(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+fn assert_same(before: &BTreeMap<PathBuf, Vec<u8>>, after: &BTreeMap<PathBuf, Vec<u8>>) {
+    let mut differences = Vec::new();
+    for (path, bytes) in before {
+        match after.get(path) {
+            None => differences.push(format!("missing {}", path.display())),
+            Some(now) if now != bytes => differences.push(format!(
+                "changed {}: {:?} -> {:?}",
+                path.display(),
+                String::from_utf8_lossy(bytes),
+                String::from_utf8_lossy(now)
+            )),
+            _ => {}
+        }
+    }
+    for path in after.keys() {
+        if !before.contains_key(path) {
+            differences.push(format!("new {}", path.display()));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn plan_apply_verify_and_rollback() {
+    let world = world();
+    let before = snapshot(&world.base);
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+
+    let edited: Vec<_> = plan
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::EditFile { file, .. } => Some(file.strip_prefix(&world.base).unwrap().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(edited.contains(&PathBuf::from("home/Projects/personal/other/notes.md")));
+    assert!(edited.contains(&PathBuf::from("home/Projects/personal/tool/docs/self.md")));
+    assert!(edited.contains(&PathBuf::from("home/.config/app/app.conf")));
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| matches!(step, Step::Relink { .. }))
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| matches!(step, Step::RepairWorktrees { .. }))
+    );
+    assert!(
+        plan.manual
+            .iter()
+            .any(|item| item.reason.contains("history"))
+    );
+    assert!(
+        plan.manual
+            .iter()
+            .any(|item| item.reason.contains("projects root"))
+    );
+    assert_eq!(
+        before,
+        snapshot(&world.base),
+        "planning must not change anything"
+    );
+
+    std::fs::create_dir_all(&world.journal).unwrap();
+    let plan_path = world.journal.join("plan.json");
+    moves::write_plan(&plan, &plan_path).unwrap();
+    let plan = moves::read_plan(&plan_path).unwrap();
+    let journal = moves::apply(&plan, &world.journal).unwrap();
+
+    assert!(!world.from.exists());
+    let notes = std::fs::read_to_string(world.root.join("personal/other/notes.md")).unwrap();
+    assert!(notes.contains(&format!("abs {}/README.md", world.to.display())));
+    assert!(notes.contains("home ~/Projects/work/new group/tool"));
+    assert!(notes.contains("rel [r](../../work/new group/tool/README.md)"));
+    assert!(notes.contains("maybe personal/tool"));
+    let own = std::fs::read_to_string(world.to.join("docs/self.md")).unwrap();
+    assert!(own.contains(&format!("own path {}/src", world.to.display())));
+    assert!(
+        own.contains("see ../../../../personal/other/notes.md"),
+        "{own}"
+    );
+    let conf = std::fs::read_to_string(world.home.join(".config/app/app.conf")).unwrap();
+    assert!(conf.contains("dir=$HOME/Projects/work/new group/tool"));
+    let history = std::fs::read_to_string(world.home.join(".config/app/sessions.jsonl")).unwrap();
+    assert!(
+        history.contains(&world.from.display().to_string()),
+        "history is not edited"
+    );
+    let link = std::fs::read_link(world.root.join("links/tool")).unwrap();
+    assert_eq!(link, Path::new("../work/new group/tool"));
+    assert!(world.root.join("links/tool/README.md").exists());
+
+    let worktree = world.root.join("worktrees/tool-feature");
+    assert_eq!(
+        git::status(&worktree).unwrap().branch.as_deref(),
+        Some("feature")
+    );
+    assert_eq!(
+        git::status(&world.to).unwrap().changes.untracked,
+        1,
+        "uncommitted work survives the move"
+    );
+
+    let verification = moves::verify(&plan, &request);
+    assert!(
+        verification.is_ok(),
+        "{:?} {:?}",
+        verification.problems,
+        verification.remaining_references
+    );
+
+    moves::rollback(&journal).unwrap();
+    assert!(world.from.exists());
+    assert!(!world.to.exists());
+    assert!(
+        !world.root.join("work").exists(),
+        "created parents are removed"
+    );
+    assert_eq!(
+        git::status(&worktree).unwrap().branch.as_deref(),
+        Some("feature")
+    );
+    assert_same(&before, &snapshot(&world.base));
+}
+
+#[test]
+fn apply_refuses_files_changed_after_planning() {
+    let world = world();
+    let plan = moves::plan(&world.request()).unwrap();
+    let notes = world.root.join("personal/other/notes.md");
+    let mut text = std::fs::read_to_string(&notes).unwrap();
+    text.push_str("edited later\n");
+    std::fs::write(&notes, text).unwrap();
+    let error = moves::apply(&plan, &world.journal).unwrap_err();
+    assert!(matches!(error, MoveError::Changed(_)), "{error}");
+    assert!(world.from.exists());
+}
+
+#[test]
+fn rollback_stops_at_a_newer_edit_and_resumes() {
+    let world = world();
+    let before = snapshot(&world.base);
+    let plan = moves::plan(&world.request()).unwrap();
+    let journal = moves::apply(&plan, &world.journal).unwrap();
+    let notes = world.root.join("personal/other/notes.md");
+    let after = std::fs::read_to_string(&notes).unwrap();
+    std::fs::write(&notes, format!("{after}newer\n")).unwrap();
+
+    let error = moves::rollback(&journal).unwrap_err();
+    assert!(matches!(error, MoveError::NewerEdit(..)), "{error}");
+    assert!(
+        world.to.exists(),
+        "the folder stays until the conflict is resolved"
+    );
+
+    std::fs::write(&notes, after).unwrap();
+    moves::rollback(&Journal {
+        dir: journal.dir.clone(),
+    })
+    .unwrap();
+    assert_same(&before, &snapshot(&world.base));
+}
+
+#[test]
+fn blockers_stop_apply() {
+    let world = world();
+    std::fs::create_dir_all(&world.to).unwrap();
+    let plan = moves::plan(&world.request()).unwrap();
+    assert!(
+        plan.blockers
+            .iter()
+            .any(|blocker| blocker.contains("already exists"))
+    );
+    assert!(matches!(
+        moves::apply(&plan, &world.journal),
+        Err(MoveError::Blocked(_))
+    ));
+    assert!(world.from.exists());
+}

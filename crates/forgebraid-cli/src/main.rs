@@ -1,3 +1,5 @@
+mod moving;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -47,6 +49,11 @@ enum Command {
         inside: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Move a project safely: plan, apply, verify, rollback
+    Move {
+        #[command(subcommand)]
+        action: moving::MoveAction,
     },
     /// Git actions on one project; nothing is pushed unless asked
     Git {
@@ -183,6 +190,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Git { project, action } => run_git(&project, &config, action)?,
+        Command::Move { action } => moving::run(action, &config)?,
     }
     Ok(())
 }

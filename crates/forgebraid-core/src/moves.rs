@@ -527,6 +527,7 @@ struct LogEntry {
     created_dirs: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone)]
 pub struct Journal {
     pub dir: PathBuf,
 }
@@ -821,23 +822,24 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
             .push(format!("{} still exists", plan.from.display()));
     }
     for snapshot in &plan.git_before {
+        let edited_inside = plan
+            .steps
+            .iter()
+            .filter(|step| {
+                matches!(step, Step::EditFile { file_after, .. }
+                    if file_after.starts_with(&snapshot.path_after))
+            })
+            .count() as u32;
         match git::status(&snapshot.path_after) {
             Ok(status) => {
-                let now = (
-                    status.head,
-                    status.branch,
-                    status.changes.staged,
-                    status.changes.unstaged,
-                    status.changes.untracked,
-                );
-                let before = (
-                    snapshot.head.clone(),
-                    snapshot.branch.clone(),
-                    snapshot.staged,
-                    snapshot.unstaged,
-                    snapshot.untracked,
-                );
-                if now != before {
+                let changes = &status.changes;
+                let same = status.head == snapshot.head
+                    && status.branch == snapshot.branch
+                    && changes.staged == snapshot.staged
+                    && changes.untracked == snapshot.untracked
+                    && (snapshot.unstaged..=snapshot.unstaged + edited_inside)
+                        .contains(&changes.unstaged);
+                if !same {
                     result.problems.push(format!(
                         "git state of {} differs from before the move",
                         snapshot.path_after.display()

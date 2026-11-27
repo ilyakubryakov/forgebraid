@@ -55,6 +55,14 @@ impl Config {
         Some(base.join("forgebraid").join("config.toml"))
     }
 
+    pub fn state_dir() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|home| home.join(".local").join("state")))?;
+        Some(base.join("forgebraid"))
+    }
+
     pub fn resolved_projects_root(&self) -> Option<PathBuf> {
         match &self.projects_root {
             Some(root) => Some(expand_home(root)),
