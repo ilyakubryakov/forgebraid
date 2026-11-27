@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,6 +11,7 @@ use crate::agents::Agent;
 
 const CMDLINE_CAP: u64 = 64 * 1024;
 const LOCKS_CAP: u64 = 4 * 1024 * 1024;
+const STAT_CAP: u64 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Process {
@@ -55,15 +57,27 @@ impl ProcTable {
                 }
             }
         }
-        if let Some(text) = read::capped_text(&proc_root.join("locks"), LOCKS_CAP) {
-            table.locks = parse_locks(&text);
+        if let Some(bytes) = table.proc_file(None, ProcFile::Locks, LOCKS_CAP) {
+            table.locks = parse_locks(&String::from_utf8_lossy(&bytes));
         }
         table
     }
 
+    fn proc_file(&self, pid: Option<u32>, file: ProcFile, cap: u64) -> Option<Vec<u8>> {
+        let dir = match pid {
+            Some(pid) => self.root.join(pid.to_string()),
+            None => self.root.clone(),
+        };
+        let name = match file {
+            ProcFile::Cmdline => "cmdline",
+            ProcFile::Stat => "stat",
+            ProcFile::Locks => "locks",
+        };
+        read::capped_from(File::open(dir.join(name)).ok()?, cap).ok()
+    }
+
     fn agent_process(&self, pid: u32) -> Option<Process> {
-        let dir = self.root.join(pid.to_string());
-        let cmdline = read::capped(&dir.join("cmdline"), CMDLINE_CAP).ok()?;
+        let cmdline = self.proc_file(Some(pid), ProcFile::Cmdline, CMDLINE_CAP)?;
         let agent = agent_of(&cmdline)?;
         let (ppid, start_time) = self.stat(pid)?;
         Some(Process {
@@ -71,28 +85,43 @@ impl ProcTable {
             ppid,
             start_time,
             agent,
-            cwd: std::fs::read_link(dir.join("cwd")).ok(),
+            cwd: std::fs::read_link(self.root.join(pid.to_string()).join("cwd")).ok(),
         })
     }
 
     pub fn stat(&self, pid: u32) -> Option<(u32, u64)> {
-        let text = read::capped_text(&self.root.join(pid.to_string()).join("stat"), 4096)?;
-        parse_stat(&text)
+        let bytes = self.proc_file(Some(pid), ProcFile::Stat, STAT_CAP)?;
+        parse_stat(&String::from_utf8_lossy(&bytes))
     }
 
     pub fn start_time(&self, pid: u32) -> Option<u64> {
         self.stat(pid).map(|(_, start)| start)
     }
 
-    pub fn lock_holder(&self, lock_file: &Path) -> Option<u32> {
+    pub fn lock_holder(&self, lock_file: &Path, agent: Agent) -> Option<u32> {
         let metadata = std::fs::metadata(lock_file).ok()?;
         let (major, minor) = split_dev(metadata.dev());
         self.locks
             .iter()
-            .find(|lock| lock.inode == metadata.ino() && lock.major == major && lock.minor == minor)
+            .filter(|lock| {
+                lock.inode == metadata.ino() && lock.major == major && lock.minor == minor
+            })
             .map(|lock| lock.pid)
-            .filter(|&pid| self.stat(pid).is_some())
+            .find(|&pid| self.same_agent_still_running(pid, agent))
     }
+
+    fn same_agent_still_running(&self, pid: u32, agent: Agent) -> bool {
+        self.agents.get(&pid).is_some_and(|process| {
+            process.agent == agent && self.start_time(pid) == Some(process.start_time)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProcFile {
+    Cmdline,
+    Stat,
+    Locks,
 }
 
 pub fn split_dev(dev: u64) -> (u64, u64) {

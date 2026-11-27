@@ -120,9 +120,31 @@ fn colliding_projects_are_reported_ambiguous() {
             "second",
         )]),
     );
+    let mut no_cwd = claude_user("three", &first, "2026-01-01T00:00:00Z", "unknown");
+    no_cwd.as_object_mut().unwrap().remove("cwd");
+    write(&folder.join("three.jsonl"), &jsonl(&[no_cwd]));
+    let gone = fake.root().join("projects/a.b");
+    write(
+        &folder.join("four.jsonl"),
+        &jsonl(&[claude_user("four", &gone, "2026-01-01T00:00:00Z", "gone")]),
+    );
+    for (project, own) in [(&first, "one"), (&second, "two")] {
+        let report = hub::sessions(&homes, project, &ProcTable::default(), &options(false));
+        let mut found: Vec<(&str, Attribution)> = report
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s.attribution))
+            .collect();
+        found.sort();
+        let mut expected = vec![
+            ("four", Attribution::Shared),
+            (own, Attribution::Exact),
+            ("three", Attribution::Shared),
+        ];
+        expected.sort();
+        assert_eq!(found, expected);
+    }
     let report = hub::sessions(&homes, &first, &ProcTable::default(), &options(false));
-    let ids: Vec<&str> = report.sessions.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(ids, ["one"]);
     assert_eq!(report.ambiguous_with, [second]);
 
     let fake = Fake::new();
@@ -139,6 +161,85 @@ fn colliding_projects_are_reported_ambiguous() {
 }
 
 #[test]
+fn renamed_subdirectory_sessions_are_kept_as_old_path() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let project = fake.project("group/app");
+    let old = fake.root().join("old/app");
+    let sub = project.join("crates/core");
+    write(
+        &claude::project_folder(&homes, &sub).join("sub1.jsonl"),
+        &jsonl(&[claude_user(
+            "sub1",
+            &old.join("crates/core"),
+            "2026-01-01T00:00:00Z",
+            "old subdir",
+        )]),
+    );
+    let gone_worktree = project.join(".claude/worktrees/agent-1");
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    write(
+        &claude::project_folder(&homes, &gone_worktree).join("wt1.jsonl"),
+        &jsonl(&[claude_user(
+            "wt1",
+            &old.join(".claude/worktrees/agent-1"),
+            "2026-01-01T00:00:00Z",
+            "old worktree",
+        )]),
+    );
+    let old_sibling = fake.root().join("old/app-v1");
+    write(
+        &claude::project_folder(&homes, &project.with_file_name("app-v1")).join("sib.jsonl"),
+        &jsonl(&[claude_user(
+            "sib",
+            &old_sibling,
+            "2026-01-01T00:00:00Z",
+            "sibling",
+        )]),
+    );
+    let report = hub::sessions(&homes, &project, &ProcTable::default(), &options(false));
+    let mut found: Vec<(&str, Attribution)> = report
+        .sessions
+        .iter()
+        .map(|s| (s.id.as_str(), s.attribution))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("sub1", Attribution::SlugOnly),
+            ("wt1", Attribution::SlugOnly)
+        ]
+    );
+}
+
+#[test]
+fn subdirectories_of_projects_with_long_slugs_are_found() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let project = fake.project(&format!("{}/app", "deep".repeat(50)));
+    assert!(slug(&project).len() > 200);
+    let sub = project.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    write(
+        &claude::project_folder(&homes, &sub).join("long1.jsonl"),
+        &jsonl(&[claude_user("long1", &sub, "2026-01-01T00:00:00Z", "deep")]),
+    );
+    let other = fake.project(&format!("{}/other", "deep".repeat(50)));
+    write(
+        &claude::project_folder(&homes, &other).join("long2.jsonl"),
+        &jsonl(&[claude_user("long2", &other, "2026-01-01T00:00:00Z", "x")]),
+    );
+    let report = hub::sessions(&homes, &project, &ProcTable::default(), &options(false));
+    let found: Vec<(&str, Attribution)> = report
+        .sessions
+        .iter()
+        .map(|s| (s.id.as_str(), s.attribution))
+        .collect();
+    assert_eq!(found, [("long1", Attribution::Subdir)]);
+}
+
+#[test]
 fn titles_follow_precedence_and_wrappers_are_skipped() {
     let fake = Fake::new();
     let homes = fake.homes();
@@ -148,6 +249,10 @@ fn titles_follow_precedence_and_wrappers_are_skipped() {
     meta["isMeta"] = json!(true);
     let mut tool = claude_user("t1", &project, "2026-01-01T00:00:01Z", "ignored");
     tool["message"]["content"] = json!([{"type": "tool_result", "content": "x"}]);
+    let mut reminder = claude_user("t1", &project, "2026-01-01T00:00:01Z", "");
+    reminder["message"]["content"] = json!([
+        {"type": "text", "text": "<system-reminder>\nsecret context\n</system-reminder>"}
+    ]);
     let records = [
         claude_user(
             "t1",
@@ -155,6 +260,13 @@ fn titles_follow_precedence_and_wrappers_are_skipped() {
             "2026-01-01T00:00:00Z",
             "<command-name>/clear</command-name>",
         ),
+        claude_user(
+            "t1",
+            &project,
+            "2026-01-01T00:00:00Z",
+            "<system-reminder>injected</system-reminder>",
+        ),
+        reminder,
         meta,
         tool,
         claude_user("t1", &project, "2026-01-01T00:00:02Z", "  real\nprompt  "),
@@ -333,6 +445,34 @@ fn live_registry_checks_process_start_and_never_opens_keys() {
     let key = sessions_dir.join("101.deadbeef.key");
     write(&key, "secret");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o000)).unwrap();
+    fake.process(103, &["claude"], &project, 7000);
+    write(
+        &sessions_dir.join("103.json"),
+        &json!({"pid": 103, "sessionId": "maybe1", "status": "busy"}).to_string(),
+    );
+    write(
+        &folder.join("maybe1.jsonl"),
+        &jsonl(&[claude_user(
+            "maybe1",
+            &project,
+            "2026-01-01T00:00:00Z",
+            "maybe",
+        )]),
+    );
+    fake.process(104, &["claude"], &project, 8000);
+    let planted_key = sessions_dir.join("104.cafe.key");
+    write(
+        &planted_key,
+        &json!({"pid": 104, "sessionId": "live1", "procStart": 8000}).to_string(),
+    );
+    std::os::unix::fs::symlink(&planted_key, sessions_dir.join("104.json")).unwrap();
+    fake.process(105, &["claude"], &project, 9000);
+    let environ = fake.proc_root().join("105/environ");
+    write(
+        &environ,
+        &json!({"pid": 105, "sessionId": "live1", "procStart": 9000}).to_string(),
+    );
+    std::os::unix::fs::symlink(&environ, sessions_dir.join("105.json")).unwrap();
 
     let procs = ProcTable::read(&fake.proc_root());
     let before = snapshot(&homes.claude);
@@ -345,12 +485,24 @@ fn live_registry_checks_process_start_and_never_opens_keys() {
     assert_eq!(live.tmux.as_deref(), Some("app:@1.%2"));
     let dead1 = report.sessions.iter().find(|s| s.id == "dead1").unwrap();
     assert!(dead1.live.is_none());
+    let maybe1 = report.sessions.iter().find(|s| s.id == "maybe1").unwrap();
+    assert!(maybe1.live.is_none());
+    assert!(maybe1.live_unverified);
     let pids: Vec<(u32, Option<&str>)> = report
         .live
         .iter()
         .map(|process| (process.pid, process.session_id.as_deref()))
         .collect();
-    assert_eq!(pids, [(101, Some("live1")), (102, None)]);
+    assert_eq!(
+        pids,
+        [
+            (101, Some("live1")),
+            (102, None),
+            (103, None),
+            (104, None),
+            (105, None)
+        ]
+    );
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 

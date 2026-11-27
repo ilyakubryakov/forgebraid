@@ -76,8 +76,16 @@ pub enum Via {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Relation {
-    Same { via: Via },
-    Differ { diff: Option<String> },
+    Same {
+        via: Via,
+    },
+    Differ {
+        diff: Option<String>,
+    },
+    Unreadable {
+        #[serde(serialize_with = "lossy::path")]
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -578,8 +586,16 @@ pub fn relation(homes: &AgentHomes, left: &Path, right: &Path) -> Relation {
     if left_real.is_some() && left_real == right_real {
         return Relation::Same { via: Via::Symlink };
     }
-    let left_text = read::capped_text(left, FILE_CAP).unwrap_or_default();
-    let right_text = read::capped_text(right, FILE_CAP).unwrap_or_default();
+    let Some(left_text) = read::capped_text(left, FILE_CAP) else {
+        return Relation::Unreadable {
+            path: left.to_owned(),
+        };
+    };
+    let Some(right_text) = read::capped_text(right, FILE_CAP) else {
+        return Relation::Unreadable {
+            path: right.to_owned(),
+        };
+    };
     let imports_other = |text: &str, file: &Path, other: &Option<PathBuf>| {
         imports(text, file, homes)
             .iter()

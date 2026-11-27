@@ -42,6 +42,12 @@ pub struct LaunchPlan {
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
     #[error(
+        "terminal argument {0:?} embeds a placeholder: use {{dir}}, {{title}} or {{class}} as a whole argument"
+    )]
+    EmbeddedPlaceholder(String),
+    #[error("{0} is not an absolute path to an executable shell")]
+    InvalidShell(PathBuf),
+    #[error(
         "invalid session id {0:?}: use letters, digits, '.', '_' or '-', not starting with '-'"
     )]
     InvalidId(String),
@@ -98,17 +104,29 @@ fn validate_id(id: &str) -> Result<(), LaunchError> {
 }
 
 pub fn session_name(agent: Agent, dir: &Path, mode: &Mode) -> String {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    let digest = Sha256::digest(dir.as_os_str().as_bytes());
+    let hash: String = digest[..3]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut suffix = format!("-{}-{hash}", command_name(agent));
+    if let Mode::Resume(id) = mode {
+        suffix.push('-');
+        suffix.extend(id.chars().take(8));
+    }
     let base = dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "root".into());
-    let mut name = format!("{}-{}", base, command_name(agent));
-    if let Mode::Resume(id) = mode {
-        name.push('-');
-        name.extend(id.chars().take(8));
-    }
-    let mut sanitised: String = name
-        .chars()
+    let mut base = tmux_safe(&base);
+    base.truncate(NAME_LIMIT.saturating_sub(suffix.len()));
+    base + &tmux_safe(&suffix)
+}
+
+fn tmux_safe(text: &str) -> String {
+    text.chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
                 character
@@ -116,9 +134,60 @@ pub fn session_name(agent: Agent, dir: &Path, mode: &Mode) -> String {
                 '-'
             }
         })
-        .collect();
-    sanitised.truncate(NAME_LIMIT);
-    sanitised
+        .collect()
+}
+
+pub fn tmux_literal(value: &std::ffi::OsStr) -> OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut escaped = Vec::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        escaped.push(byte);
+        if byte == b'#' {
+            escaped.push(b'#');
+        }
+    }
+    OsString::from_vec(escaped)
+}
+
+pub fn usable_shell(shell: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    shell.is_absolute()
+        && std::fs::metadata(shell)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+fn posix_shell(shell: &Path) -> bool {
+    shell
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh"))
+}
+
+const PLACEHOLDERS: &[&str] = &["{dir}", "{title}", "{class}"];
+
+fn terminal_argv(
+    terminal: &[String],
+    dir: &Path,
+    title: &str,
+) -> Result<Vec<OsString>, LaunchError> {
+    if terminal.is_empty() {
+        return Err(LaunchError::EmptyTerminal);
+    }
+    terminal
+        .iter()
+        .map(|part| match part.as_str() {
+            "{dir}" => Ok(dir.into()),
+            "{title}" => Ok(title.into()),
+            "{class}" => Ok(APP_ID.into()),
+            _ if PLACEHOLDERS
+                .iter()
+                .any(|placeholder| part.contains(placeholder)) =>
+            {
+                Err(LaunchError::EmbeddedPlaceholder(part.clone()))
+            }
+            _ => Ok(part.into()),
+        })
+        .collect()
 }
 
 pub fn plan(
@@ -130,6 +199,11 @@ pub fn plan(
     if !dir.is_dir() {
         return Err(LaunchError::NotADirectory(dir.to_owned()));
     }
+    if let Some(shell) = &options.shell
+        && !usable_shell(shell)
+    {
+        return Err(LaunchError::InvalidShell(shell.clone()));
+    }
     let agent_argv = agent_argv(agent, &mode)?;
     let session_name = session_name(agent, dir, &mode);
     let title = format!(
@@ -140,22 +214,7 @@ pub fn plan(
         agent.name()
     );
     let mut argv: Vec<OsString> = match &options.terminal {
-        Some(terminal) => {
-            if terminal.is_empty() {
-                return Err(LaunchError::EmptyTerminal);
-            }
-            let dir_text = dir.to_string_lossy();
-            terminal
-                .iter()
-                .map(|part| {
-                    OsString::from(
-                        part.replace("{dir}", &dir_text)
-                            .replace("{title}", &title)
-                            .replace("{class}", APP_ID),
-                    )
-                })
-                .collect()
-        }
+        Some(terminal) => terminal_argv(terminal, dir, &title)?,
         None => vec![
             "kitty".into(),
             "--class".into(),
@@ -175,11 +234,11 @@ pub fn plan(
         "new-session".into(),
         "-A".into(),
         "-s".into(),
-        OsString::from(&session_name),
+        tmux_literal(session_name.as_ref()),
         "-c".into(),
-        dir.into(),
+        tmux_literal(dir.as_os_str()),
     ]);
-    if let Some(shell) = &options.shell {
+    if let Some(shell) = options.shell.as_ref().filter(|shell| posix_shell(shell)) {
         argv.extend([shell.into(), "-ic".into(), "\"$@\"".into(), "fbraid".into()]);
     }
     argv.extend(agent_argv.iter().cloned());
@@ -228,18 +287,64 @@ mod tests {
     }
 
     #[test]
-    fn session_names_avoid_tmux_separators() {
-        assert_eq!(
-            session_name(Agent::ClaudeCode, Path::new("/p/my.app:v2"), &Mode::New),
-            "my-app-v2-claude"
+    fn session_names_avoid_tmux_separators_and_collisions() {
+        let name = session_name(Agent::ClaudeCode, Path::new("/p/my.app:v2"), &Mode::New);
+        assert!(name.starts_with("my-app-v2-claude-"), "{name}");
+        assert_eq!(name.len(), "my-app-v2-claude-".len() + 6);
+        let resumed = session_name(
+            Agent::Antigravity,
+            Path::new("/p/x"),
+            &Mode::Resume("abcdef123456".into()),
+        );
+        assert!(resumed.starts_with("x-agy-"), "{resumed}");
+        assert!(resumed.ends_with("-abcdef12"), "{resumed}");
+        assert_ne!(
+            session_name(Agent::ClaudeCode, Path::new("/p/a/app"), &Mode::New),
+            session_name(Agent::ClaudeCode, Path::new("/p/b/app"), &Mode::New)
         );
         assert_eq!(
-            session_name(
-                Agent::Antigravity,
-                Path::new("/p/x"),
-                &Mode::Resume("abcdef123456".into())
-            ),
-            "x-agy-abcdef12"
+            session_name(Agent::ClaudeCode, Path::new("/p/a/app"), &Mode::New),
+            session_name(Agent::ClaudeCode, Path::new("/p/a/app"), &Mode::New)
         );
+        let long = format!("/p/{}", "n".repeat(300));
+        let name = session_name(
+            Agent::Codex,
+            Path::new(&long),
+            &Mode::Resume("0123456789".into()),
+        );
+        assert_eq!(name.len(), NAME_LIMIT);
+        assert!(name.ends_with("-01234567"), "{name}");
+    }
+
+    #[test]
+    fn tmux_formats_are_escaped() {
+        assert_eq!(
+            tmux_literal("/p/#(touch x)/#{pane_id}".as_ref()),
+            "/p/##(touch x)/##{pane_id}"
+        );
+    }
+
+    #[test]
+    fn placeholders_must_be_whole_arguments() {
+        let dir = Path::new("/p/x");
+        let argv =
+            terminal_argv(&["t".into(), "{dir}".into(), "{class}".into()], dir, "T").unwrap();
+        assert_eq!(argv, ["t", "/p/x", APP_ID]);
+        assert!(matches!(
+            terminal_argv(&["t".into(), "--cwd={dir}".into()], dir, "T"),
+            Err(LaunchError::EmbeddedPlaceholder(_))
+        ));
+        assert!(matches!(
+            terminal_argv(&[], dir, "T"),
+            Err(LaunchError::EmptyTerminal)
+        ));
+    }
+
+    #[test]
+    fn only_posix_shells_get_the_wrapper() {
+        assert!(posix_shell(Path::new("/bin/zsh")));
+        assert!(!posix_shell(Path::new("/usr/bin/fish")));
+        assert!(!usable_shell(Path::new("zsh")));
+        assert!(!usable_shell(Path::new("/nonexistent/zsh")));
     }
 }

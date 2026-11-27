@@ -176,7 +176,8 @@ fn subagents_exec_index_and_live_lock() {
     );
     fake.process(300, &["codex"], &project, 1);
     fake.hold_lock(300, &homes.codex.join("thread-writer-locks/parent-1.lock"));
-    write(&homes.codex.join("thread-writer-locks/exec-1.lock"), "");
+    fake.process(301, &["vim"], &project, 2);
+    fake.hold_lock(301, &homes.codex.join("thread-writer-locks/exec-1.lock"));
 
     let procs = ProcTable::read(&fake.proc_root());
     let before = snapshot(&homes.codex);

@@ -195,23 +195,34 @@ fn memory_location_override_is_reported() {
     ));
 }
 
+fn fake_shell(fake: &Fake, name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = fake.root().join("bin").join(name);
+    write(&path, "#!/bin/false\n");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
 #[test]
 fn launch_plans_are_argv_only() {
     let fake = Fake::new();
     let project = fake.project("my.app");
+    let zsh = fake_shell(&fake, "zsh");
     let plan = launch::plan(
         Agent::ClaudeCode,
         &project,
         Mode::Resume("abc-123".into()),
         &LaunchOptions {
             tmux_socket: Some("agents".into()),
-            shell: Some("/bin/zsh".into()),
+            shell: Some(zsh.clone()),
             terminal: None,
         },
     )
     .unwrap();
     let dir = project.to_str().unwrap();
     let argv: Vec<&str> = plan.argv.iter().map(|arg| arg.to_str().unwrap()).collect();
+    let name = plan.session_name.as_str();
+    assert!(name.starts_with("my-app-claude-") && name.ends_with("-abc-123"));
     assert_eq!(
         argv,
         [
@@ -228,10 +239,10 @@ fn launch_plans_are_argv_only() {
             "new-session",
             "-A",
             "-s",
-            "my-app-claude-abc-123",
+            name,
             "-c",
             dir,
-            "/bin/zsh",
+            zsh.to_str().unwrap(),
             "-ic",
             "\"$@\"",
             "fbraid",
@@ -258,6 +269,8 @@ fn launch_plans_are_argv_only() {
     )
     .unwrap();
     let argv: Vec<&str> = plan.argv.iter().map(|arg| arg.to_str().unwrap()).collect();
+    let name = plan.session_name.as_str();
+    assert!(name.starts_with("my-app-codex-"), "{name}");
     assert_eq!(
         argv,
         [
@@ -269,7 +282,7 @@ fn launch_plans_are_argv_only() {
             "new-session",
             "-A",
             "-s",
-            "my-app-codex",
+            name,
             "-c",
             dir,
             "codex",
@@ -285,5 +298,129 @@ fn launch_plans_are_argv_only() {
             &LaunchOptions::default()
         )
         .is_err()
+    );
+}
+
+#[test]
+fn tmux_formats_in_the_project_path_are_escaped() {
+    let fake = Fake::new();
+    let project = fake.project("#(touch x)/#{pane_id}");
+    let plan = launch::plan(
+        Agent::ClaudeCode,
+        &project,
+        Mode::New,
+        &LaunchOptions::default(),
+    )
+    .unwrap();
+    let argv: Vec<String> = plan
+        .argv
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let at = argv.iter().position(|arg| arg == "-c").unwrap();
+    let escaped = project
+        .to_str()
+        .unwrap()
+        .replace("#(", "##(")
+        .replace("#{", "##{");
+    assert_eq!(argv[at + 1], escaped);
+    assert_eq!(argv[4], project.to_str().unwrap());
+    let name_at = argv.iter().position(|arg| arg == "-s").unwrap();
+    assert!(!argv[name_at + 1].contains('#'));
+}
+
+#[test]
+fn shells_are_validated_and_only_posix_shells_wrap() {
+    let fake = Fake::new();
+    let project = fake.project("app");
+    let fish = fake_shell(&fake, "fish");
+    let with_shell = |shell: &str| {
+        launch::plan(
+            Agent::Codex,
+            &project,
+            Mode::New,
+            &LaunchOptions {
+                shell: Some(shell.into()),
+                ..LaunchOptions::default()
+            },
+        )
+    };
+    let plan = with_shell(fish.to_str().unwrap()).unwrap();
+    let tail: Vec<&str> = plan.argv[plan.argv.len() - 3..]
+        .iter()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert_eq!(tail, ["-c", project.to_str().unwrap(), "codex"]);
+    assert!(with_shell("zsh").is_err());
+    assert!(with_shell(fake.root().join("bin/missing").to_str().unwrap()).is_err());
+    let not_executable = fake.root().join("bin/sh");
+    write(&not_executable, "");
+    assert!(with_shell(not_executable.to_str().unwrap()).is_err());
+}
+
+#[test]
+fn terminal_placeholders_must_be_whole_arguments() {
+    let fake = Fake::new();
+    let project = fake.project("app");
+    let embedded = launch::plan(
+        Agent::Codex,
+        &project,
+        Mode::New,
+        &LaunchOptions {
+            terminal: Some(vec!["foot".into(), "--working-directory={dir}".into()]),
+            ..LaunchOptions::default()
+        },
+    );
+    assert!(matches!(
+        embedded,
+        Err(launch::LaunchError::EmbeddedPlaceholder(_))
+    ));
+}
+
+#[test]
+fn instruction_symlinks_to_secrets_are_not_read() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let project = fake.project("app");
+    let auth = homes.codex.join("auth.json");
+    write(&auth, "{\"token\": \"TOKEN-SECRET\"}\n@leak.md\n");
+    write(&project.join("AGENTS.md"), "rules\n");
+    std::os::unix::fs::symlink(&auth, project.join("CLAUDE.md")).unwrap();
+    let report = instructions::report(&homes, &project);
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains("TOKEN-SECRET"), "{json}");
+    assert!(!json.contains("leak.md"), "{json}");
+    assert_eq!(
+        report.drift[0].relation,
+        Relation::Unreadable {
+            path: project.join("CLAUDE.md")
+        }
+    );
+}
+
+#[test]
+fn memory_of_a_shared_folder_is_marked() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let first = fake.project("a_b");
+    let second = fake.project("a-b");
+    let folder = claude::project_folder(&homes, &first);
+    write(&folder.join("memory/MEMORY.md"), "");
+    write(
+        &folder.join("s.jsonl"),
+        &hub_common::jsonl(&[hub_common::claude_user(
+            "s",
+            &second,
+            "2026-01-01T00:00:00Z",
+            "x",
+        )]),
+    );
+    assert_eq!(
+        memory::report(&homes, &first).shared_with,
+        std::slice::from_ref(&second)
+    );
+    assert_eq!(
+        memory::report(&homes, &second).shared_with,
+        Vec::<std::path::PathBuf>::new()
     );
 }

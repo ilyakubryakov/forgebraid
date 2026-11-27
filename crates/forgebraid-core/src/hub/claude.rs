@@ -1,6 +1,5 @@
-use std::fs::File;
 use std::io::{self, Read, Seek};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -15,6 +14,7 @@ const SLUG_LIMIT: usize = 200;
 const CLAUDE_JSON_CAP: u64 = 64 * 1024 * 1024;
 const REGISTRY_CAP: u64 = 64 * 1024;
 const PROMPT_CHARS: usize = 200;
+const CWD_SCAN_CAP: u64 = 256 * 1024;
 
 const WRAPPER_PREFIXES: &[&str] = &[
     "<task-notification>",
@@ -160,8 +160,8 @@ fn user_prompt(record: &Value) -> Option<&str> {
         return None;
     }
     let content = record.get("message")?.get("content")?;
-    let text = match content {
-        Value::String(text) => text.as_str(),
+    match content {
+        Value::String(text) => prompt_text(text),
         Value::Array(blocks) => {
             if blocks
                 .iter()
@@ -171,20 +171,44 @@ fn user_prompt(record: &Value) -> Option<&str> {
             }
             blocks
                 .iter()
-                .find(|block| str_field(block, "type") == Some("text"))
-                .and_then(|block| str_field(block, "text"))?
+                .filter(|block| str_field(block, "type") == Some("text"))
+                .filter_map(|block| str_field(block, "text"))
+                .find_map(prompt_text)
         }
-        _ => return None,
-    };
-    let trimmed = text.trim_start();
-    if trimmed.is_empty()
-        || WRAPPER_PREFIXES
-            .iter()
-            .any(|prefix| trimmed.starts_with(prefix))
-    {
-        return None;
+        _ => None,
     }
-    Some(text)
+}
+
+fn prompt_text(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start();
+    while let Some(after) = strip_wrapper(rest) {
+        rest = after.trim_start();
+    }
+    let wrapped = WRAPPER_PREFIXES
+        .iter()
+        .any(|prefix| rest.starts_with(prefix))
+        || wrapper_tag(rest).is_some();
+    (!rest.is_empty() && !wrapped).then_some(rest)
+}
+
+fn strip_wrapper(text: &str) -> Option<&str> {
+    let name = wrapper_tag(text)?;
+    let close = format!("</{name}>");
+    let end = text.find(&close)?;
+    Some(&text[end + close.len()..])
+}
+
+fn wrapper_tag(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('<')?;
+    let len = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        .count();
+    let name = &rest[..len];
+    let machine_name =
+        name.starts_with(|first: char| first.is_ascii_alphabetic()) && name.contains(['-', '_']);
+    let closed = matches!(rest.as_bytes().get(len), Some(b'>' | b' '));
+    (machine_name && closed).then_some(name)
 }
 
 pub fn parse_transcript<R: Read + Seek>(reader: &mut R, len: u64) -> io::Result<Transcript> {
@@ -202,7 +226,7 @@ pub fn parse_transcript<R: Read + Seek>(reader: &mut R, len: u64) -> io::Result<
 }
 
 pub fn read_transcript(path: &Path) -> io::Result<Transcript> {
-    let mut file = File::open(path)?;
+    let mut file = read::open(path)?;
     let len = file.metadata()?.len();
     parse_transcript(&mut file, len)
 }
@@ -216,45 +240,107 @@ pub struct ClaudeSessions {
 pub fn sessions(homes: &AgentHomes, project: &Path) -> ClaudeSessions {
     let mut found = ClaudeSessions::default();
     let exact = slug(project);
-    let entries = std::fs::read_dir(homes.claude.join("projects"))
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok);
-    let subdir_prefix = format!("{exact}-");
-    for entry in entries {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
+    let prefix = format!("{}-", &exact[..exact.len().min(SLUG_LIMIT)]);
+    let mut slug_only = Vec::new();
+    for (name, folder) in project_folders(homes) {
         let is_exact = name == exact;
-        if !is_exact && (exact.len() > SLUG_LIMIT || !name.starts_with(&subdir_prefix)) {
+        if !is_exact && !name.starts_with(&prefix) {
             continue;
         }
-        for file in session_files(&entry.path()) {
+        for file in session_files(&folder) {
             let Ok(transcript) = read_transcript(&file) else {
                 continue;
             };
-            let attribution = match transcript.cwd().and_then(|cwd| attribute(cwd, project)) {
-                Some(attribution) => attribution,
-                None if !is_exact => continue,
-                None => match transcript.cwd() {
-                    Some(cwd) if slug(cwd) == exact && cwd.is_dir() => {
-                        push_unique(&mut found.ambiguous_with, cwd.to_owned());
+            let attribution = match transcript.cwd() {
+                Some(cwd) => match attribute(cwd, project) {
+                    Some(attribution) => attribution,
+                    None if slug(cwd) == name && cwd.is_dir() => {
+                        if is_exact {
+                            push_unique(&mut found.ambiguous_with, cwd.to_owned());
+                        }
                         continue;
                     }
-                    _ => Attribution::SlugOnly,
+                    None if is_exact || old_subdir(cwd, project, &name, &exact) => {
+                        Attribution::SlugOnly
+                    }
+                    None => continue,
                 },
+                None if is_exact => Attribution::SlugOnly,
+                None => continue,
             };
+            if is_exact && attribution == Attribution::SlugOnly {
+                slug_only.push(found.sessions.len());
+            }
             found.sessions.push(session(file, transcript, attribution));
         }
     }
-    for known in known_projects(homes) {
-        if known != project && slug(&known) == exact && known.is_dir() {
-            push_unique(&mut found.ambiguous_with, known);
+    for known in known_collisions(homes, project, &exact) {
+        push_unique(&mut found.ambiguous_with, known);
+    }
+    if !found.ambiguous_with.is_empty() {
+        for index in slug_only {
+            found.sessions[index].attribution = Attribution::Shared;
         }
     }
     found.ambiguous_with.sort();
     found
+}
+
+fn project_folders(homes: &AgentHomes) -> Vec<(String, PathBuf)> {
+    std::fs::read_dir(homes.claude.join("projects"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .collect()
+}
+
+fn old_subdir(cwd: &Path, project: &Path, folder: &str, exact: &str) -> bool {
+    let parts: Vec<&std::ffi::OsStr> = cwd
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let rest = (folder.len() <= SLUG_LIMIT)
+        .then(|| folder.strip_prefix(exact)?.strip_prefix('-'))
+        .flatten();
+    (1..parts.len()).any(|start| {
+        let suffix: PathBuf = parts[start..].iter().collect();
+        rest.is_some_and(|rest| slug(&suffix) == rest) || project.join(&suffix).is_dir()
+    })
+}
+
+fn known_collisions(homes: &AgentHomes, project: &Path, exact: &str) -> Vec<PathBuf> {
+    known_projects(homes)
+        .into_iter()
+        .filter(|known| known != project && slug(known) == exact && known.is_dir())
+        .collect()
+}
+
+pub fn folder_shared_with(homes: &AgentHomes, project: &Path) -> Vec<PathBuf> {
+    let exact = slug(project);
+    let mut shared = known_collisions(homes, project, &exact);
+    for file in session_files(&project_folder(homes, project)) {
+        let Ok(reader) = read::open(&file) else {
+            continue;
+        };
+        let mut cwd = None;
+        let _ = read::for_each_line(reader, CWD_SCAN_CAP, |record| {
+            cwd = str_field(&record, "cwd").map(PathBuf::from);
+            cwd.is_none()
+        });
+        if let Some(cwd) = cwd
+            && attribute(&cwd, project).is_none()
+            && slug(&cwd) == exact
+            && cwd.is_dir()
+        {
+            push_unique(&mut shared, cwd);
+        }
+    }
+    shared.sort();
+    shared
 }
 
 fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
@@ -324,6 +410,7 @@ pub struct RegistryEntry {
     pub status: Option<String>,
     pub tmux: Option<String>,
     pub kind: Option<String>,
+    pub verified: bool,
 }
 
 impl RegistryEntry {
@@ -368,8 +455,9 @@ fn registry_entry(pid: u32, json: &Value, procs: &ProcTable) -> Option<RegistryE
         Value::String(text) => text.parse().ok(),
         _ => None,
     });
-    match proc_start {
+    let verified = match proc_start {
         Some(expected) if expected != started => return None,
+        Some(_) => true,
         None if procs
             .agents
             .get(&pid)
@@ -377,8 +465,8 @@ fn registry_entry(pid: u32, json: &Value, procs: &ProcTable) -> Option<RegistryE
         {
             return None;
         }
-        _ => {}
-    }
+        None => false,
+    };
     let text = |key: &str| str_field(json, key).map(str::to_owned);
     Some(RegistryEntry {
         pid,
@@ -387,6 +475,7 @@ fn registry_entry(pid: u32, json: &Value, procs: &ProcTable) -> Option<RegistryE
         status: text("status"),
         tmux: text("tmux"),
         kind: text("kind"),
+        verified,
     })
 }
 
@@ -400,6 +489,23 @@ mod tests {
         assert_eq!(slug(Path::new("/a_b")), slug(Path::new("/a-b")));
         assert_eq!(slug(Path::new("/p/проект")), "-p-------");
         assert_eq!(slug(Path::new("/p/\u{1F600}x")), "-p---x");
+    }
+
+    #[test]
+    fn prompts_skip_machine_wrappers() {
+        assert_eq!(prompt_text("<system-reminder>x</system-reminder>"), None);
+        assert_eq!(
+            prompt_text("<system-reminder>x</system-reminder>\n real ask"),
+            Some("real ask")
+        );
+        assert_eq!(prompt_text("<user-prompt-submit-hook attr=1>"), None);
+        assert_eq!(prompt_text("<div> fix this"), Some("<div> fix this"));
+        assert_eq!(prompt_text("[Request interrupted by user]"), None);
+        let record = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "text", "text": "<system-reminder>context</system-reminder>"},
+            {"type": "text", "text": "the question"},
+        ]}});
+        assert_eq!(user_prompt(&record), Some("the question"));
     }
 
     #[test]

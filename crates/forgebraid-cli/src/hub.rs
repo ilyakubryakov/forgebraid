@@ -145,7 +145,17 @@ pub fn run(command: HubCommand, config: &Config) -> Result<()> {
                 .launch_via_shell()
                 .then(|| std::env::var_os("SHELL").filter(|shell| !shell.is_empty()))
                 .flatten()
-                .map(PathBuf::from);
+                .map(PathBuf::from)
+                .filter(|shell| {
+                    let usable = launch::usable_shell(shell);
+                    if !usable {
+                        eprintln!(
+                            "warning: SHELL={} is not an absolute path to an executable; starting the agent directly",
+                            shell.display()
+                        );
+                    }
+                    usable
+                });
             let options = LaunchOptions {
                 tmux_socket: config.tmux_socket.clone(),
                 shell,
@@ -272,6 +282,12 @@ fn print_agents(report: &instructions::InstructionReport) {
                     }
                 }
                 Relation::Differ { diff: None } => println!("  {pair}: differ (too large to diff)"),
+                Relation::Unreadable { path } => {
+                    println!(
+                        "  {pair}: not compared ({} is not readable)",
+                        path.display()
+                    )
+                }
             }
         }
     }
@@ -305,6 +321,10 @@ fn print_sessions(report: &hub::SessionReport, live_only: bool) {
             Attribution::Exact => {}
             Attribution::Subdir => marks.push("subdir".into()),
             Attribution::SlugOnly => marks.push("old path".into()),
+            Attribution::Shared => marks.push("shared folder".into()),
+        }
+        if session.live_unverified {
+            marks.push("live?".into());
         }
         if !session.interactive {
             marks.push("non-interactive".into());
@@ -372,6 +392,17 @@ fn print_memory(report: &memory::MemoryReport) {
     println!("{}", report.dir.display());
     if let Location::Unknown { reason } = &report.location {
         eprintln!("warning: {reason}; this folder may not be the one in use");
+    }
+    if !report.shared_with.is_empty() {
+        let paths: Vec<String> = report
+            .shared_with
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        eprintln!(
+            "warning: Claude Code keeps this memory in the same folder as {}",
+            paths.join(", ")
+        );
     }
     if !report.exists {
         println!("  no memory folder");
