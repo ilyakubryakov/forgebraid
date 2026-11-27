@@ -386,7 +386,7 @@ fn add(
         return;
     }
     let imports = if path.extension().is_some_and(|ext| ext == "md") {
-        read::capped_text(&path, FILE_CAP)
+        read::document_text(&path, FILE_CAP)
             .map(|text| imports(&text, &path, homes))
             .unwrap_or_default()
     } else {
@@ -430,7 +430,7 @@ fn skills(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn rule(path: &Path) -> Rule {
-    let fields = read::capped_text(path, FILE_CAP)
+    let fields = read::document_text(path, FILE_CAP)
         .and_then(|text| frontmatter(&text))
         .unwrap_or_default();
     Rule {
@@ -586,12 +586,12 @@ pub fn relation(homes: &AgentHomes, left: &Path, right: &Path) -> Relation {
     if left_real.is_some() && left_real == right_real {
         return Relation::Same { via: Via::Symlink };
     }
-    let Some(left_text) = read::capped_text(left, FILE_CAP) else {
+    let Some(left_text) = read::document_text(left, FILE_CAP) else {
         return Relation::Unreadable {
             path: left.to_owned(),
         };
     };
-    let Some(right_text) = read::capped_text(right, FILE_CAP) else {
+    let Some(right_text) = read::document_text(right, FILE_CAP) else {
         return Relation::Unreadable {
             path: right.to_owned(),
         };

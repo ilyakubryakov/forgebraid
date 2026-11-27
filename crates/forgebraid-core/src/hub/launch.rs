@@ -104,17 +104,15 @@ fn validate_id(id: &str) -> Result<(), LaunchError> {
 }
 
 pub fn session_name(agent: Agent, dir: &Path, mode: &Mode) -> String {
-    use sha2::{Digest, Sha256};
     use std::os::unix::ffi::OsStrExt;
-    let digest = Sha256::digest(dir.as_os_str().as_bytes());
-    let hash: String = digest[..3]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let mut suffix = format!("-{}-{hash}", command_name(agent));
+    let mut suffix = format!(
+        "-{}-{}",
+        command_name(agent),
+        short_hash(dir.as_os_str().as_bytes(), 3)
+    );
     if let Mode::Resume(id) = mode {
         suffix.push('-');
-        suffix.extend(id.chars().take(8));
+        suffix.push_str(&short_hash(id.as_bytes(), 4));
     }
     let base = dir
         .file_name()
@@ -122,7 +120,15 @@ pub fn session_name(agent: Agent, dir: &Path, mode: &Mode) -> String {
         .unwrap_or_else(|| "root".into());
     let mut base = tmux_safe(&base);
     base.truncate(NAME_LIMIT.saturating_sub(suffix.len()));
-    base + &tmux_safe(&suffix)
+    base + &suffix
+}
+
+fn short_hash(bytes: &[u8], len: usize) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)[..len]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn tmux_safe(text: &str) -> String {
@@ -137,21 +143,11 @@ fn tmux_safe(text: &str) -> String {
         .collect()
 }
 
-pub fn tmux_literal(value: &std::ffi::OsStr) -> OsString {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let mut escaped = Vec::with_capacity(value.len());
-    for &byte in value.as_bytes() {
-        escaped.push(byte);
-        if byte == b'#' {
-            escaped.push(b'#');
-        }
-    }
-    OsString::from_vec(escaped)
-}
-
 pub fn usable_shell(shell: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     shell.is_absolute()
+        && !shell.as_os_str().as_bytes().ends_with(b";")
         && std::fs::metadata(shell)
             .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
@@ -234,9 +230,7 @@ pub fn plan(
         "new-session".into(),
         "-A".into(),
         "-s".into(),
-        tmux_literal(session_name.as_ref()),
-        "-c".into(),
-        tmux_literal(dir.as_os_str()),
+        session_name.clone().into(),
     ]);
     if let Some(shell) = options.shell.as_ref().filter(|shell| posix_shell(shell)) {
         argv.extend([shell.into(), "-ic".into(), "\"$@\"".into(), "fbraid".into()]);
@@ -297,7 +291,7 @@ mod tests {
             &Mode::Resume("abcdef123456".into()),
         );
         assert!(resumed.starts_with("x-agy-"), "{resumed}");
-        assert!(resumed.ends_with("-abcdef12"), "{resumed}");
+        assert_eq!(resumed.len(), "x-agy-".len() + 6 + 1 + 8);
         assert_ne!(
             session_name(Agent::ClaudeCode, Path::new("/p/a/app"), &Mode::New),
             session_name(Agent::ClaudeCode, Path::new("/p/b/app"), &Mode::New)
@@ -313,15 +307,21 @@ mod tests {
             &Mode::Resume("0123456789".into()),
         );
         assert_eq!(name.len(), NAME_LIMIT);
-        assert!(name.ends_with("-01234567"), "{name}");
+        assert!(
+            name.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        );
     }
 
     #[test]
-    fn tmux_formats_are_escaped() {
-        assert_eq!(
-            tmux_literal("/p/#(touch x)/#{pane_id}".as_ref()),
-            "/p/##(touch x)/##{pane_id}"
+    fn threads_sharing_an_id_prefix_get_different_sessions() {
+        let dir = Path::new("/p/app");
+        let thread = |id: &str| session_name(Agent::Codex, dir, &Mode::Resume(id.into()));
+        assert_ne!(
+            thread("019a2b3c-0000-7000-8000-000000000001"),
+            thread("019a2b3c-0000-7000-8000-000000000002")
         );
+        assert_ne!(thread("a.b"), thread("a-b"));
     }
 
     #[test]

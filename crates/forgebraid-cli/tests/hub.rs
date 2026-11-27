@@ -86,8 +86,7 @@ fn open_dry_run_prints_argv_without_spawning() {
     assert_eq!(&argv[argv.len() - 3..], ["codex", "resume", "abc-1"]);
     let name = plan["session_name"].as_str().unwrap();
     assert!(name.starts_with("project-codex-"), "{name}");
-    assert!(name.ends_with("-abc-1"), "{name}");
-    assert_eq!(name.len(), "project-codex--abc-1".len() + 6);
+    assert_eq!(name.len(), "project-codex-".len() + 6 + 1 + 8);
 
     let text = sandbox.fbraid(&["open", "claude", dir, "--continue", "--dry-run"]);
     assert!(text.status.success());

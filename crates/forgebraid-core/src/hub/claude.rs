@@ -16,13 +16,20 @@ const REGISTRY_CAP: u64 = 64 * 1024;
 const PROMPT_CHARS: usize = 200;
 const CWD_SCAN_CAP: u64 = 256 * 1024;
 
-const WRAPPER_PREFIXES: &[&str] = &[
-    "<task-notification>",
-    "<command-name>",
-    "<local-command-stdout>",
-    "<local-command-caveat>",
-    "[Request interrupted",
+const MACHINE_WRAPPERS: &[&str] = &[
+    "system-reminder",
+    "task-notification",
+    "command-name",
+    "command-message",
+    "command-args",
+    "local-command-stdout",
+    "local-command-caveat",
+    "user-prompt-submit-hook",
+    "bash-input",
+    "bash-stdout",
+    "bash-stderr",
 ];
+const INTERRUPTED: &str = "[Request interrupted";
 
 pub fn slug(path: &Path) -> String {
     let text = path.to_string_lossy();
@@ -184,10 +191,7 @@ fn prompt_text(text: &str) -> Option<&str> {
     while let Some(after) = strip_wrapper(rest) {
         rest = after.trim_start();
     }
-    let wrapped = WRAPPER_PREFIXES
-        .iter()
-        .any(|prefix| rest.starts_with(prefix))
-        || wrapper_tag(rest).is_some();
+    let wrapped = rest.starts_with(INTERRUPTED) || wrapper_tag(rest).is_some();
     (!rest.is_empty() && !wrapped).then_some(rest)
 }
 
@@ -198,17 +202,12 @@ fn strip_wrapper(text: &str) -> Option<&str> {
     Some(&text[end + close.len()..])
 }
 
-fn wrapper_tag(text: &str) -> Option<&str> {
+fn wrapper_tag(text: &str) -> Option<&'static str> {
     let rest = text.strip_prefix('<')?;
-    let len = rest
-        .bytes()
-        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        .count();
-    let name = &rest[..len];
-    let machine_name =
-        name.starts_with(|first: char| first.is_ascii_alphabetic()) && name.contains(['-', '_']);
-    let closed = matches!(rest.as_bytes().get(len), Some(b'>' | b' '));
-    (machine_name && closed).then_some(name)
+    MACHINE_WRAPPERS.iter().copied().find(|name| {
+        rest.strip_prefix(name)
+            .is_some_and(|after| after.starts_with(['>', ' ']))
+    })
 }
 
 pub fn parse_transcript<R: Read + Seek>(reader: &mut R, len: u64) -> io::Result<Transcript> {
@@ -242,6 +241,7 @@ pub fn sessions(homes: &AgentHomes, project: &Path) -> ClaudeSessions {
     let exact = slug(project);
     let prefix = format!("{}-", &exact[..exact.len().min(SLUG_LIMIT)]);
     let mut slug_only = Vec::new();
+    let mut other_heads: Option<Vec<String>> = None;
     for (name, folder) in project_folders(homes) {
         let is_exact = name == exact;
         if !is_exact && !name.starts_with(&prefix) {
@@ -260,8 +260,14 @@ pub fn sessions(homes: &AgentHomes, project: &Path) -> ClaudeSessions {
                         }
                         continue;
                     }
-                    None if is_exact || old_subdir(cwd, project, &name, &exact) => {
-                        Attribution::SlugOnly
+                    None if is_exact => Attribution::SlugOnly,
+                    None if old_subdir(cwd, project, &name, &exact) => {
+                        let heads = other_heads.get_or_insert_with(|| known_heads(homes, project));
+                        if hashed_head_is_shared(&name, heads) {
+                            Attribution::Shared
+                        } else {
+                            Attribution::SlugOnly
+                        }
                     }
                     None => continue,
                 },
@@ -309,6 +315,31 @@ fn old_subdir(cwd: &Path, project: &Path, folder: &str, exact: &str) -> bool {
     (1..parts.len()).any(|start| {
         let suffix: PathBuf = parts[start..].iter().collect();
         rest.is_some_and(|rest| slug(&suffix) == rest) || project.join(&suffix).is_dir()
+    })
+}
+
+fn known_heads(homes: &AgentHomes, project: &Path) -> Vec<String> {
+    known_projects(homes)
+        .into_iter()
+        .filter(|known| !known.starts_with(project))
+        .map(|known| {
+            let mut head = slug(&known);
+            head.truncate(SLUG_LIMIT);
+            head
+        })
+        .collect()
+}
+
+fn hashed_head_is_shared(folder: &str, other_heads: &[String]) -> bool {
+    if folder.len() <= SLUG_LIMIT {
+        return false;
+    }
+    let head = &folder[..SLUG_LIMIT];
+    other_heads.iter().any(|other| {
+        head == other
+            || head
+                .strip_prefix(other.as_str())
+                .is_some_and(|rest| rest.starts_with('-'))
     })
 }
 
@@ -411,6 +442,7 @@ pub struct RegistryEntry {
     pub tmux: Option<String>,
     pub kind: Option<String>,
     pub verified: bool,
+    pub start_time: u64,
 }
 
 impl RegistryEntry {
@@ -420,6 +452,7 @@ impl RegistryEntry {
             status: self.status.clone(),
             tmux: self.tmux.clone(),
             attached: None,
+            start_time: Some(self.start_time),
         }
     }
 }
@@ -476,6 +509,7 @@ fn registry_entry(pid: u32, json: &Value, procs: &ProcTable) -> Option<RegistryE
         tmux: text("tmux"),
         kind: text("kind"),
         verified,
+        start_time: started,
     })
 }
 
@@ -500,6 +534,22 @@ mod tests {
         );
         assert_eq!(prompt_text("<user-prompt-submit-hook attr=1>"), None);
         assert_eq!(prompt_text("<div> fix this"), Some("<div> fix this"));
+        assert_eq!(
+            prompt_text("<my-component> renders twice"),
+            Some("<my-component> renders twice")
+        );
+        assert_eq!(
+            prompt_text("<my_widget>x</my_widget> why"),
+            Some("<my_widget>x</my_widget> why")
+        );
+        assert_eq!(
+            prompt_text("<command-message>c</command-message><command-args></command-args>"),
+            None
+        );
+        assert_eq!(
+            prompt_text("<bash-input>ls</bash-input><bash-stdout>a</bash-stdout> and now?"),
+            Some("and now?")
+        );
         assert_eq!(prompt_text("[Request interrupted by user]"), None);
         let record = serde_json::json!({"type": "user", "message": {"content": [
             {"type": "text", "text": "<system-reminder>context</system-reminder>"},

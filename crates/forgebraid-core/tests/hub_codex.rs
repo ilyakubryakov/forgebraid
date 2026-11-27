@@ -154,6 +154,16 @@ fn subagents_exec_index_and_live_lock() {
         ),
     );
     write(
+        &rollout_path(&fake, "01", "child-2", false),
+        &rollout(
+            "child-2",
+            &project,
+            json!({"subagent": {"thread_spawn": {"parent_thread_id": "parent-1", "depth": 1}}}),
+            json!({}),
+            "older child prompt",
+        ),
+    );
+    write(
         &rollout_path(&fake, "01", "exec-1", false),
         &rollout("exec-1", &project, json!("exec"), json!({}), "scripted"),
     );
@@ -188,7 +198,7 @@ fn subagents_exec_index_and_live_lock() {
     assert_eq!(parent.id, "parent-1");
     assert_eq!(parent.title.as_deref(), Some("New name"));
     assert_eq!(parent.updated.as_deref(), Some("2026-02-02T10:00:00.000Z"));
-    assert_eq!(parent.subagents, ["child-1"]);
+    assert_eq!(parent.subagents, ["child-1", "child-2"]);
     assert_eq!(parent.live.as_ref().map(|live| live.pid), Some(300));
     assert_eq!(report.hidden_non_interactive, 1);
     assert_eq!(report.live[0].session_id.as_deref(), Some("parent-1"));
@@ -230,4 +240,42 @@ fn trust_comes_from_config() {
         Some("untrusted")
     );
     assert_eq!(codex::trust_level(&homes, &fake.project("none")), None);
+}
+
+#[test]
+fn live_marks_are_dropped_when_the_pid_is_reused_before_reporting() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let project = fake.project("tool");
+    for id in ["a-1", "b-1"] {
+        write(
+            &rollout_path(&fake, "01", id, false),
+            &rollout(id, &project, json!("cli"), json!({}), "prompt"),
+        );
+    }
+    fake.process(400, &["codex"], &project, 10);
+    fake.hold_lock(400, &homes.codex.join("thread-writer-locks/a-1.lock"));
+    fake.process(401, &["codex"], &project, 20);
+    fake.hold_lock(401, &homes.codex.join("thread-writer-locks/b-1.lock"));
+    let procs = ProcTable::read(&fake.proc_root());
+    let mut report = hub::sessions(&homes, &project, &procs, &codex_only());
+    let live = |report: &hub::SessionReport| -> Vec<(String, u32)> {
+        let mut found: Vec<(String, u32)> = report
+            .sessions
+            .iter()
+            .filter_map(|s| Some((s.id.clone(), s.live.as_ref()?.pid)))
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(live(&report), [("a-1".into(), 400), ("b-1".into(), 401)]);
+    assert_eq!(report.live.len(), 2);
+    report.retain_running(&procs);
+    assert_eq!(live(&report).len(), 2);
+
+    fake.restart(400, &["codex"], &project, 11);
+    fake.restart(401, &["vim"], &project, 20);
+    report.retain_running(&procs);
+    assert!(live(&report).is_empty(), "{:?}", live(&report));
+    assert!(report.live.is_empty());
 }

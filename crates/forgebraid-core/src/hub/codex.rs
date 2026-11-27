@@ -113,7 +113,13 @@ fn meta(line: &Value) -> Option<Rollout> {
         Some(Value::Object(object)) if object.contains_key("subagent") => Source::Subagent,
         _ => Source::Interactive(String::new()),
     };
-    let parent = str_field(payload, "parent_thread_id").map(str::to_owned);
+    let parent = str_field(payload, "parent_thread_id")
+        .or_else(|| {
+            payload
+                .pointer("/source/subagent/thread_spawn/parent_thread_id")
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
     let source = if parent.is_some() && str_field(payload, "session_id") != Some(&id) {
         Source::Subagent
     } else {
@@ -245,6 +251,7 @@ fn lock_holder(homes: &AgentHomes, procs: &ProcTable, id: &str) -> Option<Live> 
         status: None,
         tmux: None,
         attached: None,
+        start_time: procs.agents.get(&pid).map(|process| process.start_time),
     })
 }
 

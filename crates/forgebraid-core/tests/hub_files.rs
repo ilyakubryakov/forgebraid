@@ -222,7 +222,8 @@ fn launch_plans_are_argv_only() {
     let dir = project.to_str().unwrap();
     let argv: Vec<&str> = plan.argv.iter().map(|arg| arg.to_str().unwrap()).collect();
     let name = plan.session_name.as_str();
-    assert!(name.starts_with("my-app-claude-") && name.ends_with("-abc-123"));
+    assert!(name.starts_with("my-app-claude-"), "{name}");
+    assert_eq!(name.len(), "my-app-claude-".len() + 6 + 1 + 8);
     assert_eq!(
         argv,
         [
@@ -240,8 +241,6 @@ fn launch_plans_are_argv_only() {
             "-A",
             "-s",
             name,
-            "-c",
-            dir,
             zsh.to_str().unwrap(),
             "-ic",
             "\"$@\"",
@@ -283,8 +282,6 @@ fn launch_plans_are_argv_only() {
             "-A",
             "-s",
             name,
-            "-c",
-            dir,
             "codex",
             "resume",
             "--last",
@@ -302,31 +299,33 @@ fn launch_plans_are_argv_only() {
 }
 
 #[test]
-fn tmux_formats_in_the_project_path_are_escaped() {
+fn tmux_never_sees_the_project_path() {
     let fake = Fake::new();
-    let project = fake.project("#(touch x)/#{pane_id}");
-    let plan = launch::plan(
-        Agent::ClaudeCode,
-        &project,
-        Mode::New,
-        &LaunchOptions::default(),
-    )
-    .unwrap();
-    let argv: Vec<String> = plan
-        .argv
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let at = argv.iter().position(|arg| arg == "-c").unwrap();
-    let escaped = project
-        .to_str()
-        .unwrap()
-        .replace("#(", "##(")
-        .replace("#{", "##{");
-    assert_eq!(argv[at + 1], escaped);
-    assert_eq!(argv[4], project.to_str().unwrap());
-    let name_at = argv.iter().position(|arg| arg == "-s").unwrap();
-    assert!(!argv[name_at + 1].contains('#'));
+    for name in ["#(touch x)/#{pane_id}", "a[x];", "trailing;"] {
+        let project = fake.project(name);
+        let plan = launch::plan(
+            Agent::ClaudeCode,
+            &project,
+            Mode::New,
+            &LaunchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.dir, project);
+        let argv: Vec<String> = plan
+            .argv
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv[4], project.to_str().unwrap());
+        let tmux = argv.iter().position(|arg| arg == "tmux").unwrap();
+        assert!(!argv[tmux..].iter().any(|arg| arg == "-c"), "{argv:?}");
+        for arg in &argv[tmux..] {
+            assert!(
+                !arg.contains('#') && !arg.ends_with(';') && !arg.contains('['),
+                "{arg}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -350,7 +349,9 @@ fn shells_are_validated_and_only_posix_shells_wrap() {
         .iter()
         .map(|arg| arg.to_str().unwrap())
         .collect();
-    assert_eq!(tail, ["-c", project.to_str().unwrap(), "codex"]);
+    assert_eq!(tail, ["-s", plan.session_name.as_str(), "codex"]);
+    let semicolon = fake_shell(&fake, "sh;");
+    assert!(with_shell(semicolon.to_str().unwrap()).is_err());
     assert!(with_shell("zsh").is_err());
     assert!(with_shell(fake.root().join("bin/missing").to_str().unwrap()).is_err());
     let not_executable = fake.root().join("bin/sh");
@@ -390,6 +391,25 @@ fn instruction_symlinks_to_secrets_are_not_read() {
     let json = serde_json::to_string(&report).unwrap();
     assert!(!json.contains("TOKEN-SECRET"), "{json}");
     assert!(!json.contains("leak.md"), "{json}");
+    assert_eq!(
+        report.drift[0].relation,
+        Relation::Unreadable {
+            path: project.join("CLAUDE.md")
+        }
+    );
+}
+
+#[test]
+fn instruction_symlinks_to_dotenv_files_are_not_read() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let project = fake.project("app");
+    write(&project.join(".env"), "API_TOKEN=ENV-SECRET\n");
+    write(&project.join("AGENTS.md"), "rules\n");
+    std::os::unix::fs::symlink(project.join(".env"), project.join("CLAUDE.md")).unwrap();
+    let report = instructions::report(&homes, &project);
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains("ENV-SECRET"), "{json}");
     assert_eq!(
         report.drift[0].relation,
         Relation::Unreadable {

@@ -110,6 +110,9 @@ pub fn run(command: HubCommand, config: &Config) -> Result<()> {
             if live {
                 let panes = live::tmux_panes(config.tmux_socket.as_deref());
                 report.annotate_panes(&panes, &procs);
+            }
+            report.retain_running(&procs);
+            if live {
                 report.sessions.retain(|session| session.live.is_some());
             }
             if json {

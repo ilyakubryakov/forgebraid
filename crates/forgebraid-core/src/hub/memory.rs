@@ -79,7 +79,7 @@ pub fn report(homes: &AgentHomes, project: &Path) -> MemoryReport {
         return report;
     }
     let index_path = report.dir.join(INDEX_NAME);
-    match read::capped_text(&index_path, FILE_CAP) {
+    match read::document_text(&index_path, FILE_CAP) {
         Some(text) => report.index = parse_index(&text),
         None => report.problems.push(Problem::NoIndex),
     }
@@ -107,7 +107,7 @@ pub fn report(homes: &AgentHomes, project: &Path) -> MemoryReport {
             });
         }
         let metadata = std::fs::metadata(&path).ok();
-        let fields = read::capped_text(&path, FILE_CAP).and_then(|text| frontmatter(&text));
+        let fields = read::document_text(&path, FILE_CAP).and_then(|text| frontmatter(&text));
         if fields.is_none() {
             report.problems.push(Problem::NoFrontmatter {
                 file: file_name.clone(),

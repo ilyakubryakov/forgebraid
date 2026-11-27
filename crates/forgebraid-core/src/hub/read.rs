@@ -4,33 +4,98 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-const SECRET_SUFFIXES: &[&str] = &[".key", "auth.json", "credentials.json", "environ"];
+const SECRET_SUFFIXES: &[&str] = &[
+    ".key",
+    ".pem",
+    ".p12",
+    ".pfx",
+    ".env",
+    ".kdbx",
+    "auth.json",
+    "credentials.json",
+    "credentials",
+    "environ",
+];
+const SECRET_PREFIXES: &[&str] = &[".env.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+const SECRET_NAMES: &[&str] = &[".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc"];
+const SECRET_DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".password-store"];
+const DOCUMENT_EXTENSIONS: &[&str] = &["md", "mdc", "txt"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Data,
+    Document,
+}
 
 pub fn is_secret(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    path.file_name().is_some_and(|name| {
-        let name = name.as_bytes();
-        SECRET_SUFFIXES
+    let in_secret_dir = path.components().any(|component| {
+        SECRET_DIRS
             .iter()
-            .any(|suffix| name.ends_with(suffix.as_bytes()))
-    })
+            .any(|dir| component.as_os_str().as_bytes() == dir.as_bytes())
+    });
+    in_secret_dir
+        || path.file_name().is_some_and(|name| {
+            let name = name.as_bytes();
+            SECRET_NAMES.iter().any(|secret| name == secret.as_bytes())
+                || SECRET_PREFIXES
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix.as_bytes()))
+                || SECRET_SUFFIXES
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix.as_bytes()))
+        })
 }
 
-pub fn openable(path: &Path) -> Option<PathBuf> {
+pub fn is_document(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let named_like_document = path.file_name().is_some_and(|name| {
+        !name.as_bytes().starts_with(b".")
+            && Path::new(name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    DOCUMENT_EXTENSIONS
+                        .iter()
+                        .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+                })
+    });
+    named_like_document && !is_secret(path)
+}
+
+fn allowed(kind: Kind, path: &Path) -> bool {
+    match kind {
+        Kind::Data => !is_secret(path),
+        Kind::Document => is_document(path),
+    }
+}
+
+fn openable(kind: Kind, path: &Path) -> Option<PathBuf> {
     if is_secret(path) {
         return None;
     }
     let real = std::fs::canonicalize(path).ok()?;
-    if is_secret(&real) || real.starts_with("/proc") {
+    if !allowed(kind, &real) || real.starts_with("/proc") || real.starts_with("/sys") {
         return None;
     }
     Some(real)
 }
 
+fn refused() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "refused to read this file")
+}
+
 pub fn open(path: &Path) -> io::Result<File> {
+    open_as(Kind::Data, path)
+}
+
+pub fn open_document(path: &Path) -> io::Result<File> {
+    open_as(Kind::Document, path)
+}
+
+fn open_as(kind: Kind, path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "refused to read this file");
-    let real = openable(path).ok_or_else(refused)?;
+    let real = openable(kind, path).ok_or_else(refused)?;
     if !std::fs::symlink_metadata(&real)?.is_file() {
         return Err(refused());
     }
@@ -38,10 +103,51 @@ pub fn open(path: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&real)?;
+    verify_opened(kind, &file)?;
+    Ok(file)
+}
+
+fn verify_opened(kind: Kind, file: &File) -> io::Result<()> {
     if !file.metadata()?.is_file() {
         return Err(refused());
     }
-    Ok(file)
+    verify_descriptor(kind, file)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_descriptor(kind: Kind, file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let descriptor = file.as_raw_fd();
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(descriptor, &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let magic = i128::from(stat.f_type);
+    let pseudo = [
+        libc::PROC_SUPER_MAGIC,
+        libc::SYSFS_MAGIC,
+        libc::DEBUGFS_MAGIC,
+        libc::SECURITYFS_MAGIC,
+    ];
+    if pseudo.into_iter().any(|kind| i128::from(kind) == magic) {
+        return Err(refused());
+    }
+    let opened =
+        std::fs::read_link(format!("/proc/self/fd/{descriptor}")).map_err(|_| refused())?;
+    if !opened.is_absolute() || !allowed(kind, &opened) {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_descriptor(_kind: Kind, _file: &File) -> io::Result<()> {
+    Ok(())
+}
+
+pub fn document_text(path: &Path, cap: u64) -> Option<String> {
+    let bytes = capped_from(open_document(path).ok()?, cap).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
@@ -203,8 +309,58 @@ mod tests {
         }
         std::fs::write(root.join("plain.md"), "fine").unwrap();
         assert_eq!(capped_text(&root.join("plain.md"), 100).unwrap(), "fine");
-        assert!(openable(Path::new("/proc/self/status")).is_none());
+        assert!(openable(Kind::Data, Path::new("/proc/self/status")).is_none());
         assert!(open(&root).is_err());
+    }
+
+    #[test]
+    fn documents_must_look_like_documents_at_the_final_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for name in [
+            ".env",
+            "prod.env",
+            ".env.local",
+            "server.pem",
+            "id_ed25519",
+            "notes",
+        ] {
+            std::fs::write(root.join(name), "API_TOKEN=s3cret").unwrap();
+            let link = root.join(format!("CLAUDE-{name}.md"));
+            std::os::unix::fs::symlink(root.join(name), &link).unwrap();
+            assert!(document_text(&link, 100).is_none(), "{name}");
+        }
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh/notes.md"), "secret").unwrap();
+        assert!(document_text(&root.join(".ssh/notes.md"), 100).is_none());
+        std::fs::write(root.join(".hidden.md"), "x").unwrap();
+        assert!(document_text(&root.join(".hidden.md"), 100).is_none());
+        for name in ["AGENTS.md", "rule.mdc", "notes.TXT"] {
+            std::fs::write(root.join(name), "fine").unwrap();
+            assert_eq!(document_text(&root.join(name), 100).unwrap(), "fine");
+        }
+        std::fs::write(root.join("data.json"), "{}").unwrap();
+        assert!(document_text(&root.join("data.json"), 100).is_none());
+        assert_eq!(capped_text(&root.join("data.json"), 100).unwrap(), "{}");
+    }
+
+    #[test]
+    fn opened_descriptors_are_checked_after_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let status = File::open("/proc/self/status").unwrap();
+        assert!(verify_opened(Kind::Data, &status).is_err());
+        let env = root.join(".env");
+        std::fs::write(&env, "API_TOKEN=s3cret").unwrap();
+        let file = File::open(&env).unwrap();
+        assert!(verify_opened(Kind::Data, &file).is_err());
+        let notes = root.join("notes.txt");
+        std::fs::write(&notes, "x").unwrap();
+        let file = File::open(&notes).unwrap();
+        assert!(verify_opened(Kind::Document, &file).is_ok());
+        std::fs::rename(&notes, root.join("notes.json")).unwrap();
+        assert!(verify_opened(Kind::Document, &file).is_err());
+        assert!(verify_opened(Kind::Data, &file).is_ok());
     }
 
     #[test]

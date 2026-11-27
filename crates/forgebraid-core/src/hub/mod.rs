@@ -33,6 +33,8 @@ pub struct Live {
     pub status: Option<String>,
     pub tmux: Option<String>,
     pub attached: Option<bool>,
+    #[serde(skip)]
+    pub start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -88,6 +90,8 @@ pub struct LiveProcess {
     pub status: Option<String>,
     pub tmux: Option<String>,
     pub attached: Option<bool>,
+    #[serde(skip)]
+    pub start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -108,6 +112,20 @@ pub struct SessionReport {
 }
 
 impl SessionReport {
+    pub fn retain_running(&mut self, procs: &ProcTable) {
+        self.live
+            .retain(|process| procs.still_running(process.pid, process.start_time));
+        for session in &mut self.sessions {
+            if session
+                .live
+                .as_ref()
+                .is_some_and(|live| !procs.still_running(live.pid, live.start_time))
+            {
+                session.live = None;
+            }
+        }
+    }
+
     pub fn annotate_panes(&mut self, panes: &[Pane], procs: &ProcTable) {
         let attached = |pid: u32| {
             let parent = procs.agents.get(&pid).map(|process| process.ppid);
@@ -220,6 +238,7 @@ fn live_processes(
                 status: entry.and_then(|entry| entry.status.clone()),
                 tmux: entry.and_then(|entry| entry.tmux.clone()),
                 attached: None,
+                start_time: Some(process.start_time),
             }
         })
         .collect()
@@ -237,6 +256,17 @@ fn attribute(cwd: &Path, project: &Path) -> Option<Attribution> {
 }
 
 fn normalize(path: &Path) -> Option<PathBuf> {
+    if !path.has_root() {
+        return None;
+    }
+    path.ancestors().find_map(|existing| {
+        let real = std::fs::canonicalize(existing).ok()?;
+        let rest = path.strip_prefix(existing).ok()?;
+        lexical(&real.join(rest))
+    })
+}
+
+fn lexical(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let mut normal = PathBuf::new();
     for component in path.components() {
@@ -325,5 +355,29 @@ mod tests {
         assert_eq!(attribute(Path::new("p/app"), project), None);
         let escaped = file_uri_path("file:///p/app/../other").unwrap();
         assert_eq!(attribute(&escaped, project), None);
+    }
+
+    #[test]
+    fn existing_paths_resolve_dot_dot_after_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let project = root.join("p/app");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(root.join("other/sub")).unwrap();
+        std::fs::create_dir_all(root.join("other/app")).unwrap();
+        std::os::unix::fs::symlink(root.join("other/sub"), root.join("p/link")).unwrap();
+        assert_eq!(attribute(&root.join("p/link/../app"), &project), None);
+        assert_eq!(
+            attribute(&root.join("p/link/../app"), &root.join("other/app")),
+            Some(Attribution::Exact)
+        );
+        assert_eq!(
+            attribute(&root.join("p/link/../gone"), &root.join("other")),
+            Some(Attribution::Subdir)
+        );
+        assert_eq!(
+            attribute(&root.join("p/gone/../app/x"), &project),
+            Some(Attribution::Subdir)
+        );
     }
 }
