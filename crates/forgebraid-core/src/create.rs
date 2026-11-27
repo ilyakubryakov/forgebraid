@@ -4,7 +4,11 @@ use serde::Serialize;
 
 use crate::agents::Agent;
 use crate::git::{self, GitError};
+use crate::hub::claude;
 use crate::lossy;
+
+const MEMORY_INDEX: &str = "MEMORY.md";
+const MEMORY_TEMPLATE: &str = "# Memory\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -20,6 +24,20 @@ pub struct NewProject {
     pub source: Source,
     pub agents: Vec<Agent>,
     pub remote: Option<String>,
+    pub claude_home: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Plan {
+    #[serde(serialize_with = "lossy::path")]
+    pub path: PathBuf,
+    pub git: Vec<String>,
+    #[serde(serialize_with = "lossy::paths")]
+    pub folders: Vec<PathBuf>,
+    #[serde(serialize_with = "lossy::paths")]
+    pub files: Vec<PathBuf>,
+    #[serde(serialize_with = "lossy::paths")]
+    pub kept: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -31,6 +49,8 @@ pub struct Created {
     #[serde(serialize_with = "lossy::paths")]
     pub kept: Vec<PathBuf>,
     pub git: Option<String>,
+    #[serde(serialize_with = "lossy::paths")]
+    pub agent_data: Vec<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,7 +103,7 @@ fn agents_template(name: &str) -> String {
     )
 }
 
-pub fn create(request: &NewProject) -> Result<Created, CreateError> {
+fn validate(request: &NewProject) -> Result<(PathBuf, String), CreateError> {
     if request.relative.as_os_str().is_empty()
         || request
             .relative
@@ -104,7 +124,49 @@ pub fn create(request: &NewProject) -> Result<Created, CreateError> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    Ok((path, name))
+}
 
+pub fn plan(request: &NewProject) -> Result<Plan, CreateError> {
+    let (path, name) = validate(request)?;
+    let mut plan = Plan {
+        path: path.clone(),
+        folders: missing_parents(&path),
+        ..Plan::default()
+    };
+    plan.folders.push(path.clone());
+    match &request.source {
+        Source::Clone(url) => plan
+            .git
+            .push(format!("clone {}", crate::remote::redact_url(url))),
+        Source::Init => plan.git.push("init".into()),
+        Source::Empty => {}
+    }
+    if let Some(url) = &request.remote {
+        plan.git.push(format!(
+            "remote add origin {}",
+            crate::remote::redact_url(url)
+        ));
+    }
+    plan.files.extend(
+        plan_files(&name, &request.agents)
+            .into_iter()
+            .map(|(file, _)| path.join(file)),
+    );
+    if let Some(memory) = claude_memory_dir(request, &path) {
+        if memory.symlink_metadata().is_ok() {
+            plan.kept.push(memory);
+        } else {
+            plan.folders.extend(missing_parents(&memory));
+            plan.folders.push(memory.clone());
+            plan.files.push(memory.join(MEMORY_INDEX));
+        }
+    }
+    Ok(plan)
+}
+
+pub fn create(request: &NewProject) -> Result<Created, CreateError> {
+    let (path, name) = validate(request)?;
     let created_parents = missing_parents(&path);
     let result = build(request, &path, &name);
     if result.is_err() {
@@ -114,6 +176,67 @@ pub fn create(request: &NewProject) -> Result<Created, CreateError> {
         }
     }
     result
+}
+
+fn claude_memory_dir(request: &NewProject, path: &Path) -> Option<PathBuf> {
+    let home = request.claude_home.as_ref()?;
+    if !request.agents.contains(&Agent::ClaudeCode) {
+        return None;
+    }
+    Some(
+        home.join("projects")
+            .join(claude::slug(&resolved(path)))
+            .join("memory"),
+    )
+}
+
+fn resolved(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return rest.iter().rev().fold(real, |path, part| path.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+fn create_memory(dir: &Path) -> Result<PathBuf, CreateError> {
+    let created_dirs = missing_parents(dir);
+    let index = dir.join(MEMORY_INDEX);
+    let result = std::fs::create_dir_all(dir)
+        .map_err(|source| CreateError::Io {
+            path: dir.to_owned(),
+            source,
+        })
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&index)
+                .and_then(|mut file| {
+                    std::io::Write::write_all(&mut file, MEMORY_TEMPLATE.as_bytes())
+                })
+                .map_err(|source| CreateError::Io {
+                    path: index.clone(),
+                    source,
+                })
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&index);
+        let _ = std::fs::remove_dir(dir);
+        for created in created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(created);
+        }
+    }
+    result.map(|()| index)
 }
 
 fn missing_parents(path: &Path) -> Vec<PathBuf> {
@@ -180,6 +303,13 @@ fn build(request: &NewProject, path: &Path, name: &str) -> Result<Created, Creat
         let mut command = git::command(path);
         command.args(["remote", "add", "origin", url]);
         run(command, "remote add")?;
+    }
+    if let Some(memory) = claude_memory_dir(request, path) {
+        if memory.symlink_metadata().is_ok() {
+            created.kept.push(memory);
+        } else {
+            created.agent_data.push(create_memory(&memory)?);
+        }
     }
     Ok(created)
 }

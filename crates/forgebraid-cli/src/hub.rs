@@ -432,6 +432,12 @@ fn print_memory(report: &memory::MemoryReport) {
                 format!("name {name:?} is used by {}", files.join(", "))
             }
             Problem::NoFrontmatter { file } => format!("{file} has no frontmatter"),
+            Problem::BrokenLink { file, line, target } => {
+                format!("{file} line {line} links to missing {target}")
+            }
+            Problem::PossiblyStalePath { file, line, path } => {
+                format!("{file} line {line} mentions {path}, which does not exist (possibly stale)")
+            }
         };
         println!("  problem: {text}");
     }

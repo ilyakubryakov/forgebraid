@@ -71,6 +71,9 @@ enum Command {
         /// Add this URL as `origin`
         #[arg(long, value_name = "URL")]
         remote: Option<String>,
+        /// Print the folders and files that would be created, without creating anything
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },
@@ -140,6 +143,7 @@ enum GitAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    selfcmd::confirm_start();
     let config = load_config(cli.config.as_deref())?;
     match cli.command {
         Command::List {
@@ -232,6 +236,7 @@ fn main() -> Result<()> {
             clone,
             agents,
             remote,
+            dry_run,
             json,
         } => {
             let root = root
@@ -252,13 +257,36 @@ fn main() -> Result<()> {
                 (None, true) => create::Source::Init,
                 (None, false) => create::Source::Empty,
             };
-            let created = create::create(&create::NewProject {
+            let request = create::NewProject {
                 root,
                 relative: path,
                 source,
                 agents,
                 remote,
-            })?;
+                claude_home: forgebraid_core::hub::AgentHomes::from_env().map(|homes| homes.claude),
+            };
+            if dry_run {
+                let plan = create::plan(&request)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else {
+                    println!("would create {}", plan.path.display());
+                    for step in &plan.git {
+                        println!("git: {step}");
+                    }
+                    for folder in &plan.folders {
+                        println!("folder {}", folder.display());
+                    }
+                    for file in &plan.files {
+                        println!("file   {}", file.display());
+                    }
+                    for kept in &plan.kept {
+                        println!("keep existing {}", kept.display());
+                    }
+                }
+                return Ok(());
+            }
+            let created = create::create(&request)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&created)?);
             } else {
@@ -271,6 +299,9 @@ fn main() -> Result<()> {
                 }
                 for file in &created.kept {
                     println!("kept existing {}", file.display());
+                }
+                for path in &created.agent_data {
+                    println!("agent data {}", path.display());
                 }
             }
         }
