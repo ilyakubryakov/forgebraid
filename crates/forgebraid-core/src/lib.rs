@@ -4,6 +4,7 @@ pub mod create;
 pub mod discovery;
 pub mod git;
 pub mod git_ops;
+pub mod hub;
 mod lossy;
 pub mod moves;
 pub mod references;

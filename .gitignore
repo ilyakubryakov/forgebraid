@@ -6,3 +6,4 @@ result-*
 CLAUDE.local.md
 AGENTS.override.md
 /docs/local/
+.claude/worktrees/

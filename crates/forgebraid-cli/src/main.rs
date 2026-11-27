@@ -1,3 +1,4 @@
+mod hub;
 mod moving;
 mod selfcmd;
 
@@ -91,6 +92,8 @@ enum Command {
         #[command(subcommand)]
         action: GitAction,
     },
+    #[command(flatten)]
+    Hub(hub::HubCommand),
 }
 
 #[derive(Subcommand)]
@@ -271,6 +274,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Hub(command) => hub::run(command, &config)?,
     }
     Ok(())
 }

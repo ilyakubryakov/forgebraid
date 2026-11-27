@@ -174,9 +174,12 @@ pub fn health_check(dir: &Path) -> Result<(), BuildError> {
         if !path.is_file() {
             continue;
         }
-        let mut command = Command::new(&path);
-        command.arg("--version");
-        let output = crate::git::output_with_timeout(command, CHECK_TIMEOUT)
+        let make = || {
+            let mut command = Command::new(&path);
+            command.arg("--version");
+            command
+        };
+        let output = run_retrying(make, CHECK_TIMEOUT)
             .map_err(|error| BuildError::Unhealthy(format!("{binary}: {error}")))?;
         if !output.status.success() {
             return Err(BuildError::Unhealthy(format!(
@@ -233,10 +236,33 @@ pub fn status(install_root: &Path, cargo: &Path) -> Status {
     }
 }
 
+fn run_retrying(
+    make: impl Fn() -> Command,
+    timeout: Duration,
+) -> Result<std::process::Output, crate::git::GitError> {
+    let mut attempts = 0;
+    loop {
+        match crate::git::output_with_timeout(make(), timeout) {
+            // A binary written a moment ago can still be open in a child that another
+            // thread is forking; exec then fails with ETXTBSY until that child execs.
+            Err(crate::git::GitError::Spawn(error))
+                if error.raw_os_error() == Some(libc::ETXTBSY) && attempts < 50 =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn version(program: &Path) -> Option<String> {
-    let mut command = Command::new(program);
-    command.arg("--version");
-    let output = crate::git::output_with_timeout(command, CHECK_TIMEOUT).ok()?;
+    let make = || {
+        let mut command = Command::new(program);
+        command.arg("--version");
+        command
+    };
+    let output = run_retrying(make, CHECK_TIMEOUT).ok()?;
     output
         .status
         .success()
