@@ -19,7 +19,18 @@ const SECRET_SUFFIXES: &[&str] = &[
 const SECRET_PREFIXES: &[&str] = &[".env.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 const SECRET_NAMES: &[&str] = &[".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc"];
 const SECRET_DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".password-store"];
-const DOCUMENT_EXTENSIONS: &[&str] = &["md", "mdc", "txt"];
+const DOCUMENT_EXTENSIONS: &[&str] = &["md", "mdc"];
+const SENSITIVE_WORDS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "credential",
+    "apikey",
+    "api-key",
+    "api_key",
+    "private",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -78,7 +89,31 @@ fn openable(kind: Kind, path: &Path) -> Option<PathBuf> {
     if !allowed(kind, &real) || real.starts_with("/proc") || real.starts_with("/sys") {
         return None;
     }
+    if kind == Kind::Document && !trusted_link_target(path, &real) {
+        return None;
+    }
     Some(real)
+}
+
+// A symlinked instruction file may point anywhere; follow it only to a file with the same
+// name or to a document whose name does not suggest it holds a secret.
+fn trusted_link_target(path: &Path, real: &Path) -> bool {
+    let given = path
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok())
+        .zip(path.file_name())
+        .map(|(parent, name)| parent.join(name));
+    if given.as_deref() == Some(real) {
+        return true;
+    }
+    if path.file_name() == real.file_name() {
+        return true;
+    }
+    let name = real
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    !SENSITIVE_WORDS.iter().any(|word| name.contains(word))
 }
 
 fn refused() -> io::Error {
@@ -335,10 +370,23 @@ mod tests {
         assert!(document_text(&root.join(".ssh/notes.md"), 100).is_none());
         std::fs::write(root.join(".hidden.md"), "x").unwrap();
         assert!(document_text(&root.join(".hidden.md"), 100).is_none());
-        for name in ["AGENTS.md", "rule.mdc", "notes.TXT"] {
+        for name in ["AGENTS.md", "rule.mdc", "notes.MD"] {
             std::fs::write(root.join(name), "fine").unwrap();
             assert_eq!(document_text(&root.join(name), 100).unwrap(), "fine");
         }
+        for target in ["deploy-token.txt", "deploy-token.md", "notes.txt"] {
+            std::fs::write(root.join(target), "s3cret").unwrap();
+            let link = root.join(format!("link-{target}-CLAUDE.md"));
+            std::os::unix::fs::symlink(root.join(target), &link).unwrap();
+            assert!(document_text(&link, 100).is_none(), "{target}");
+        }
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("shared/CLAUDE.md"), "shared rules").unwrap();
+        std::os::unix::fs::symlink(root.join("shared/CLAUDE.md"), root.join("CLAUDE.md")).unwrap();
+        assert_eq!(
+            document_text(&root.join("CLAUDE.md"), 100).unwrap(),
+            "shared rules"
+        );
         std::fs::write(root.join("data.json"), "{}").unwrap();
         assert!(document_text(&root.join("data.json"), 100).is_none());
         assert_eq!(capped_text(&root.join("data.json"), 100).unwrap(), "{}");
@@ -354,7 +402,7 @@ mod tests {
         std::fs::write(&env, "API_TOKEN=s3cret").unwrap();
         let file = File::open(&env).unwrap();
         assert!(verify_opened(Kind::Data, &file).is_err());
-        let notes = root.join("notes.txt");
+        let notes = root.join("notes.md");
         std::fs::write(&notes, "x").unwrap();
         let file = File::open(&notes).unwrap();
         assert!(verify_opened(Kind::Document, &file).is_ok());

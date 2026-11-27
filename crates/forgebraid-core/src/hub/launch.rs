@@ -110,9 +110,13 @@ pub fn session_name(agent: Agent, dir: &Path, mode: &Mode) -> String {
         command_name(agent),
         short_hash(dir.as_os_str().as_bytes(), 3)
     );
-    if let Mode::Resume(id) = mode {
-        suffix.push('-');
-        suffix.push_str(&short_hash(id.as_bytes(), 4));
+    match mode {
+        Mode::Resume(id) => {
+            suffix.push('-');
+            suffix.push_str(&short_hash(id.as_bytes(), 4));
+        }
+        Mode::Continue => suffix.push_str("-continue"),
+        Mode::New => {}
     }
     let base = dir
         .file_name()
@@ -316,6 +320,10 @@ mod tests {
     #[test]
     fn threads_sharing_an_id_prefix_get_different_sessions() {
         let dir = Path::new("/p/app");
+        assert_ne!(
+            session_name(Agent::Codex, dir, &Mode::New),
+            session_name(Agent::Codex, dir, &Mode::Continue)
+        );
         let thread = |id: &str| session_name(Agent::Codex, dir, &Mode::Resume(id.into()));
         assert_ne!(
             thread("019a2b3c-0000-7000-8000-000000000001"),
