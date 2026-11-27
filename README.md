@@ -27,6 +27,10 @@ cargo build --release
 ./target/release/forgebraid
 ```
 
+To put the app in your desktop menu, install the binaries on your `PATH` and copy
+`packaging/linux/forgebraid.desktop` to `~/.local/share/applications/`. The window's app id
+is `forgebraid`, for window manager rules.
+
 Run the checks:
 
 ```sh
