@@ -122,11 +122,9 @@ fn matches_personal(pattern: &str, host: &str, path: &str) -> bool {
     }
     match pattern_owner {
         None => true,
-        Some(owner) => {
-            path.get(..owner.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(owner))
-                && path[owner.len()..].starts_with('/')
-        }
+        Some(owner) => path
+            .strip_prefix(owner)
+            .is_some_and(|rest| rest.starts_with('/')),
     }
 }
 
@@ -165,6 +163,10 @@ mod tests {
         assert_eq!(
             config.ownership(&hosted("GitHub.com", "alice/group/tool")),
             Ownership::Personal
+        );
+        assert_eq!(
+            config.ownership(&hosted("github.com", "Alice/tool")),
+            Ownership::Work
         );
         assert_eq!(
             config.ownership(&hosted("github.com", "alicecorp/tool")),

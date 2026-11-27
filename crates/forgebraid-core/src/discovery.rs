@@ -216,13 +216,21 @@ impl Walker<'_> {
             self.add_project(dir, checkout, None);
             return;
         }
-        if markers(dir, None).is_empty() {
+        let found = markers(dir, None);
+        if found.is_empty() {
             self.visit_children(dir, depth + 1, None);
             return;
         }
+        if found
+            .iter()
+            .any(|marker| matches!(marker, Marker::Build(_)))
+        {
+            self.add_project(dir, None, None);
+            return;
+        }
 
-        // A folder with agent or build files but no git is a project only if no
-        // repository lives below it; otherwise it is a group that shares those files.
+        // A folder with only agent files and no git is a project only if no repository
+        // lives below it; otherwise it is a group that shares those instructions.
         let mut below = Walker {
             root: self.root,
             options: self.options,

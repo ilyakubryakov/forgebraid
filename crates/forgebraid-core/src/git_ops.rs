@@ -18,8 +18,14 @@ pub enum OpError {
     NoSuchRemote(String),
     #[error("HEAD is detached; name the branch to push")]
     Detached,
-    #[error("remote {remote} ({url}) is a work remote; confirm the push explicitly")]
+    #[error("remote {remote} pushes to work remote {url}; confirm the push explicitly")]
     WorkRemoteNeedsConfirmation { remote: String, url: String },
+    #[error("{project} is not the root of a git checkout (git would act on {toplevel})")]
+    NotCheckoutRoot { project: PathBuf, toplevel: String },
+    #[error("no paths given")]
+    NoPaths,
+    #[error("invalid branch name {0:?}")]
+    InvalidBranch(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +35,14 @@ pub enum DiffScope {
 }
 
 pub fn diff(dir: &Path, scope: DiffScope) -> Result<String, OpError> {
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
+    ensure_checkout_root(dir)?;
+    let mut args = vec![
+        "--no-optional-locks",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
     if scope == DiffScope::Staged {
         args.push("--cached");
     }
@@ -37,15 +50,37 @@ pub fn diff(dir: &Path, scope: DiffScope) -> Result<String, OpError> {
 }
 
 pub fn stage(dir: &Path, paths: &[PathBuf]) -> Result<(), OpError> {
-    run(dir, &["add", "--"], paths, None)?;
+    ensure_paths(paths)?;
+    ensure_checkout_root(dir)?;
+    run(dir, &["--literal-pathspecs", "add", "--"], paths, None)?;
     Ok(())
 }
 
 pub fn unstage(dir: &Path, paths: &[PathBuf]) -> Result<(), OpError> {
+    ensure_paths(paths)?;
+    ensure_checkout_root(dir)?;
     if git::status(dir)?.head.is_none() {
-        run(dir, &["rm", "--cached", "-q", "-r", "--"], paths, None)?;
+        run(
+            dir,
+            &[
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-f",
+                "-q",
+                "-r",
+                "--",
+            ],
+            paths,
+            None,
+        )?;
     } else {
-        run(dir, &["reset", "-q", "--"], paths, None)?;
+        run(
+            dir,
+            &["--literal-pathspecs", "reset", "-q", "--"],
+            paths,
+            None,
+        )?;
     }
     Ok(())
 }
@@ -54,7 +89,15 @@ pub fn commit(dir: &Path, message: &str) -> Result<String, OpError> {
     if message.trim().is_empty() {
         return Err(OpError::EmptyMessage);
     }
-    if git::status(dir)?.changes.staged == 0 {
+    ensure_checkout_root(dir)?;
+    let merging = run(
+        dir,
+        &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+        &[],
+        None,
+    )
+    .is_ok();
+    if !merging && git::status(dir)?.changes.staged == 0 {
         return Err(OpError::NothingStaged);
     }
     run(dir, &["commit", "-q", "-F", "-"], &[], Some(message))?;
@@ -64,6 +107,7 @@ pub fn commit(dir: &Path, message: &str) -> Result<String, OpError> {
 }
 
 pub fn fetch(dir: &Path, remote: Option<&str>) -> Result<(), OpError> {
+    ensure_checkout_root(dir)?;
     match remote {
         Some(remote) => run(dir, &["fetch", "--quiet", "--", remote], &[], None)?,
         None => run(dir, &["fetch", "--quiet", "--all"], &[], None)?,
@@ -72,7 +116,13 @@ pub fn fetch(dir: &Path, remote: Option<&str>) -> Result<(), OpError> {
 }
 
 pub fn pull_ff_only(dir: &Path) -> Result<(), OpError> {
-    run(dir, &["pull", "--quiet", "--ff-only"], &[], None)?;
+    ensure_checkout_root(dir)?;
+    run(
+        dir,
+        &["pull", "--quiet", "--ff-only", "--no-recurse-submodules"],
+        &[],
+        None,
+    )?;
     Ok(())
 }
 
@@ -85,21 +135,53 @@ pub struct PushRequest<'a> {
 }
 
 pub fn push(dir: &Path, config: &Config, request: &PushRequest) -> Result<(), OpError> {
+    ensure_checkout_root(dir)?;
     let remote = git::remotes(dir)?
         .into_iter()
         .find(|remote| remote.name == request.remote)
         .ok_or_else(|| OpError::NoSuchRemote(request.remote.to_owned()))?;
-    if config.ownership(&remote.location) == Ownership::Work && !request.confirm_work {
+    let destinations: Vec<(&crate::remote::RemoteLocation, &String)> =
+        if remote.push_locations.is_empty() {
+            vec![(&remote.location, &remote.url)]
+        } else {
+            remote
+                .push_locations
+                .iter()
+                .zip(&remote.push_urls)
+                .collect()
+        };
+    if !request.confirm_work
+        && let Some((_, url)) = destinations
+            .iter()
+            .find(|(location, _)| config.ownership(location) == Ownership::Work)
+    {
         return Err(OpError::WorkRemoteNeedsConfirmation {
-            remote: remote.name,
-            url: remote.url,
+            remote: remote.name.clone(),
+            url: (*url).clone(),
         });
     }
     let branch = match request.branch {
         Some(branch) => branch.to_owned(),
         None => git::status(dir)?.branch.ok_or(OpError::Detached)?,
     };
-    let mut args = vec!["push", "--quiet"];
+    if branch.contains(['*', '?', '[', ':', '^', '~', ' ', '\\'])
+        || run(dir, &["check-ref-format", "--branch", &branch], &[], None).is_err()
+        || run(
+            dir,
+            &[
+                "rev-parse",
+                "-q",
+                "--verify",
+                &format!("refs/heads/{branch}"),
+            ],
+            &[],
+            None,
+        )
+        .is_err()
+    {
+        return Err(OpError::InvalidBranch(branch));
+    }
+    let mut args = vec!["push", "--quiet", "--no-recurse-submodules"];
     if request.set_upstream {
         args.push("--set-upstream");
     }
@@ -107,6 +189,28 @@ pub fn push(dir: &Path, config: &Config, request: &PushRequest) -> Result<(), Op
     args.extend(["--", request.remote, refspec.as_str()]);
     run(dir, &args, &[], None)?;
     Ok(())
+}
+
+fn ensure_paths(paths: &[PathBuf]) -> Result<(), OpError> {
+    if paths.is_empty() {
+        Err(OpError::NoPaths)
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_checkout_root(dir: &Path) -> Result<(), OpError> {
+    let toplevel = run(dir, &["rev-parse", "--show-toplevel"], &[], None)?;
+    let toplevel = toplevel.trim_end_matches('\n');
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if canonical(Path::new(toplevel)) == canonical(dir) {
+        Ok(())
+    } else {
+        Err(OpError::NotCheckoutRoot {
+            project: dir.to_owned(),
+            toplevel: toplevel.to_owned(),
+        })
+    }
 }
 
 fn run(

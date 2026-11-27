@@ -394,7 +394,7 @@ fn broken_gitdir_file_reports_errors() {
 
     let catalogue = catalogue(root.path());
     let state = find(&catalogue, "orphan").git.as_ref().unwrap();
-    assert_eq!(state.checkout, CheckoutKind::Worktree);
+    assert_eq!(state.checkout, CheckoutKind::Gitfile);
     assert!(state.status.is_none());
     assert!(!state.errors.is_empty());
 }

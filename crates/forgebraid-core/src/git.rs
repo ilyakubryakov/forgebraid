@@ -97,15 +97,23 @@ pub fn checkout_kind(dir: &Path) -> Option<CheckoutKind> {
     if metadata.is_dir() {
         return Some(CheckoutKind::Repository);
     }
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return Some(CheckoutKind::Gitfile);
+    }
     let text = std::fs::read_to_string(&dot_git).unwrap_or_default();
-    let target = text
+    let Some(target) = text
         .lines()
         .find_map(|line| line.strip_prefix("gitdir:"))
-        .map(|target| target.trim().replace('\\', "/"))
-        .unwrap_or_default();
-    Some(if target.contains("/worktrees/") {
+        .map(|target| dir.join(target.trim()))
+    else {
+        return Some(CheckoutKind::Gitfile);
+    };
+    Some(if target.join("commondir").is_file() {
         CheckoutKind::Worktree
-    } else if target.contains("/modules/") {
+    } else if target
+        .components()
+        .any(|component| component.as_os_str() == "modules")
+    {
         CheckoutKind::Submodule
     } else {
         CheckoutKind::Gitfile
@@ -176,23 +184,7 @@ fn urls(dir: &Path, name: &str, push: bool) -> Result<Vec<String>, GitError> {
     Ok(run(dir, &args, &[0])?.lines().map(str::to_owned).collect())
 }
 
-pub fn redact_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
-    };
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(authority_end);
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return url.to_owned();
-    };
-    let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
-    let userinfo = match userinfo.split_once(':') {
-        Some((user, _)) if !is_http => format!("{user}:***"),
-        _ if is_http => "***".to_owned(),
-        _ => userinfo.to_owned(),
-    };
-    format!("{scheme}://{userinfo}@{host}{path}")
-}
+pub use crate::remote::redact_url;
 
 const REPOSITORY_ENV: &[&str] = &[
     "GIT_DIR",

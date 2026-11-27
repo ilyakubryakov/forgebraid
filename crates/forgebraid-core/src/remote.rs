@@ -58,7 +58,7 @@ impl RemoteLocation {
             };
         }
         if let Some((authority, path)) = url.split_once(':')
-            && authority.len() > 1
+            && !(cfg!(windows) && authority.len() == 1)
             && !authority.contains('/')
         {
             return hosted(host_of(authority), path).unwrap_or_else(|| unknown(url));
@@ -111,7 +111,44 @@ fn hosted(host: &str, path: &str) -> Option<RemoteLocation> {
 }
 
 fn unknown(url: &str) -> RemoteLocation {
-    RemoteLocation::Unknown { url: url.into() }
+    RemoteLocation::Unknown {
+        url: redact_url(url),
+    }
+}
+
+pub fn redact_url(url: &str) -> String {
+    let mut result = String::with_capacity(url.len());
+    let mut rest = url;
+    while let Some(index) = rest.find("://") {
+        let (head, tail) = rest.split_at(index + 3);
+        result.push_str(head);
+        let scheme = head[..index]
+            .rsplit(|character: char| !character.is_ascii_alphanumeric() && character != '+')
+            .next()
+            .unwrap_or_default();
+        let authority_end = tail.find(['/', '?', '#', ' ']).unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        match authority.rsplit_once('@') {
+            Some((userinfo, host)) => {
+                let is_http =
+                    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+                match userinfo.split_once(':') {
+                    _ if is_http => result.push_str("***"),
+                    Some((user, _)) => {
+                        result.push_str(user);
+                        result.push_str(":***");
+                    }
+                    None => result.push_str(userinfo),
+                }
+                result.push('@');
+                result.push_str(host);
+            }
+            None => result.push_str(authority),
+        }
+        rest = &tail[authority_end..];
+    }
+    result.push_str(rest);
+    result
 }
 
 #[cfg(test)]

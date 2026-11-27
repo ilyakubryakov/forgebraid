@@ -1,0 +1,1028 @@
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::git::{self, CheckoutKind};
+use crate::references::{self, Form, Kind, Reference, normalize};
+
+pub const PLAN_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub version: u32,
+    pub id: String,
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub steps: Vec<Step>,
+    pub manual: Vec<Manual>,
+    pub blockers: Vec<String>,
+    pub git_before: Vec<GitSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Step {
+    MoveDirectory {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    EditFile {
+        file: PathBuf,
+        file_after: PathBuf,
+        before: String,
+        after: String,
+        edits: Vec<Edit>,
+    },
+    RepairWorktrees {
+        repository: PathBuf,
+        repository_before: PathBuf,
+        worktrees: Vec<PathBuf>,
+        worktrees_before: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edit {
+    pub line: usize,
+    pub column: usize,
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manual {
+    pub file: PathBuf,
+    pub line: usize,
+    pub reason: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSnapshot {
+    pub path: PathBuf,
+    pub path_after: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub staged: u32,
+    pub unstaged: u32,
+    pub untracked: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanRequest {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub search_roots: Vec<PathBuf>,
+    pub projects_root: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MoveError {
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("path is not valid UTF-8: {0}")]
+    NotUtf8(PathBuf),
+    #[error("plan version {0} is not supported")]
+    Version(u32),
+    #[error("the plan has blockers:\n{}", .0.join("\n"))]
+    Blocked(Vec<String>),
+    #[error("{0} changed since the plan was made; make a new plan")]
+    Changed(PathBuf),
+    #[error("edit does not match {file}:{line}:{column}")]
+    EditMismatch {
+        file: PathBuf,
+        line: usize,
+        column: usize,
+    },
+    #[error(transparent)]
+    Git(#[from] git::GitError),
+    #[error("journal {0}: {1}")]
+    Journal(PathBuf, String),
+    #[error("rollback stopped: {0} was edited after the move; restore it by hand from {1}")]
+    NewerEdit(PathBuf, PathBuf),
+    #[error("apply failed: {error}; rollback: {rollback}")]
+    Failed { error: String, rollback: String },
+}
+
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> MoveError + '_ {
+    move |source| MoveError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
+    let from = std::fs::canonicalize(&request.from).map_err(io(&request.from))?;
+    let to = absolute(&request.to)?;
+    for path in [&from, &to] {
+        if path.to_str().is_none() {
+            return Err(MoveError::NotUtf8(path.clone()));
+        }
+    }
+
+    let mut blockers = Vec::new();
+    if to.exists() {
+        blockers.push(format!("destination {} already exists", to.display()));
+    }
+    if to.starts_with(&from) {
+        blockers.push("destination is inside the folder being moved".into());
+    }
+    if request.projects_root.as_deref().map(normalize).as_deref() == Some(from.as_path()) {
+        blockers.push("cannot move the projects root itself".into());
+    }
+    if !same_filesystem(&from, &to) {
+        blockers.push(
+            "destination is on another filesystem; copy-verified moves are not supported yet"
+                .into(),
+        );
+    }
+    if git::checkout_kind(&from) == Some(CheckoutKind::Submodule) {
+        blockers.push(
+            "moving a submodule on its own is not supported; use `git mv` in the superproject"
+                .into(),
+        );
+    }
+    for process in processes_inside(&from) {
+        blockers.push(format!(
+            "process {} ({}) works inside {}; close it first",
+            process.pid,
+            process.command,
+            process.cwd.display()
+        ));
+    }
+
+    let checkouts = checkouts_inside(&from);
+    let mut git_before = Vec::new();
+    let mut steps = vec![Step::MoveDirectory {
+        from: from.clone(),
+        to: to.clone(),
+    }];
+    let mut repairs = Vec::new();
+    for (path, kind) in &checkouts {
+        if let Ok(status) = git::status(path) {
+            git_before.push(GitSnapshot {
+                path: path.clone(),
+                path_after: map_path(path, &from, &to),
+                head: status.head,
+                branch: status.branch,
+                staged: status.changes.staged,
+                unstaged: status.changes.unstaged,
+                untracked: status.changes.untracked,
+            });
+        }
+        match kind {
+            CheckoutKind::Repository => {
+                let worktrees = linked_worktrees(path)?;
+                if !worktrees.is_empty() {
+                    repairs.push(Step::RepairWorktrees {
+                        repository: map_path(path, &from, &to),
+                        repository_before: path.clone(),
+                        worktrees: worktrees
+                            .iter()
+                            .map(|worktree| map_path(worktree, &from, &to))
+                            .collect(),
+                        worktrees_before: worktrees,
+                    });
+                }
+            }
+            CheckoutKind::Worktree => repairs.push(Step::RepairWorktrees {
+                repository: map_path(path, &from, &to),
+                repository_before: path.clone(),
+                worktrees: Vec::new(),
+                worktrees_before: Vec::new(),
+            }),
+            CheckoutKind::Submodule | CheckoutKind::Gitfile => {}
+        }
+    }
+
+    let report = references::find(&references::Search {
+        target: from.clone(),
+        roots: request.search_roots.clone(),
+        projects_root: request.projects_root.clone(),
+        home: request.home.clone(),
+        include_inside: true,
+    });
+    let mut manual = Vec::new();
+    for path in &report.unreadable {
+        manual.push(Manual {
+            file: path.clone(),
+            line: 0,
+            reason: "could not be read; check it by hand".into(),
+            excerpt: String::new(),
+        });
+    }
+    let mut by_file: Vec<(PathBuf, Vec<Reference>)> = Vec::new();
+    for reference in report.references {
+        match by_file.last_mut() {
+            Some((file, list)) if *file == reference.file => list.push(reference),
+            _ => by_file.push((reference.file.clone(), vec![reference])),
+        }
+    }
+    let context = Context {
+        from: &from,
+        to: &to,
+        projects_root: request.projects_root.as_deref().map(normalize),
+        home: request.home.as_deref(),
+    };
+    for (file, list) in by_file {
+        if let Some(step) = plan_file(&file, &list, &context, &mut manual)? {
+            steps.push(step);
+        }
+    }
+    steps.extend(repairs);
+
+    Ok(Plan {
+        version: PLAN_VERSION,
+        id: plan_id(),
+        from,
+        to,
+        steps,
+        manual,
+        blockers,
+        git_before,
+    })
+}
+
+struct Context<'a> {
+    from: &'a Path,
+    to: &'a Path,
+    projects_root: Option<PathBuf>,
+    home: Option<&'a Path>,
+}
+
+fn plan_file(
+    file: &Path,
+    list: &[Reference],
+    context: &Context,
+    manual: &mut Vec<Manual>,
+) -> Result<Option<Step>, MoveError> {
+    let note = |reference: &Reference, reason: &str| Manual {
+        file: reference.file.clone(),
+        line: reference.line,
+        reason: reason.into(),
+        excerpt: reference.excerpt.clone(),
+    };
+    let bytes = std::fs::read(file).map_err(io(file))?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        manual.extend(
+            list.iter()
+                .map(|reference| note(reference, "file is not UTF-8")),
+        );
+        return Ok(None);
+    };
+    let file_after = map_path(file, context.from, context.to);
+    let mut edits = Vec::new();
+    for reference in list {
+        if reference.kind == Kind::History {
+            manual.push(note(reference, "history is never edited"));
+            continue;
+        }
+        match rewrite(reference, &file_after, text, context) {
+            Ok(Some(new)) => edits.push(Edit {
+                line: reference.line,
+                column: reference.column,
+                old: reference.matched.clone(),
+                new,
+            }),
+            Ok(None) => {}
+            Err(reason) => manual.push(note(reference, reason)),
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let after = apply_edits(text, &edits).ok_or_else(|| MoveError::EditMismatch {
+        file: file.to_owned(),
+        line: edits[0].line,
+        column: edits[0].column,
+    })?;
+    Ok(Some(Step::EditFile {
+        file: file.to_owned(),
+        file_after,
+        before: digest(&bytes),
+        after: digest(after.as_bytes()),
+        edits,
+    }))
+}
+
+fn rewrite(
+    reference: &Reference,
+    file_after: &Path,
+    text: &str,
+    context: &Context,
+) -> Result<Option<String>, &'static str> {
+    let resolved_after = map_path(&reference.resolves_to, context.from, context.to);
+    let new = match reference.form {
+        Form::Absolute => resolved_after.to_string_lossy().into_owned(),
+        Form::Home => match context
+            .home
+            .and_then(|home| resolved_after.strip_prefix(home).ok())
+        {
+            Some(rest) => format!("~/{}", rest.to_string_lossy()),
+            None => resolved_after.to_string_lossy().into_owned(),
+        },
+        Form::Relative => {
+            let base = file_after.parent().unwrap_or(Path::new("/"));
+            let relative = relative_path(base, &resolved_after);
+            let relative = relative.to_string_lossy();
+            if reference.matched.starts_with("./") && !relative.starts_with("../") {
+                format!("./{relative}")
+            } else {
+                relative.into_owned()
+            }
+        }
+        Form::RootRelative => {
+            let line = text.lines().nth(reference.line - 1).unwrap_or_default();
+            let before: String = line.chars().take(reference.column - 1).collect();
+            if before.ends_with('#') {
+                return Err("looks like a tag, not a path");
+            }
+            match context
+                .projects_root
+                .as_deref()
+                .and_then(|root| resolved_after.strip_prefix(root).ok())
+            {
+                Some(rest) => rest.to_string_lossy().into_owned(),
+                None => return Err("new location is outside the projects root"),
+            }
+        }
+    };
+    let new = keep_trailing_slash(&reference.matched, new);
+    Ok((new != reference.matched).then_some(new))
+}
+
+fn keep_trailing_slash(old: &str, new: String) -> String {
+    if old.ends_with('/') && !new.ends_with('/') {
+        format!("{new}/")
+    } else {
+        new
+    }
+}
+
+pub fn apply_edits(text: &str, edits: &[Edit]) -> Option<String> {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    let mut ordered: Vec<&Edit> = edits.iter().collect();
+    ordered.sort_by_key(|edit| std::cmp::Reverse((edit.line, edit.column)));
+    for edit in ordered {
+        let line = lines.get_mut(edit.line.checked_sub(1)?)?;
+        let start = line
+            .char_indices()
+            .nth(edit.column.checked_sub(1)?)
+            .map(|(index, _)| index)?;
+        if !line[start..].starts_with(&edit.old) {
+            return None;
+        }
+        line.replace_range(start..start + edit.old.len(), &edit.new);
+    }
+    Some(lines.concat())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Applied,
+    RolledBack,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LogEntry {
+    step: usize,
+    status: Status,
+    #[serde(default)]
+    created_dirs: Vec<PathBuf>,
+}
+
+pub struct Journal {
+    pub dir: PathBuf,
+}
+
+impl Journal {
+    pub fn for_plan(journal_root: &Path, plan: &Plan) -> Self {
+        Self {
+            dir: journal_root.join(&plan.id),
+        }
+    }
+
+    fn backup(&self, step: usize) -> PathBuf {
+        self.dir.join("backups").join(step.to_string())
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.dir.join("log.jsonl")
+    }
+
+    fn append(&self, entry: &LogEntry) -> Result<(), MoveError> {
+        use std::io::Write;
+        let path = self.log_path();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(io(&path))?;
+        let line = serde_json::to_string(entry)
+            .map_err(|error| MoveError::Journal(path.clone(), error.to_string()))?;
+        writeln!(file, "{line}").map_err(io(&path))?;
+        file.sync_all().map_err(io(&path))
+    }
+
+    fn entries(&self) -> Result<Vec<LogEntry>, MoveError> {
+        let path = self.log_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(io(&path)(error)),
+        };
+        text.lines()
+            .map(|line| {
+                serde_json::from_str(line)
+                    .map_err(|error| MoveError::Journal(path.clone(), error.to_string()))
+            })
+            .collect()
+    }
+
+    pub fn plan(&self) -> Result<Plan, MoveError> {
+        read_plan(&self.dir.join("plan.json"))
+    }
+}
+
+pub fn write_plan(plan: &Plan, path: &Path) -> Result<(), MoveError> {
+    let text = serde_json::to_string_pretty(plan)
+        .map_err(|error| MoveError::Journal(path.to_owned(), error.to_string()))?;
+    write_atomic(path, text.as_bytes(), None)
+}
+
+pub fn read_plan(path: &Path) -> Result<Plan, MoveError> {
+    let text = std::fs::read_to_string(path).map_err(io(path))?;
+    let plan: Plan = serde_json::from_str(&text)
+        .map_err(|error| MoveError::Journal(path.to_owned(), error.to_string()))?;
+    if plan.version != PLAN_VERSION {
+        return Err(MoveError::Version(plan.version));
+    }
+    Ok(plan)
+}
+
+pub fn apply(plan: &Plan, journal_root: &Path) -> Result<Journal, MoveError> {
+    if plan.version != PLAN_VERSION {
+        return Err(MoveError::Version(plan.version));
+    }
+    let mut blockers = plan.blockers.clone();
+    if plan.to.exists() {
+        blockers.push(format!("destination {} already exists", plan.to.display()));
+    }
+    if !plan.from.is_dir() {
+        blockers.push(format!("{} no longer exists", plan.from.display()));
+    }
+    for process in processes_inside(&plan.from) {
+        blockers.push(format!(
+            "process {} ({}) works inside {}",
+            process.pid,
+            process.command,
+            process.cwd.display()
+        ));
+    }
+    blockers.dedup();
+    if !blockers.is_empty() {
+        return Err(MoveError::Blocked(blockers));
+    }
+    for step in &plan.steps {
+        if let Step::EditFile { file, before, .. } = step {
+            let bytes = std::fs::read(file).map_err(io(file))?;
+            if digest(&bytes) != *before {
+                return Err(MoveError::Changed(file.clone()));
+            }
+        }
+    }
+
+    let journal = Journal::for_plan(journal_root, plan);
+    std::fs::create_dir_all(journal.dir.join("backups")).map_err(io(&journal.dir))?;
+    write_plan(plan, &journal.dir.join("plan.json"))?;
+    for (index, step) in plan.steps.iter().enumerate() {
+        if let Step::EditFile { file, .. } = step {
+            let backup = journal.backup(index);
+            std::fs::copy(file, &backup).map_err(io(&backup))?;
+        }
+    }
+
+    for (index, step) in plan.steps.iter().enumerate() {
+        match run_step(step) {
+            Ok(created_dirs) => journal.append(&LogEntry {
+                step: index,
+                status: Status::Applied,
+                created_dirs,
+            })?,
+            Err(error) => {
+                let rollback = match rollback(&journal) {
+                    Ok(()) => "done".to_owned(),
+                    Err(rollback_error) => rollback_error.to_string(),
+                };
+                return Err(MoveError::Failed {
+                    error: error.to_string(),
+                    rollback,
+                });
+            }
+        }
+    }
+    Ok(journal)
+}
+
+fn run_step(step: &Step) -> Result<Vec<PathBuf>, MoveError> {
+    match step {
+        Step::MoveDirectory { from, to } => {
+            let mut created = Vec::new();
+            let mut missing = Vec::new();
+            let mut parent = to.parent();
+            while let Some(dir) = parent {
+                if dir.exists() {
+                    break;
+                }
+                missing.push(dir.to_owned());
+                parent = dir.parent();
+            }
+            for dir in missing.into_iter().rev() {
+                std::fs::create_dir(&dir).map_err(io(&dir))?;
+                created.push(dir);
+            }
+            if let Err(error) = std::fs::rename(from, to) {
+                for dir in created.iter().rev() {
+                    let _ = std::fs::remove_dir(dir);
+                }
+                return Err(io(from)(error));
+            }
+            Ok(created)
+        }
+        Step::EditFile {
+            file_after,
+            before,
+            after,
+            edits,
+            ..
+        } => {
+            let bytes = std::fs::read(file_after).map_err(io(file_after))?;
+            if digest(&bytes) != *before {
+                return Err(MoveError::Changed(file_after.clone()));
+            }
+            let text =
+                std::str::from_utf8(&bytes).map_err(|_| MoveError::NotUtf8(file_after.clone()))?;
+            let new = apply_edits(text, edits).ok_or_else(|| MoveError::EditMismatch {
+                file: file_after.clone(),
+                line: edits[0].line,
+                column: edits[0].column,
+            })?;
+            if digest(new.as_bytes()) != *after {
+                return Err(MoveError::Changed(file_after.clone()));
+            }
+            write_atomic(file_after, new.as_bytes(), Some(file_after))?;
+            Ok(Vec::new())
+        }
+        Step::RepairWorktrees {
+            repository,
+            worktrees,
+            ..
+        } => {
+            repair(repository, worktrees)?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
+    let plan = journal.plan()?;
+    let entries = journal.entries()?;
+    let mut applied: Vec<&LogEntry> = Vec::new();
+    for entry in &entries {
+        match entry.status {
+            Status::Applied => applied.push(entry),
+            Status::RolledBack => applied.retain(|done| done.step != entry.step),
+        }
+    }
+    let repairs_needed = applied
+        .iter()
+        .any(|entry| matches!(plan.steps[entry.step], Step::MoveDirectory { .. }));
+    for entry in applied.into_iter().rev() {
+        match &plan.steps[entry.step] {
+            Step::EditFile {
+                file_after, after, ..
+            } => {
+                let backup = journal.backup(entry.step);
+                let current = std::fs::read(file_after).map_err(io(file_after))?;
+                if digest(&current) != *after {
+                    return Err(MoveError::NewerEdit(file_after.clone(), backup));
+                }
+                let original = std::fs::read(&backup).map_err(io(&backup))?;
+                write_atomic(file_after, &original, Some(file_after))?;
+            }
+            Step::MoveDirectory { from, to } => {
+                if from.exists() {
+                    return Err(MoveError::Journal(
+                        journal.dir.clone(),
+                        format!("{} exists again; cannot move back", from.display()),
+                    ));
+                }
+                std::fs::rename(to, from).map_err(io(to))?;
+                for dir in entry.created_dirs.iter().rev() {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
+            Step::RepairWorktrees { .. } => {}
+        }
+        journal.append(&LogEntry {
+            step: entry.step,
+            status: Status::RolledBack,
+            created_dirs: Vec::new(),
+        })?;
+    }
+    if repairs_needed {
+        for step in &plan.steps {
+            if let Step::RepairWorktrees {
+                repository_before,
+                worktrees_before,
+                ..
+            } = step
+            {
+                repair(repository_before, worktrees_before)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Verification {
+    pub problems: Vec<String>,
+    pub remaining_references: Vec<Reference>,
+}
+
+impl Verification {
+    pub fn is_ok(&self) -> bool {
+        self.problems.is_empty() && self.remaining_references.is_empty()
+    }
+}
+
+pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
+    let mut result = Verification::default();
+    if !plan.to.is_dir() {
+        result
+            .problems
+            .push(format!("{} does not exist", plan.to.display()));
+    }
+    if plan.from.exists() {
+        result
+            .problems
+            .push(format!("{} still exists", plan.from.display()));
+    }
+    for snapshot in &plan.git_before {
+        match git::status(&snapshot.path_after) {
+            Ok(status) => {
+                let now = (
+                    status.head,
+                    status.branch,
+                    status.changes.staged,
+                    status.changes.unstaged,
+                    status.changes.untracked,
+                );
+                let before = (
+                    snapshot.head.clone(),
+                    snapshot.branch.clone(),
+                    snapshot.staged,
+                    snapshot.unstaged,
+                    snapshot.untracked,
+                );
+                if now != before {
+                    result.problems.push(format!(
+                        "git state of {} differs from before the move",
+                        snapshot.path_after.display()
+                    ));
+                }
+            }
+            Err(error) => result.problems.push(format!(
+                "git cannot read {}: {error}",
+                snapshot.path_after.display()
+            )),
+        }
+    }
+    for step in &plan.steps {
+        if let Step::RepairWorktrees { worktrees, .. } = step {
+            for worktree in worktrees {
+                if let Err(error) = git::status(worktree) {
+                    result.problems.push(format!(
+                        "worktree {} is broken: {error}",
+                        worktree.display()
+                    ));
+                }
+            }
+        }
+    }
+    let manual: Vec<(&Path, usize)> = plan
+        .manual
+        .iter()
+        .map(|item| (item.file.as_path(), item.line))
+        .collect();
+    let report = references::find(&references::Search {
+        target: plan.from.clone(),
+        roots: request.search_roots.clone(),
+        projects_root: request.projects_root.clone(),
+        home: request.home.clone(),
+        include_inside: true,
+    });
+    result.remaining_references = report
+        .references
+        .into_iter()
+        .filter(|reference| reference.kind != Kind::History)
+        .filter(|reference| {
+            let original = map_path_back(&reference.file, &plan.from, &plan.to);
+            !manual.contains(&(original.as_path(), reference.line))
+                && !manual.contains(&(reference.file.as_path(), reference.line))
+        })
+        .collect();
+    result
+}
+
+fn repair(repository: &Path, worktrees: &[PathBuf]) -> Result<(), MoveError> {
+    let mut command = git::command(repository);
+    command.args(["worktree", "repair"]);
+    command.args(worktrees);
+    let output = command.output().map_err(git::GitError::Spawn)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(git::GitError::Failed {
+            args: "worktree repair".into(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }
+        .into())
+    }
+}
+
+fn linked_worktrees(repository: &Path) -> Result<Vec<PathBuf>, MoveError> {
+    let output = git::command(repository)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+        .map_err(git::GitError::Spawn)?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let main = normalize(repository);
+    Ok(text
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .filter(|path| normalize(path) != main)
+        .collect())
+}
+
+fn checkouts_inside(dir: &Path) -> Vec<(PathBuf, CheckoutKind)> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_owned()];
+    while let Some(current) = stack.pop() {
+        if let Some(kind) = git::checkout_kind(&current) {
+            found.push((current.clone(), kind));
+        }
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if matches!(name.to_str(), Some(".git" | "node_modules" | "target")) {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+struct Process {
+    pid: u32,
+    command: String,
+    cwd: PathBuf,
+}
+
+fn processes_inside(dir: &Path) -> Vec<Process> {
+    let own = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        let Ok(cwd) = std::fs::read_link(entry.path().join("cwd")) else {
+            continue;
+        };
+        if cwd.starts_with(dir) {
+            let command = std::fs::read(entry.path().join("cmdline"))
+                .map(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .split('\0')
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            found.push(Process { pid, command, cwd });
+        }
+    }
+    found.sort_by_key(|process| process.pid);
+    found
+}
+
+fn same_filesystem(from: &Path, to: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mut existing = to;
+    while !existing.exists() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => return false,
+        }
+    }
+    match (std::fs::metadata(from), std::fs::metadata(existing)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, MoveError> {
+    let joined = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir().map_err(io(path))?.join(path)
+    };
+    let mut existing = normalize(&joined);
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name.to_owned());
+                existing = parent.to_owned();
+            }
+            _ => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for name in rest.into_iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+pub fn map_path(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    match path.strip_prefix(from) {
+        Ok(rest) if rest.as_os_str().is_empty() => to.to_owned(),
+        Ok(rest) => to.join(rest),
+        Err(_) => path.to_owned(),
+    }
+}
+
+fn map_path_back(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    map_path(path, to, from)
+}
+
+pub fn relative_path(base: &Path, target: &Path) -> PathBuf {
+    let base: Vec<Component> = base.components().collect();
+    let target: Vec<Component> = target.components().collect();
+    let common = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
+    let mut result = PathBuf::new();
+    for _ in common..base.len() {
+        result.push("..");
+    }
+    for component in &target[common..] {
+        result.push(component);
+    }
+    if result.as_os_str().is_empty() {
+        result.push(".");
+    }
+    result
+}
+
+fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    keep_permissions_of: Option<&Path>,
+) -> Result<(), MoveError> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = parent.join(format!(".{name}.fbraid-{}", std::process::id()));
+    let permissions = keep_permissions_of
+        .and_then(|source| std::fs::metadata(source).ok())
+        .map(|metadata| metadata.permissions());
+    let result = (|| {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if let Some(permissions) = permissions {
+            std::fs::set_permissions(&temporary, permissions)?;
+        }
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(io(path))
+}
+
+fn plan_id() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "{}-{:09}-{}",
+        now.as_secs(),
+        now.subsec_nanos(),
+        std::process::id()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_paths() {
+        assert_eq!(
+            relative_path(Path::new("/a/b/c"), Path::new("/a/x/y")),
+            Path::new("../../x/y")
+        );
+        assert_eq!(
+            relative_path(Path::new("/a"), Path::new("/a/b")),
+            Path::new("b")
+        );
+        assert_eq!(
+            relative_path(Path::new("/a"), Path::new("/a")),
+            Path::new(".")
+        );
+    }
+
+    #[test]
+    fn edits_apply_right_to_left_on_unicode_lines() {
+        let text = "ключ /old/a и /old/b\nnext /old\r\n";
+        let edits = [
+            Edit {
+                line: 1,
+                column: 6,
+                old: "/old/a".into(),
+                new: "/new/longer/a".into(),
+            },
+            Edit {
+                line: 1,
+                column: 15,
+                old: "/old/b".into(),
+                new: "/n/b".into(),
+            },
+            Edit {
+                line: 2,
+                column: 6,
+                old: "/old".into(),
+                new: "/new".into(),
+            },
+        ];
+        assert_eq!(
+            apply_edits(text, &edits).unwrap(),
+            "ключ /new/longer/a и /n/b\nnext /new\r\n"
+        );
+        let wrong = [Edit {
+            line: 1,
+            column: 1,
+            old: "/old".into(),
+            new: "/new".into(),
+        }];
+        assert!(apply_edits(text, &wrong).is_none());
+    }
+
+    #[test]
+    fn map_path_keeps_outside_paths() {
+        let from = Path::new("/r/a");
+        let to = Path::new("/r/b");
+        assert_eq!(map_path(Path::new("/r/a/x"), from, to), Path::new("/r/b/x"));
+        assert_eq!(map_path(Path::new("/r/a"), from, to), Path::new("/r/b"));
+        assert_eq!(map_path(Path::new("/r/ab"), from, to), Path::new("/r/ab"));
+    }
+}
