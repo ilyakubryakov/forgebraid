@@ -22,6 +22,8 @@ pub enum OpError {
     WorkRemoteNeedsConfirmation { remote: String, url: String },
     #[error("{project} is not the root of a git checkout (git would act on {toplevel})")]
     NotCheckoutRoot { project: PathBuf, toplevel: String },
+    #[error("the push destinations changed after they were confirmed; confirm again")]
+    DestinationsChanged,
     #[error("no paths given")]
     NoPaths,
     #[error("invalid branch name {0:?}")]
@@ -133,6 +135,52 @@ pub struct PushRequest<'a> {
     pub branch: Option<&'a str>,
     pub set_upstream: bool,
     pub confirm_work: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    pub url: String,
+    pub ownership: Ownership,
+}
+
+pub fn push_destinations(
+    dir: &Path,
+    config: &Config,
+    remote: &str,
+) -> Result<Vec<Destination>, OpError> {
+    let remote = git::remotes(dir)?
+        .into_iter()
+        .find(|candidate| candidate.name == remote)
+        .ok_or_else(|| OpError::NoSuchRemote(remote.to_owned()))?;
+    Ok(if remote.push_locations.is_empty() {
+        vec![Destination {
+            ownership: config.ownership(&remote.location),
+            url: remote.url,
+        }]
+    } else {
+        remote
+            .push_locations
+            .iter()
+            .zip(remote.push_urls)
+            .map(|(location, url)| Destination {
+                ownership: config.ownership(location),
+                url,
+            })
+            .collect()
+    })
+}
+
+pub fn push_checked(
+    dir: &Path,
+    config: &Config,
+    request: &PushRequest,
+    confirmed: &[Destination],
+) -> Result<(), OpError> {
+    let now = push_destinations(dir, config, request.remote)?;
+    if now != confirmed {
+        return Err(OpError::DestinationsChanged);
+    }
+    push(dir, config, request)
 }
 
 pub fn push(dir: &Path, config: &Config, request: &PushRequest) -> Result<(), OpError> {

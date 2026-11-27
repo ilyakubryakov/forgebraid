@@ -157,13 +157,12 @@ pub fn find(search: &Search) -> Report {
     collected.skipped_large.dedup();
 
     let matcher = Matcher::new(&target, search);
-    let mut references = scan_files(
+    let (mut references, unreadable_files) = scan_files(
         &collected.files,
         |file| !search.include_inside && file.starts_with(&target),
         |file, bytes| matcher.scan_file(file, bytes),
-    )
-    .0;
-    let failed = Mutex::new(Vec::new());
+    );
+    let failed = Mutex::new(unreadable_files);
     for link in &collected.symlinks {
         if !search.include_inside && link.starts_with(&target) {
             continue;

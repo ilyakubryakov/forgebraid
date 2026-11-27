@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
@@ -150,13 +150,17 @@ pub enum ChangeKind {
 pub struct ChangedFile {
     pub path: String,
     pub original_path: Option<String>,
+    #[serde(skip)]
+    pub raw_path: PathBuf,
+    #[serde(skip)]
+    pub raw_original_path: Option<PathBuf>,
     pub staged: char,
     pub unstaged: char,
     pub kind: ChangeKind,
 }
 
 pub fn changed_files(dir: &Path) -> Result<Vec<ChangedFile>, GitError> {
-    let output = run(
+    let output = run_bytes(
         dir,
         &[
             "status",
@@ -170,18 +174,26 @@ pub fn changed_files(dir: &Path) -> Result<Vec<ChangedFile>, GitError> {
     Ok(parse_changed_files(&output))
 }
 
-fn parse_changed_files(output: &str) -> Vec<ChangedFile> {
+fn raw(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+fn parse_changed_files(output: &[u8]) -> Vec<ChangedFile> {
     let mut files = Vec::new();
-    let mut records = output.split('\0');
+    let mut records = output.split(|&byte| byte == 0);
     while let Some(record) = records.next() {
-        let (kind, fields) = match record.split_once(' ') {
-            Some(("1", rest)) => (ChangeKind::Ordinary, rest),
-            Some(("2", rest)) => (ChangeKind::Renamed, rest),
-            Some(("u", rest)) => (ChangeKind::Unmerged, rest),
-            Some(("?", path)) => {
+        let kind = match record.first() {
+            Some(b'1') => ChangeKind::Ordinary,
+            Some(b'2') => ChangeKind::Renamed,
+            Some(b'u') => ChangeKind::Unmerged,
+            Some(b'?') if record.get(1) == Some(&b' ') => {
+                let path = &record[2..];
                 files.push(ChangedFile {
-                    path: path.to_owned(),
+                    path: String::from_utf8_lossy(path).into_owned(),
                     original_path: None,
+                    raw_path: raw(path),
+                    raw_original_path: None,
                     staged: '?',
                     unstaged: '?',
                     kind: ChangeKind::Untracked,
@@ -190,24 +202,27 @@ fn parse_changed_files(output: &str) -> Vec<ChangedFile> {
             }
             _ => continue,
         };
-        let skip = match kind {
-            ChangeKind::Ordinary => 7,
-            ChangeKind::Renamed => 8,
-            _ => 9,
+        let fields = match kind {
+            ChangeKind::Ordinary => 8,
+            ChangeKind::Renamed => 9,
+            _ => 10,
         };
-        let mut parts = fields.splitn(skip + 1, ' ');
-        let xy: Vec<char> = parts.next().unwrap_or("..").chars().collect();
-        let Some(path) = parts.nth(skip - 1) else {
+        let mut parts = record.splitn(fields + 1, |&byte| byte == b' ');
+        let _ = parts.next();
+        let xy = parts.next().unwrap_or(b"..");
+        let Some(path) = parts.nth(fields - 2) else {
             continue;
         };
-        let original_path = (kind == ChangeKind::Renamed)
-            .then(|| records.next().map(str::to_owned))
+        let original = (kind == ChangeKind::Renamed)
+            .then(|| records.next())
             .flatten();
         files.push(ChangedFile {
-            path: path.to_owned(),
-            original_path,
-            staged: xy.first().copied().unwrap_or('.'),
-            unstaged: xy.get(1).copied().unwrap_or('.'),
+            path: String::from_utf8_lossy(path).into_owned(),
+            original_path: original.map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
+            raw_path: raw(path),
+            raw_original_path: original.map(raw),
+            staged: xy.first().map_or('.', |&byte| char::from(byte)),
+            unstaged: xy.get(1).map_or('.', |&byte| char::from(byte)),
             kind,
         });
     }
@@ -339,6 +354,10 @@ pub(crate) fn command(dir: &Path) -> Command {
 }
 
 fn run(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String, GitError> {
+    run_bytes(dir, args, ok_codes).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn run_bytes(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<Vec<u8>, GitError> {
     // Reads must not write: --no-optional-locks keeps `git status` from refreshing the
     // index, and fsmonitor is off because it can start a daemon or run a configured hook.
     let mut command = command(dir);
@@ -347,9 +366,7 @@ fn run(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String, GitError> 
         .args(args);
     let output = output_with_timeout(command, READ_TIMEOUT)?;
     match output.status.code() {
-        Some(code) if ok_codes.contains(&code) => {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        }
+        Some(code) if ok_codes.contains(&code) => Ok(output.stdout),
         _ => Err(GitError::Failed {
             args: args.join(" "),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -463,7 +480,7 @@ mod tests {
             "",
         ]
         .join("\0");
-        let files = parse_changed_files(&output);
+        let files = parse_changed_files(output.as_bytes());
         let summary: Vec<_> = files
             .iter()
             .map(|file| {

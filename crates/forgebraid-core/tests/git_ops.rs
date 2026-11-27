@@ -212,3 +212,32 @@ fn push_to_work_remote_needs_confirmation() {
         Err(OpError::NoSuchRemote(_))
     ));
 }
+
+#[test]
+fn push_checked_refuses_changed_destinations() {
+    let fixture = with_remote(None);
+    let config = Config::default();
+    let confirmed = git_ops::push_destinations(&fixture.work, &config, "origin").unwrap();
+    git_out(
+        &fixture.work,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "git@gitlab.example.com:corp/x.git",
+        ],
+    );
+    let request = PushRequest {
+        remote: "origin",
+        branch: None,
+        set_upstream: false,
+        confirm_work: true,
+    };
+    assert!(matches!(
+        git_ops::push_checked(&fixture.work, &config, &request, &confirmed),
+        Err(OpError::DestinationsChanged)
+    ));
+    let now = git_ops::push_destinations(&fixture.work, &config, "origin").unwrap();
+    assert_eq!(now[0].url, "git@gitlab.example.com:corp/x.git");
+}
