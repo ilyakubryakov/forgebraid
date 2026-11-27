@@ -110,6 +110,21 @@ impl ProcTable {
             .find(|&pid| self.same_agent_still_running(pid, agent))
     }
 
+    pub fn still_running(&self, pid: u32, start_time: Option<u64>) -> bool {
+        let snapshot = self.agents.get(&pid);
+        let Some(expected) = start_time.or(snapshot.map(|process| process.start_time)) else {
+            return false;
+        };
+        if self.start_time(pid) != Some(expected) {
+            return false;
+        }
+        snapshot.is_none_or(|process| {
+            self.proc_file(Some(pid), ProcFile::Cmdline, CMDLINE_CAP)
+                .and_then(|cmdline| agent_of(&cmdline))
+                == Some(process.agent)
+        })
+    }
+
     fn same_agent_still_running(&self, pid: u32, agent: Agent) -> bool {
         self.agents.get(&pid).is_some_and(|process| {
             process.agent == agent && self.start_time(pid) == Some(process.start_time)

@@ -13,6 +13,7 @@ const DB_NAME: &str = "conversation_summaries.db";
 const TRANSCRIPT_CAP: u64 = 256 * 1024;
 const SETTINGS_CAP: u64 = 4 * 1024 * 1024;
 const PROMPT_CHARS: usize = 200;
+const COPY_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -34,6 +35,8 @@ pub enum DbError {
     TempInsideHome(PathBuf),
     #[error("the database copy failed its integrity check")]
     Corrupt,
+    #[error("the database kept changing while it was copied")]
+    Unstable,
 }
 
 pub fn read_summaries(homes: &AgentHomes) -> Result<Vec<Summary>, DbError> {
@@ -96,14 +99,38 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+type Fingerprint = Option<(u64, std::time::SystemTime)>;
+
+fn fingerprint(path: &Path) -> Fingerprint {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+fn copy_stable(db: &Path, copy: &Path, mut before_copy: impl FnMut()) -> Result<(), DbError> {
+    let (wal, wal_copy) = (wal_path(db), wal_path(copy));
+    for _ in 0..COPY_ATTEMPTS {
+        for stale in [copy, wal_copy.as_path()] {
+            if stale.exists() {
+                std::fs::remove_file(stale)?;
+            }
+        }
+        let before = (fingerprint(db), fingerprint(&wal));
+        before_copy();
+        copy_file(db, copy)?;
+        if wal.exists() {
+            copy_file(&wal, &wal_copy)?;
+        }
+        if before == (fingerprint(db), fingerprint(&wal)) {
+            return Ok(());
+        }
+    }
+    Err(DbError::Unstable)
+}
+
 fn read_copy(db: &Path, temp_root: &Path) -> Result<Vec<Summary>, DbError> {
     let dir = temp_dir(temp_root)?;
     let copy = dir.0.join(DB_NAME);
-    copy_file(db, &copy)?;
-    let wal = wal_path(db);
-    if wal.exists() {
-        copy_file(&wal, &wal_path(&copy))?;
-    }
+    copy_stable(db, &copy, || {})?;
     let connection = Connection::open_with_flags(
         &copy,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -239,6 +266,7 @@ pub fn sessions(homes: &AgentHomes, project: &Path, procs: &ProcTable) -> Vec<Se
                     status: summary.status.clone(),
                     tmux: None,
                     attached: None,
+                    start_time: procs.agents.get(&pid).map(|process| process.start_time),
                 });
             Some(session)
         })
@@ -257,6 +285,32 @@ pub fn trusted(homes: &AgentHomes, project: &Path) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_are_retried_while_the_database_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DB_NAME);
+        std::fs::write(&db, "v0").unwrap();
+        let copy = dir.path().join("copy.db");
+        let mut writes = 0;
+        copy_stable(&db, &copy, || {
+            if writes < 2 {
+                writes += 1;
+                std::fs::write(&db, "v".repeat(writes + 2)).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "vvvv");
+        assert!(!wal_path(&copy).exists());
+
+        std::fs::write(wal_path(&db), "w").unwrap();
+        let mut grow = String::from("w");
+        let result = copy_stable(&db, &copy, || {
+            grow.push('w');
+            std::fs::write(wal_path(&db), &grow).unwrap();
+        });
+        assert!(matches!(result, Err(DbError::Unstable)));
+    }
 
     fn prompt_from(lines: &[serde_json::Value]) -> Option<String> {
         let dir = tempfile::tempdir().unwrap();

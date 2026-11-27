@@ -240,6 +240,41 @@ fn subdirectories_of_projects_with_long_slugs_are_found() {
 }
 
 #[test]
+fn old_long_slug_subdirectories_shared_with_a_known_project_are_marked_shared() {
+    let fake = Fake::new();
+    let homes = fake.homes();
+    let long = "deep".repeat(50);
+    let project = fake.project(&format!("{long}/app"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    let gone = fake.root().join(format!("projects/{long}/other"));
+    let old_src = gone.join("src");
+    write(
+        &claude::project_folder(&homes, &old_src).join("old1.jsonl"),
+        &jsonl(&[claude_user("old1", &old_src, "2026-01-01T00:00:00Z", "x")]),
+    );
+    let attributions = |homes: &AgentHomes| -> Vec<(String, Attribution)> {
+        hub::sessions(homes, &project, &ProcTable::default(), &options(false))
+            .sessions
+            .iter()
+            .map(|s| (s.id.clone(), s.attribution))
+            .collect()
+    };
+    assert_eq!(
+        attributions(&homes),
+        [("old1".to_string(), Attribution::SlugOnly)]
+    );
+    write(
+        &homes.claude_json,
+        &json!({"projects": {project.to_str().unwrap(): {}, gone.to_str().unwrap(): {}}})
+            .to_string(),
+    );
+    assert_eq!(
+        attributions(&homes),
+        [("old1".to_string(), Attribution::Shared)]
+    );
+}
+
+#[test]
 fn titles_follow_precedence_and_wrappers_are_skipped() {
     let fake = Fake::new();
     let homes = fake.homes();
