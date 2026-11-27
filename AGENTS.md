@@ -5,8 +5,7 @@ repository. `CLAUDE.md` imports this file, so there is one source of truth.
 
 ## The project
 
-A desktop project manager written in Rust (working name `project_manager_gui`; the product
-name is not chosen yet). It finds every project under the user's projects root and shows,
+ForgeBraid is a desktop project manager written in Rust (CLI `fbraid`). It finds every project under the user's projects root and shows,
 for each one, whether it uses git and where it pushes, which coding agents are set up,
 their sessions and memory, and the state of its branches. It manages git, creates new
 projects and moves existing ones so that every path, link and cross-reference that points at
@@ -47,7 +46,8 @@ The app works on people's real projects, including their employers' code.
 
 ## Code
 
-- Rust, Cargo workspace: `core` (discovery, link index, operations), `cli`, `gui` (Iced).
+- Rust, Cargo workspace: `forgebraid-core` (discovery, link index, operations),
+  `forgebraid-cli` (binary `fbraid`), `forgebraid-gui` (Iced).
   GUI and CLI call the same library.
 - Git through the git CLI with machine formats (`--porcelain`, `-z`), not a git library.
 - No comments except for non-obvious behaviour; names and structure carry the intent.

@@ -1,4 +1,4 @@
-# Design
+# ForgeBraid design
 
 Status: design stage. Section "Decisions" records what is settled and outranks the rest.
 
@@ -123,4 +123,6 @@ for window manager rules.
    - the repository's agent files are generic; personal rules live in the user's own layer
      (`CLAUDE.local.md`, `AGENTS.override.md`, global agent instructions);
    - a finished feature can be offered upstream as a pull request from a clean branch.
-8. Product name: open.
+8. Name: **ForgeBraid**; CLI `fbraid` (`braid` is taken on crates.io); crates
+   `forgebraid-core`, `forgebraid-cli`, `forgebraid-gui`. A project, its git, agents, memory
+   and references are one braid that a move does not cut.
