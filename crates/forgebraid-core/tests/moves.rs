@@ -54,6 +54,8 @@ impl World {
             search_roots: vec![self.root.clone(), self.home.join(".config")],
             projects_root: Some(self.root.clone()),
             home: Some(self.home.clone()),
+            agent_homes: Some(forgebraid_core::hub::homes::AgentHomes::under(&self.home)),
+            adopt: false,
         }
     }
 }
@@ -110,6 +112,17 @@ fn world() -> World {
     );
     write(
         &home.join(".config/app/sessions.jsonl"),
+        &format!("{{\"cwd\":\"{}\"}}\n", from.display()),
+    );
+    let claude = home
+        .join(".claude/projects")
+        .join(forgebraid_core::hub::claude::slug(&from));
+    write(
+        &claude.join("memory/MEMORY.md"),
+        "- [Fact](fact.md) - hook\n",
+    );
+    write(
+        &claude.join("session.jsonl"),
         &format!("{{\"cwd\":\"{}\"}}\n", from.display()),
     );
     std::fs::create_dir_all(root.join("links")).unwrap();
@@ -262,6 +275,20 @@ fn plan_apply_verify_and_rollback() {
         "uncommitted work survives the move"
     );
 
+    let claude_projects = world.home.join(".claude/projects");
+    let new_claude = claude_projects.join(forgebraid_core::hub::claude::slug(&world.to));
+    assert!(new_claude.join("memory/MEMORY.md").is_file());
+    assert!(
+        !claude_projects
+            .join(forgebraid_core::hub::claude::slug(&world.from))
+            .exists()
+    );
+    let transcript = std::fs::read_to_string(new_claude.join("session.jsonl")).unwrap();
+    assert!(
+        transcript.contains(&world.from.display().to_string()),
+        "transcripts are history"
+    );
+
     let verification = moves::verify(&plan, &request);
     assert!(
         verification.is_ok(),
@@ -365,4 +392,65 @@ fn hand_added_steps_are_refused() {
         moves::check_against_fresh_plan(&plan, &request),
         Err(MoveError::Untrusted(_))
     ));
+}
+
+#[test]
+fn adopt_a_folder_that_was_moved_by_hand() {
+    let world = world();
+    std::fs::create_dir_all(world.to.parent().unwrap()).unwrap();
+    std::fs::rename(&world.from, &world.to).unwrap();
+    let worktree = world.root.join("worktrees/tool-feature");
+    assert!(
+        git::status(&worktree).is_err(),
+        "fixture: the worktree is broken"
+    );
+
+    let mut request = world.request();
+    request.adopt = true;
+    let plan = moves::plan(&request).unwrap();
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+    assert!(plan.adopt);
+    assert!(
+        !plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::MoveDirectory { .. }))
+    );
+    let journal = moves::apply(&plan, &request, &world.journal).unwrap();
+
+    let notes = std::fs::read_to_string(world.root.join("personal/other/notes.md")).unwrap();
+    assert!(notes.contains(&format!("abs {}/README.md", world.to.display())));
+    let own = std::fs::read_to_string(world.to.join("docs/self.md")).unwrap();
+    assert!(own.contains(&format!("own path {}/src", world.to.display())));
+    assert_eq!(
+        git::status(&worktree).unwrap().branch.as_deref(),
+        Some("feature")
+    );
+    assert_eq!(
+        std::fs::read_link(world.root.join("links/tool")).unwrap(),
+        Path::new("../work/new group/tool")
+    );
+    assert!(
+        world
+            .home
+            .join(".claude/projects")
+            .join(forgebraid_core::hub::claude::slug(&world.to))
+            .join("memory/MEMORY.md")
+            .is_file()
+    );
+    let verification = moves::verify(&plan, &request);
+    assert!(
+        verification.is_ok(),
+        "{:?} {:?}",
+        verification.problems,
+        verification.remaining_references
+    );
+
+    moves::rollback(&journal).unwrap();
+    assert!(
+        world.to.exists(),
+        "adopt never moves the project folder back"
+    );
+    let notes = std::fs::read_to_string(world.root.join("personal/other/notes.md")).unwrap();
+    assert!(notes.contains(&format!("abs {}/README.md", world.from.display())));
 }

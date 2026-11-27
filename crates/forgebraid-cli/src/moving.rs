@@ -23,6 +23,20 @@ pub enum MoveAction {
         #[arg(long)]
         json: bool,
     },
+    /// Plan the rest of a move that already happened (by hand, or on another machine
+    /// through file sync): references, links, worktrees and agent data; changes nothing
+    Adopt {
+        from: PathBuf,
+        to: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Apply a plan file; rolls back by itself if a step fails
     Apply {
         plan: PathBuf,
@@ -49,6 +63,27 @@ pub enum MoveAction {
 }
 
 pub fn run(action: MoveAction, config: &Config) -> Result<()> {
+    let (action, adopt) = match action {
+        MoveAction::Adopt {
+            from,
+            to,
+            root,
+            out,
+            force,
+            json,
+        } => (
+            MoveAction::Plan {
+                from,
+                to,
+                root,
+                out,
+                force,
+                json,
+            },
+            true,
+        ),
+        other => (other, false),
+    };
     match action {
         MoveAction::Plan {
             from,
@@ -64,7 +99,8 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
             {
                 bail!("{} exists; pass --force to replace it", path.display());
             }
-            let request = request(config, from, to, root);
+            let mut request = request(config, from, to, root);
+            request.adopt = adopt;
             let plan = moves::plan(&request)?;
             let path = match out {
                 Some(path) => path,
@@ -90,7 +126,8 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
             root,
         } => {
             let plan = moves::read_plan(&plan)?;
-            let request = request(config, plan.from.clone(), plan.to.clone(), root);
+            let mut request = request(config, plan.from.clone(), plan.to.clone(), root);
+            request.adopt = plan.adopt;
             let journal = moves::apply(&plan, &request, &journal_root(journal)?)?;
             println!(
                 "moved {} -> {}; journal {}",
@@ -102,7 +139,8 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
         }
         MoveAction::Verify { plan, root, json } => {
             let plan = moves::read_plan(&plan)?;
-            let request = request(config, plan.from.clone(), plan.to.clone(), root);
+            let mut request = request(config, plan.from.clone(), plan.to.clone(), root);
+            request.adopt = plan.adopt;
             let verification = moves::verify(&plan, &request);
             if json {
                 println!("{}", serde_json::to_string_pretty(&verification)?);
@@ -127,6 +165,7 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
                 bail!("verification found problems");
             }
         }
+        MoveAction::Adopt { .. } => unreachable!("adopt is turned into a plan above"),
         MoveAction::Rollback {
             journal,
             journal_root: root,
@@ -155,6 +194,8 @@ fn request(config: &Config, from: PathBuf, to: PathBuf, root: Option<PathBuf>) -
         search_roots,
         projects_root,
         home: forgebraid_core::config::home_dir(),
+        agent_homes: forgebraid_core::hub::homes::AgentHomes::from_env(),
+        adopt: false,
     }
 }
 
@@ -199,6 +240,9 @@ fn print_plan(plan: &Plan) {
                 old.display(),
                 new.display()
             ),
+            Step::MoveAgentData { agent, from, to } => {
+                println!("move {agent} data {} -> {}", from.display(), to.display())
+            }
             Step::RepairWorktrees {
                 repository,
                 worktrees,

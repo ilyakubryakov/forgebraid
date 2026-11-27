@@ -19,6 +19,8 @@ pub struct Plan {
     pub manual: Vec<Manual>,
     pub blockers: Vec<String>,
     pub git_before: Vec<GitSnapshot>,
+    #[serde(default)]
+    pub adopt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,11 @@ pub enum Step {
         link_after: PathBuf,
         old: PathBuf,
         new: PathBuf,
+    },
+    MoveAgentData {
+        agent: String,
+        from: PathBuf,
+        to: PathBuf,
     },
     RepairWorktrees {
         repository: PathBuf,
@@ -87,6 +94,8 @@ pub struct PlanRequest {
     pub search_roots: Vec<PathBuf>,
     pub projects_root: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    pub agent_homes: Option<crate::hub::homes::AgentHomes>,
+    pub adopt: bool,
 }
 
 impl PlanRequest {
@@ -163,6 +172,9 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> MoveError + '_ {
 }
 
 pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
+    if request.adopt {
+        return plan_adopt(request);
+    }
     let from = std::fs::canonicalize(&request.from).map_err(io(&request.from))?;
     let to = absolute(&request.to)?;
     for path in [&from, &to] {
@@ -170,9 +182,35 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
             return Err(MoveError::NotUtf8(path.clone()));
         }
     }
+    plan_paths(request, from, to)
+}
 
+fn plan_adopt(request: &PlanRequest) -> Result<Plan, MoveError> {
+    let to = std::fs::canonicalize(&request.to).map_err(io(&request.to))?;
+    let from = absolute(&request.from)?;
+    for path in [&from, &to] {
+        if path.to_str().is_none() {
+            return Err(MoveError::NotUtf8(path.clone()));
+        }
+    }
+    plan_paths(request, from, to)
+}
+
+fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan, MoveError> {
+    let adopt = request.adopt;
+    let here = if adopt { to.clone() } else { from.clone() };
     let mut blockers = Vec::new();
-    if to.exists() {
+    if adopt {
+        if from.symlink_metadata().is_ok() {
+            blockers.push(format!(
+                "{} still exists; use a normal move instead",
+                from.display()
+            ));
+        }
+        if !to.is_dir() {
+            blockers.push(format!("{} is not a folder", to.display()));
+        }
+    } else if to.exists() {
         blockers.push(format!("destination {} already exists", to.display()));
     }
     if to.starts_with(&from) {
@@ -181,19 +219,19 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
     if request.projects_root.as_deref().map(normalize).as_deref() == Some(from.as_path()) {
         blockers.push("cannot move the projects root itself".into());
     }
-    if !same_filesystem(&from, &to) {
+    if !adopt && !same_filesystem(&from, &to) {
         blockers.push(
             "destination is on another filesystem; copy-verified moves are not supported yet"
                 .into(),
         );
     }
-    if git::checkout_kind(&from) == Some(CheckoutKind::Submodule) {
+    if !adopt && git::checkout_kind(&from) == Some(CheckoutKind::Submodule) {
         blockers.push(
             "moving a submodule on its own is not supported; use `git mv` in the superproject"
                 .into(),
         );
     }
-    for process in processes_inside(&from) {
+    for process in processes_inside(&here) {
         blockers.push(format!(
             "process {} ({}) works inside {}; close it first",
             process.pid,
@@ -202,20 +240,37 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
         ));
     }
 
-    let checkouts = checkouts_inside(&from);
+    let checkouts = checkouts_inside(&here);
     let mut git_before = Vec::new();
-    let mut steps = vec![Step::MoveDirectory {
-        from: from.clone(),
-        to: to.clone(),
-    }];
+    let mut steps = Vec::new();
+    if !adopt {
+        steps.push(Step::MoveDirectory {
+            from: from.clone(),
+            to: to.clone(),
+        });
+    }
+    let after = |path: &Path| {
+        if adopt {
+            path.to_owned()
+        } else {
+            map_path(path, &from, &to)
+        }
+    };
+    let before = |path: &Path| {
+        if adopt {
+            map_path(path, &to, &from)
+        } else {
+            path.to_owned()
+        }
+    };
     let mut repairs = Vec::new();
     for (path, kind) in &checkouts {
         if let Ok(status) = git::status(path) {
             let changed = changed_set(path);
             git_before.push(GitSnapshot {
                 changed,
-                path: path.clone(),
-                path_after: map_path(path, &from, &to),
+                path: before(path),
+                path_after: after(path),
                 head: status.head,
                 branch: status.branch,
                 staged: status.changes.staged,
@@ -228,19 +283,19 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
                 let worktrees = linked_worktrees(path)?;
                 if !worktrees.is_empty() {
                     repairs.push(Step::RepairWorktrees {
-                        repository: map_path(path, &from, &to),
-                        repository_before: path.clone(),
-                        worktrees: worktrees
+                        repository: after(path),
+                        repository_before: before(path),
+                        worktrees: worktrees.iter().map(|worktree| after(worktree)).collect(),
+                        worktrees_before: worktrees
                             .iter()
-                            .map(|worktree| map_path(worktree, &from, &to))
+                            .map(|worktree| before(worktree))
                             .collect(),
-                        worktrees_before: worktrees,
                     });
                 }
             }
             CheckoutKind::Worktree => repairs.push(Step::RepairWorktrees {
-                repository: map_path(path, &from, &to),
-                repository_before: path.clone(),
+                repository: after(path),
+                repository_before: before(path),
                 worktrees: Vec::new(),
                 worktrees_before: Vec::new(),
             }),
@@ -274,9 +329,18 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
             });
         }
     }
-    let outgoing = references::find_outgoing(&from);
     let mut all = report.references;
-    all.extend(outgoing.references);
+    if adopt {
+        manual.push(Manual {
+            file: to.clone(),
+            line: 0,
+            column: 0,
+            reason: "relative paths that leave the moved folder were not checked; the folder was moved before planning".into(),
+            excerpt: String::new(),
+        });
+    } else {
+        all.extend(references::find_outgoing(&from).references);
+    }
     let module_configs: Vec<PathBuf> = checkouts
         .iter()
         .filter(|(_, kind)| *kind == CheckoutKind::Repository)
@@ -326,6 +390,30 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
             steps.push(step);
         }
     }
+    if let Some(homes) = &request.agent_homes {
+        let old = crate::hub::claude::project_folder(homes, &from);
+        let new = crate::hub::claude::project_folder(homes, &to);
+        if old != new && old.is_dir() {
+            if new.symlink_metadata().is_ok() {
+                manual.push(Manual {
+                    file: new,
+                    line: 0,
+                    column: 0,
+                    reason: format!(
+                        "Claude Code already has a folder for the new path; merge {} into it by hand",
+                        old.display()
+                    ),
+                    excerpt: String::new(),
+                });
+            } else {
+                steps.push(Step::MoveAgentData {
+                    agent: "claude_code".into(),
+                    from: old,
+                    to: new,
+                });
+            }
+        }
+    }
     steps.extend(repairs);
 
     Ok(Plan {
@@ -337,6 +425,7 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
         manual,
         blockers,
         git_before,
+        adopt,
     })
 }
 
@@ -743,6 +832,9 @@ fn describe(step: &Step) -> String {
         Step::MoveDirectory { from, to } => format!("move {} -> {}", from.display(), to.display()),
         Step::EditFile { file, .. } => format!("edit {}", file.display()),
         Step::Relink { link, .. } => format!("relink {}", link.display()),
+        Step::MoveAgentData { agent, from, to } => {
+            format!("move {agent} data {} -> {}", from.display(), to.display())
+        }
         Step::RepairWorktrees { repository, .. } => {
             format!("worktree repair in {}", repository.display())
         }
@@ -758,20 +850,30 @@ pub fn apply(
         return Err(MoveError::Version(plan.version));
     }
     let mut blockers = plan.blockers.clone();
-    if plan.to.symlink_metadata().is_ok() {
-        blockers.push(format!("destination {} already exists", plan.to.display()));
-    }
-    if !plan.from.is_dir() {
-        blockers.push(format!("{} no longer exists", plan.from.display()));
+    if plan.adopt {
+        if plan.from.symlink_metadata().is_ok() {
+            blockers.push(format!("{} exists again", plan.from.display()));
+        }
+        if !plan.to.is_dir() {
+            blockers.push(format!("{} is not a folder", plan.to.display()));
+        }
+    } else {
+        if plan.to.symlink_metadata().is_ok() {
+            blockers.push(format!("destination {} already exists", plan.to.display()));
+        }
+        if !plan.from.is_dir() {
+            blockers.push(format!("{} no longer exists", plan.from.display()));
+        }
     }
     let journal_root = references::absolute(journal_root);
     if journal_root.starts_with(&plan.from) || journal_root.starts_with(&plan.to) {
         blockers.push("the journal folder must be outside the moved folder".into());
     }
-    if !same_filesystem(&plan.from, &plan.to) {
+    if !plan.adopt && !same_filesystem(&plan.from, &plan.to) {
         blockers.push("destination is on another filesystem".into());
     }
-    for process in processes_inside(&plan.from) {
+    let here = if plan.adopt { &plan.to } else { &plan.from };
+    for process in processes_inside(here) {
         blockers.push(format!(
             "process {} ({}) works inside {}",
             process.pid,
@@ -803,6 +905,16 @@ pub fn apply(
     std::fs::create_dir_all(journal.dir.join("backups")).map_err(io(&journal.dir))?;
     write_plan(plan, &journal.dir.join("plan.json"))?;
     for (index, step) in plan.steps.iter().enumerate() {
+        if let Step::MoveAgentData { from, .. } = step {
+            let memory = from.join("memory");
+            if memory.is_dir() {
+                copy_tree(
+                    &memory,
+                    &journal.dir.join("backups").join(format!("{index}-memory")),
+                )
+                .map_err(io(&memory))?;
+            }
+        }
         if let Step::EditFile { file, before, .. } = step {
             let backup = journal.backup(index);
             let bytes = std::fs::read(file).map_err(io(file))?;
@@ -907,6 +1019,7 @@ fn run_step(step: &Step, created_dirs: &[PathBuf]) -> Result<(), MoveError> {
             new,
             ..
         } => replace_link(link_after, old, new),
+        Step::MoveAgentData { from, to, .. } => rename_noreplace(from, to).map_err(io(from)),
         Step::RepairWorktrees {
             repository,
             worktrees,
@@ -999,6 +1112,11 @@ pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
                 Err(_) => {}
                 Ok(_) => return Err(MoveError::Changed(link_after.clone())),
             },
+            Step::MoveAgentData { from, to, .. } => {
+                if to.symlink_metadata().is_ok() && from.symlink_metadata().is_err() {
+                    rename_noreplace(to, from).map_err(io(to))?;
+                }
+            }
             Step::RepairWorktrees { .. } => {}
         }
         let _ = journal.append(&LogEntry {
@@ -1134,6 +1252,11 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
             Step::RepairWorktrees {
                 worktrees: listed, ..
             } => worktrees.extend(listed.iter().cloned()),
+            Step::MoveAgentData { to, .. } if !to.is_dir() => {
+                result
+                    .problems
+                    .push(format!("agent data folder {} is missing", to.display()));
+            }
             Step::Relink {
                 link_after, new, ..
             } if std::fs::read_link(link_after).ok().as_deref() != Some(new.as_path()) => {
@@ -1230,6 +1353,21 @@ fn linked_worktrees(repository: &Path) -> Result<Vec<PathBuf>, MoveError> {
         .map(PathBuf::from)
         .filter(|path| normalize(path) != main)
         .collect())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 fn module_config_files(modules: &Path) -> Vec<PathBuf> {
