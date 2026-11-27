@@ -339,6 +339,7 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
             });
         }
     }
+    let file_links = report.file_links;
     let mut all = report.references;
     if adopt {
         manual.push(Manual {
@@ -402,11 +403,12 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
         if text.is_empty() {
             continue;
         }
-        if let Some(step) = plan_file(&file, &text, &context, &mut manual)? {
+        let links = file_links.get(&file).cloned().unwrap_or_default();
+        if let Some(step) = plan_file(&file, &links, &text, &context, &mut manual)? {
             steps.push(step);
         }
     }
-    if let Some(root) = sync_root(&here) {
+    if let Some(root) = sync_root(&here).or_else(|| sync_root(&resolve_existing_prefix(&to))) {
         manual.push(Manual {
             file: root.clone(),
             line: 0,
@@ -543,6 +545,7 @@ const LOCK_FILES: &[&str] = &[
     "Gemfile.lock",
     "composer.lock",
     "go.sum",
+    "npm-shrinkwrap.json",
 ];
 
 fn special_file(file: &Path) -> Option<&'static str> {
@@ -568,6 +571,7 @@ fn sync_root(path: &Path) -> Option<PathBuf> {
 
 fn plan_file(
     file: &Path,
+    links: &[PathBuf],
     list: &[Reference],
     context: &Context,
     manual: &mut Vec<Manual>,
@@ -589,7 +593,7 @@ fn plan_file(
         } else if metadata.uid() != uid {
             Some("file belongs to another user; edit it by hand")
         } else {
-            special_file(file)
+            special_file(file).or_else(|| links.iter().find_map(|link| special_file(link)))
         }
     };
     if let Some(reason) = blocker {

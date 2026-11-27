@@ -72,6 +72,8 @@ pub enum ReviewError {
         "{series} already had {cycles} review cycles; fix the findings and start a new series, or allow one more"
     )]
     TooManyCycles { series: String, cycles: u32 },
+    #[error("another review of this project is running ({0} exists)")]
+    Busy(PathBuf),
     #[error("invalid commit {0:?}")]
     InvalidCommit(String),
     #[error("{path}: {source}")]
@@ -177,17 +179,35 @@ pub fn history(store: &Path, project: &Path) -> Vec<ReviewRecord> {
     records
 }
 
+fn valid_ref(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "~^./_-".contains(c))
+}
+
+const PROJECT_AGENT_SETTINGS: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".agents",
+    ".agent",
+    ".gemini",
+    ".mcp.json",
+    ".vscode",
+    "CLAUDE.local.md",
+    "AGENTS.override.md",
+];
+
 pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, ReviewError> {
-    let project = std::fs::canonicalize(&request.project).map_err(io(&request.project))?;
-    if let Target::Commit(sha) = &request.target
-        && (sha.is_empty()
-            || sha.starts_with('-')
-            || !sha
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "~^./_-".contains(c)))
-    {
-        return Err(ReviewError::InvalidCommit(sha.clone()));
+    let given = std::fs::canonicalize(&request.project).map_err(io(&request.project))?;
+    match &request.target {
+        Target::Commit(value) | Target::Base(value) if !valid_ref(value) => {
+            return Err(ReviewError::InvalidCommit(value.clone()));
+        }
+        _ => {}
     }
+    let project = toplevel(&given).unwrap_or(given);
     if let Some(kind) = git::checkout_kind(&project) {
         let state = git::inspect(&project, kind);
         if state.ownership(config) == Ownership::Work && !request.confirm_work {
@@ -202,6 +222,11 @@ pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, Rev
             .and_then(|status| status.branch.clone())
             .unwrap_or_else(|| "detached".into())
     });
+
+    let dir = store_for(&request.store, &project);
+    create_private_dir(&dir)?;
+    let lock = dir.join(".lock");
+    let _guard = Lock::take(&lock)?;
     let previous = history(&request.store, &project)
         .into_iter()
         .filter(|record| record.series == series && record.outcome == Outcome::Finished)
@@ -213,8 +238,6 @@ pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, Rev
         });
     }
 
-    let dir = store_for(&request.store, &project);
-    std::fs::create_dir_all(&dir).map_err(io(&dir))?;
     let started = now();
     let id = unique_id(&dir, started);
     let report = dir.join(format!("{id}.md"));
@@ -222,29 +245,45 @@ pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, Rev
         .program
         .clone()
         .unwrap_or_else(|| default_program(request.reviewer));
-    let args = argv(request.reviewer, &request.target, &program, &report);
-    let mut command = Command::new(&args[0]);
-    command.args(&args[1..]).current_dir(&project);
-    let output = git::output_with_timeout(command, REVIEW_TIMEOUT);
-    let (outcome, text) = match output {
-        Ok(output) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            (Outcome::Finished, stdout)
-        }
-        Ok(output) => (
+    let workspace = tempfile::Builder::new()
+        .prefix("forgebraid-review-")
+        .tempdir()
+        .map_err(io(Path::new("temporary folder")))?;
+    let copy = workspace.path().join("repository");
+    let scratch_report = workspace.path().join("report.md");
+    let (outcome, text) = match disposable_copy(&project, &copy, &request.target) {
+        Err(error) => (
             Outcome::Failed,
-            format!(
-                "reviewer exited with {}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            ),
+            format!("could not prepare a copy: {error}"),
         ),
-        Err(error) => (Outcome::Failed, error.to_string()),
+        Ok(()) => {
+            let args = argv(request.reviewer, &request.target, &program, &scratch_report);
+            let mut command = Command::new(&args[0]);
+            command.args(&args[1..]).current_dir(&copy);
+            match run_group(command, REVIEW_TIMEOUT) {
+                Ok(output) if output.status.success() => (
+                    Outcome::Finished,
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                ),
+                Ok(output) => (
+                    Outcome::Failed,
+                    format!(
+                        "reviewer exited with {}\n{}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr)
+                    ),
+                ),
+                Err(error) => (Outcome::Failed, error.to_string()),
+            }
+        }
     };
-    let existing = std::fs::read_to_string(&report).unwrap_or_default();
-    if existing.trim().is_empty() {
-        std::fs::write(&report, crate::remote::redact_url(&text)).map_err(io(&report))?;
-    }
+    let written = std::fs::read_to_string(&scratch_report).unwrap_or_default();
+    let body = if written.trim().is_empty() {
+        text
+    } else {
+        written
+    };
+    write_private(&report, crate::remote::redact_url(&body).as_bytes())?;
     let record = ReviewRecord {
         id: id.clone(),
         project,
@@ -263,8 +302,183 @@ pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, Rev
         path: path.clone(),
         source: std::io::Error::other(error),
     })?;
-    std::fs::write(&path, json).map_err(io(&path))?;
+    write_private(&path, &json)?;
     Ok(record)
+}
+
+fn toplevel(dir: &Path) -> Option<PathBuf> {
+    let output = git::command(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end()))
+}
+
+// The reviewer works in a throwaway clone without the project's own agent settings, so
+// neither its flags nor the reviewed repository's configuration can let it change the
+// real project.
+fn disposable_copy(project: &Path, copy: &Path, target: &Target) -> Result<(), String> {
+    let git_step = |dir: &Path, args: &[&str], input: Option<&[u8]>| -> Result<Vec<u8>, String> {
+        let mut command = git::command(dir);
+        command.args(args);
+        let output = git::output_with_input(command, input, Duration::from_secs(600))
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    };
+    let parent = copy.parent().unwrap_or(Path::new("/"));
+    git_step(
+        parent,
+        &[
+            "clone",
+            "--quiet",
+            "--no-hardlinks",
+            "--no-local",
+            "--",
+            &project.to_string_lossy(),
+            &copy.to_string_lossy(),
+        ],
+        None,
+    )?;
+    if *target == Target::Uncommitted {
+        let diff = git_step(project, &["diff", "HEAD", "--binary"], None)?;
+        if !diff.is_empty() {
+            git_step(copy, &["apply", "--whitespace=nowarn"], Some(&diff))?;
+        }
+        let untracked = git_step(
+            project,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            None,
+        )?;
+        for name in untracked
+            .split(|&byte| byte == 0)
+            .filter(|name| !name.is_empty())
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let relative = Path::new(std::ffi::OsStr::from_bytes(name));
+            let source = project.join(relative);
+            let target = copy.join(relative);
+            if source.is_file() && !source.is_symlink() {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                std::fs::copy(&source, &target).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    for name in PROJECT_AGENT_SETTINGS {
+        let path = copy.join(name);
+        if path.is_dir() && !path.is_symlink() {
+            std::fs::remove_dir_all(&path).map_err(|error| error.to_string())?;
+        } else if path.symlink_metadata().is_ok() {
+            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn run_group(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, git::GitError> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let group = child.id() as i32;
+    let kill_group = || {
+        // SAFETY: kill with a negative pid signals the process group created above.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    };
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let out = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stdout.read_to_end(&mut buffer);
+        buffer
+    });
+    let err = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stderr.read_to_end(&mut buffer);
+        buffer
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            kill_group();
+            let _ = child.wait();
+            return Err(git::GitError::Timeout(timeout.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    kill_group();
+    Ok(std::process::Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(path: &Path) -> Result<Self, ReviewError> {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(_) => Ok(Self(path.to_owned())),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(ReviewError::Busy(path.to_owned()))
+            }
+            Err(error) => Err(io(path)(error)),
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), ReviewError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io(dir))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io(dir))
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ReviewError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(io(path))?;
+    file.write_all(bytes).map_err(io(path))
 }
 
 fn unique_id(dir: &Path, started: u64) -> String {

@@ -321,6 +321,9 @@ fn main() -> Result<()> {
                 std::fs::read_to_string(&record.report).unwrap_or_default()
             );
             println!("\nreport: {}", record.report.display());
+            if record.outcome == review::Outcome::Failed {
+                anyhow::bail!("the review did not finish");
+            }
         }
         Command::SelfBuild { action } => selfcmd::run(action, &config)?,
         Command::New {

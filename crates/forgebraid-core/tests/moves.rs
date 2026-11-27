@@ -630,3 +630,29 @@ fn codex_trust_lock_files_and_sync_become_manual_checks() {
         if file.ends_with("config.toml") || file.ends_with("flake.lock")))
     );
 }
+
+#[test]
+fn a_codex_config_behind_a_symlink_is_still_a_manual_check() {
+    let world = world();
+    let dotfiles = world.base.join("dotfiles/codex.toml");
+    write(
+        &dotfiles,
+        &format!(
+            "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            world.from.display()
+        ),
+    );
+    std::fs::create_dir_all(world.home.join(".config/.codex")).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, world.home.join(".config/.codex/config.toml")).unwrap();
+    let plan = moves::plan(&world.request()).unwrap();
+    assert!(
+        plan.manual
+            .iter()
+            .any(|item| item.reason.contains("Codex trust"))
+    );
+    assert!(
+        !plan.steps.iter().any(
+            |step| matches!(step, Step::EditFile { file, .. } if file.ends_with("codex.toml"))
+        )
+    );
+}

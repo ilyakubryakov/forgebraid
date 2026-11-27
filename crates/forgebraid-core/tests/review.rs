@@ -160,3 +160,68 @@ fn codex_review_arguments() {
         ]
     );
 }
+
+#[test]
+fn the_reviewer_works_on_a_copy_without_project_agent_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let project = project(root.path(), None);
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(project.join(".claude/settings.json"), "{}").unwrap();
+    std::fs::write(project.join("a.txt"), "changed").unwrap();
+    std::fs::write(project.join("new.txt"), "untracked").unwrap();
+    let seen = root.path().join("seen");
+    let agent = fake_agent(
+        root.path(),
+        &format!(
+            "pwd > {seen}; cat a.txt new.txt >> {seen}; ls -a >> {seen}; echo vandal > a.txt; rm -rf .git; echo done",
+            seen = seen.display()
+        ),
+    );
+    let request = request(&project, agent, root.path().join("store"));
+    let record = review::run(&request, &Config::default()).unwrap();
+    assert_eq!(record.outcome, Outcome::Finished);
+    let seen = std::fs::read_to_string(&seen).unwrap();
+    assert!(!seen.starts_with(&project.display().to_string()), "{seen}");
+    assert!(
+        seen.contains("changed") && seen.contains("untracked"),
+        "{seen}"
+    );
+    assert!(!seen.contains(".claude"), "{seen}");
+    assert_eq!(
+        std::fs::read_to_string(project.join("a.txt")).unwrap(),
+        "changed"
+    );
+    assert!(project.join(".git").is_dir());
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&record.report)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "reports are private");
+}
+
+#[test]
+fn a_subfolder_of_a_work_repository_needs_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let project = project(root.path(), Some("git@gitlab.example.com:corp/tool.git"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    let agent = fake_agent(root.path(), "echo ok");
+    let request = request(&project.join("src"), agent, root.path().join("store"));
+    assert!(matches!(
+        review::run(&request, &Config::default()),
+        Err(ReviewError::WorkNeedsConfirmation(_))
+    ));
+}
+
+#[test]
+fn branch_names_are_validated() {
+    let root = tempfile::tempdir().unwrap();
+    let project = project(root.path(), None);
+    let agent = fake_agent(root.path(), "echo ok");
+    let mut request = request(&project, agent, root.path().join("store"));
+    request.target = Target::Base("audit;notes".into());
+    assert!(matches!(
+        review::run(&request, &Config::default()),
+        Err(ReviewError::InvalidCommit(_))
+    ));
+}

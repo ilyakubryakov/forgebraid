@@ -101,6 +101,8 @@ impl Search {
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
     pub references: Vec<Reference>,
+    #[serde(skip)]
+    pub file_links: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
     #[serde(serialize_with = "lossy::paths")]
     pub unreadable: Vec<PathBuf>,
     #[serde(serialize_with = "lossy::paths")]
@@ -111,6 +113,7 @@ pub struct Report {
 #[derive(Default)]
 struct Collected {
     history_links: HashSet<PathBuf>,
+    file_links: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
     files: Vec<PathBuf>,
     symlinks: Vec<PathBuf>,
     unreadable: Vec<PathBuf>,
@@ -211,6 +214,7 @@ pub fn find(search: &Search) -> Report {
     unreadable.sort();
     Report {
         references,
+        file_links: collected.file_links,
         unreadable,
         skipped_large: collected.skipped_large,
         files_scanned: collected.files.len(),
@@ -265,6 +269,7 @@ pub fn find_outgoing(project: &Path) -> Report {
     all_unreadable.extend(unreadable);
     Report {
         references,
+        file_links: collected.file_links,
         unreadable: all_unreadable,
         skipped_large: collected.skipped_large,
         files_scanned: collected.files.len(),
@@ -342,6 +347,11 @@ fn collect(path: &Path, collected: &mut Collected, is_root: bool) {
             if is_history(path) {
                 collected.history_links.insert(target.clone());
             }
+            collected
+                .file_links
+                .entry(target.clone())
+                .or_default()
+                .push(path.to_owned());
             target
         } else {
             path.to_owned()
