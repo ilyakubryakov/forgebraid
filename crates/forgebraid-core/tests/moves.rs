@@ -336,3 +336,31 @@ fn blockers_stop_apply() {
     ));
     assert!(world.from.exists());
 }
+
+#[test]
+fn hand_added_steps_are_refused() {
+    let world = world();
+    let request = world.request();
+    let mut plan = moves::plan(&request).unwrap();
+    moves::check_against_fresh_plan(&plan, &request).unwrap();
+
+    let mut subset = plan.clone();
+    subset
+        .steps
+        .retain(|step| !matches!(step, Step::EditFile { file, .. } if file.ends_with("app.conf")));
+    moves::check_against_fresh_plan(&subset, &request).unwrap();
+
+    let outside = world.base.join("outside.txt");
+    std::fs::write(&outside, "x").unwrap();
+    plan.steps.push(Step::EditFile {
+        file: outside.clone(),
+        file_after: outside,
+        before: String::new(),
+        after: String::new(),
+        edits: Vec::new(),
+    });
+    assert!(matches!(
+        moves::check_against_fresh_plan(&plan, &request),
+        Err(MoveError::Untrusted(_))
+    ));
+}

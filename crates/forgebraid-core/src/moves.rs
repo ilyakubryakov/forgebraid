@@ -145,6 +145,8 @@ pub enum MoveError {
     Journal(PathBuf, String),
     #[error("rollback stopped: {0} was edited after the move; restore it by hand from {1}")]
     NewerEdit(PathBuf, PathBuf),
+    #[error("the plan contains a step a fresh plan would not make: {0}")]
+    Untrusted(String),
     #[error("apply failed: {error}; rollback: {rollback}")]
     Failed { error: String, rollback: String },
 }
@@ -595,6 +597,45 @@ pub fn read_plan(path: &Path) -> Result<Plan, MoveError> {
         return Err(MoveError::Version(plan.version));
     }
     Ok(plan)
+}
+
+pub fn check_against_fresh_plan(plan: &Plan, request: &PlanRequest) -> Result<(), MoveError> {
+    let fresh = self::plan(request)?;
+    if fresh.from != plan.from || fresh.to != plan.to {
+        return Err(MoveError::Untrusted(format!(
+            "plan moves {} -> {}, request is {} -> {}",
+            plan.from.display(),
+            plan.to.display(),
+            fresh.from.display(),
+            fresh.to.display()
+        )));
+    }
+    if !plan
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::MoveDirectory { .. }))
+    {
+        return Err(MoveError::Untrusted(
+            "the folder move itself is missing".into(),
+        ));
+    }
+    for step in &plan.steps {
+        if !fresh.steps.contains(step) {
+            return Err(MoveError::Untrusted(describe(step)));
+        }
+    }
+    Ok(())
+}
+
+fn describe(step: &Step) -> String {
+    match step {
+        Step::MoveDirectory { from, to } => format!("move {} -> {}", from.display(), to.display()),
+        Step::EditFile { file, .. } => format!("edit {}", file.display()),
+        Step::Relink { link, .. } => format!("relink {}", link.display()),
+        Step::RepairWorktrees { repository, .. } => {
+            format!("worktree repair in {}", repository.display())
+        }
+    }
 }
 
 pub fn apply(plan: &Plan, journal_root: &Path) -> Result<Journal, MoveError> {

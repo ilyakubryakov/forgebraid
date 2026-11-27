@@ -25,6 +25,8 @@ pub enum MoveAction {
         plan: PathBuf,
         #[arg(long, value_name = "DIR")]
         journal: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
     },
     /// Check a finished move: git state, worktrees, references left behind
     Verify {
@@ -72,8 +74,14 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
             }
             eprintln!("plan written to {}", path.display());
         }
-        MoveAction::Apply { plan, journal } => {
+        MoveAction::Apply {
+            plan,
+            journal,
+            root,
+        } => {
             let plan = moves::read_plan(&plan)?;
+            let request = request(config, plan.from.clone(), plan.to.clone(), root);
+            moves::check_against_fresh_plan(&plan, &request)?;
             let journal = moves::apply(&plan, &journal_root(journal)?)?;
             println!(
                 "moved {} -> {}; journal {}",
