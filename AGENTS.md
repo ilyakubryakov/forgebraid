@@ -1,0 +1,67 @@
+# AGENTS.md
+
+Instructions for coding agents (Codex, Claude Code, Antigravity and others) working on this
+repository. `CLAUDE.md` imports this file, so there is one source of truth.
+
+## The project
+
+A desktop project manager written in Rust (working name `project_manager_gui`; the product
+name is not chosen yet). It finds every project under the user's projects root and shows,
+for each one, whether it uses git and where it pushes, which coding agents are set up,
+their sessions and memory, and the state of its branches. It manages git, creates new
+projects and moves existing ones so that every path, link and cross-reference that points at
+them is updated, verified and can be rolled back.
+
+The app ships with its own source as the user's first project: users extend it with their
+own coding agent, and the app rebuilds and restarts itself.
+
+Linux first; Windows and macOS later. Design: [docs/DESIGN.md](docs/DESIGN.md).
+
+## Status
+
+Design stage, no code yet. Decisions are in `docs/DESIGN.md`, section "Decisions"; they
+outrank the rest of that document.
+
+## Personal layer
+
+This repository is public and is read by every user and contributor. Keep it generic.
+
+- Personal instructions live outside git: `CLAUDE.local.md`, `AGENTS.override.md` and
+  `docs/local/` are gitignored. Codex uses `AGENTS.override.md` instead of this file, so an
+  override must tell the agent to read this file first.
+- Never commit personal paths, host names, user or organisation names, tokens, or facts
+  about one particular machine. Tests and fixtures use made-up names.
+
+## Safety
+
+The app works on people's real projects, including their employers' code.
+
+- Tests and development run only on temporary directory trees, never on a real projects root.
+- Every operation that changes files outside one project (move, link rewrite) has a plan
+  (dry run listing every edit), a journal and a rollback. Uncommitted work in a repository is
+  shown, never changed silently.
+- Nothing is pushed automatically. Remotes the user did not mark as personal are "work":
+  actions on them warn first, and the UI marks those projects.
+- Credentials only in the OS keyring, never in config files or command arguments.
+- History (git history, agent transcripts, logs) is never rewritten by a move.
+
+## Code
+
+- Rust, Cargo workspace: `core` (discovery, link index, operations), `cli`, `gui` (Iced).
+  GUI and CLI call the same library.
+- Git through the git CLI with machine formats (`--porcelain`, `-z`), not a git library.
+- No comments except for non-obvious behaviour; names and structure carry the intent.
+- UI text, messages and docs in English.
+- Agent terminals open in the user's terminal (kitty with tmux on Linux first); the app does
+  not embed a terminal.
+
+## Workflow
+
+- Run the relevant tests and `cargo clippy` before calling work done; GUI behaviour is
+  checked by a human, not by launching the app from an agent.
+- When a second agent is available, it reviews each notable change; fix findings and re-run
+  tests, up to three review cycles.
+
+## Commands
+
+To be added with the first code (`cargo build`, `cargo test`, `cargo clippy`, `cargo fmt`).

@@ -1,0 +1,126 @@
+# Design
+
+Status: design stage. Section "Decisions" records what is settled and outranks the rest.
+
+## Goals
+
+- One place that knows every project under a projects root: git or not, where it pushes,
+  which coding agents are set up, what state it is in.
+- Coding agents are first-class: their instructions, sessions and memory per project.
+- Creating and moving projects is safe: every reference is found, rewritten, verified and
+  can be rolled back, across the user's machines.
+- Personal use first, but generic: nothing about one user or machine is built in.
+
+## Architecture
+
+- Cargo workspace: `core` (discovery, link index, operations), `cli`, `gui` (Iced). GUI and
+  CLI share the library; the CLI also serves desktop shells, launchers and agents.
+- Discovery needs no manifest: git, agent instruction files and build files mark a project.
+  Folders without markers can be registered explicitly. An optional `.project.toml` keeps
+  portable per-project settings.
+- Local SQLite: index, a stable project UUID that survives moves, tags, favourites, cached
+  status.
+- Git through the git CLI (`--porcelain`, `-z`) to keep the user's ssh, credential helpers,
+  `includeIf` and worktrees behaving as usual. `gix` may later speed up reads after
+  measurement.
+- Hosting providers (GitHub, GitLab, Forgejo/Gitea, Bitbucket) as adapters keyed by host;
+  plain git works with any host. Tokens in the OS keyring.
+- Agent adapters with one interface: where instructions, memory and sessions live, how to
+  start and resume. First: Claude Code, Codex, Antigravity. Investigate ACP (Agent Client
+  Protocol) as a shared transport for status and one-shot requests; live work stays in the
+  user's terminal.
+
+## Features
+
+### First release
+
+1. **Catalogue.** All projects with search and filters: group, hosting, personal or work,
+   agents, dirty tree, ahead/behind, missing upstream, no git.
+2. **Project card.** Branch, changes, worktrees, remotes, agents, sessions, incoming
+   references. Actions: open folder, editor, terminal; diff, commit, fetch, `pull --ff-only`,
+   explicit push.
+3. **Agent hub.**
+   - Which agents a project is set up for and their instruction files (`AGENTS.md`,
+     `CLAUDE.md`, `GEMINI.md`, `.agents/rules/`, `.claude/settings*.json`, local overrides).
+   - Drift between instruction files of different agents: show the difference, hand the
+     merge to an agent (by meaning, not by renaming).
+   - Sessions: live ones (attached, detached, waiting for input) and past ones with titles;
+     "new session here" and "resume" per agent.
+   - Memory: browse and edit agent memory and linked notes; flag stale entries, broken
+     links and duplicates.
+   - Cross-review: a second agent reviews the author's last change, up to three cycles,
+     report on the card.
+4. **New project.** Folder in a group, `git init` or clone, instruction templates for the
+   chosen agents, memory folder, optional remote.
+5. **Move**: `plan`, `apply`, `verify`, `rollback`, across the user's machines.
+6. **The app as its own first project** (see Decisions).
+
+### Later
+
+Copy-verified moves across volumes, creating remotes, CI and PR/MR status, token usage per
+project, "agent is waiting" notifications, MCP servers and permissions per project,
+extensions without rebuilding, Windows and macOS.
+
+### Not doing
+
+Global search-and-replace over the home directory; automatic push on move; renaming the
+remote repository together with the folder; automatic cleanup of old sessions or
+transcripts; rewriting history (git, transcripts, logs).
+
+## Safe move
+
+The plan lists every edit with a diff, and every dependency it cannot handle.
+
+| Where | What |
+|---|---|
+| Projects and notes | Absolute and relative paths, Markdown links, `file://`. Exclude tags that only look like paths, historical notes and migration markers from automatic edits. |
+| Claude Code | Project folder named after the absolute path: compare old and new names, path and inode. Equal names mean skip, collisions need the user. Memory moves as its own step, with a copy. |
+| Codex | `[projects]` entries in `config.toml`; trust for the new path is confirmed explicitly. Session logs stay as history. |
+| Antigravity | Workspace rules and project entries in its config. |
+| Git | `.git` and gitdir both ways, nested repositories, submodules, local remotes, `includeIf gitdir:`; `git worktree move`/`repair` and a check of every checkout. |
+| System | Symlinks, shell named directories, `.desktop` files, systemd units, Nix `path:`/`git+file:` inputs and lock files, editors, working directories of open terminals. Files managed by another config repository are edited at their source, with the activation step shown to the user instead of performed. |
+| Sync and machines | File sync tools (Syncthing and similar): one writer during the move, affected folders paused; each other machine applies its part and reports back. |
+
+Apply: check plan checksums, collisions and active writers (agent sessions, editors);
+journal and original files outside the projects root; atomic steps; rollback stops at a
+newer edit. Verify: `HEAD`, index and untracked files match, references resolve, a second
+search for the old path finds only history.
+
+Useful without a move: "who references this project" and "adopt a manual move" (a folder
+moved by hand is matched by UUID or remote, remaining references are repaired).
+
+## Personal and work remotes
+
+Settings list the user's personal hosts and owners (for example a self-hosted Forgejo, a
+GitHub user, a GitLab group). Everything else is work: such projects carry a colour or badge,
+and pushes, moves, instruction edits and agent runs with write access ask first.
+
+## Theming
+
+System light and dark mode, built-in themes, import of a theme file. Theme providers may
+follow a desktop's live palette (watching the file, including symlink swaps). Stable app id
+for window manager rules.
+
+## Decisions
+
+1. GUI toolkit: **Iced** (MIT, pure Rust). Slint was considered: strong visuals, but its
+   licence options complicate an open source app that users rebuild.
+2. Agent terminals are **external**: kitty with tmux on Linux first, later Windows Terminal
+   and iTerm2. No embedded terminal.
+3. **Open source**, published on GitHub. Licence: permissive (MIT or Apache-2.0, to choose at
+   publication).
+4. **Moves across machines** are in the first release.
+5. **Personal and work remotes** as above.
+6. **Antigravity** is supported from the first release, together with Claude Code and Codex.
+7. **The app is its own first project.** The installed app comes with its source and agent
+   instructions, listed as the first project. Users extend it with their own agent:
+   - the source is a git clone of upstream; the user's changes live on a local branch,
+     upstream updates arrive by merge or rebase, an agent helps with conflicts;
+   - "Rebuild and restart" builds into a separate directory, runs tests, then swaps the
+     binary; the previous build is kept, with one-click rollback and automatic rollback if
+     the new build fails to start;
+   - the first start checks the toolchain and offers to install it;
+   - the repository's agent files are generic; personal rules live in the user's own layer
+     (`CLAUDE.local.md`, `AGENTS.override.md`, global agent instructions);
+   - a finished feature can be offered upstream as a pull request from a clean branch.
+8. Product name: open.

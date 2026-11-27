@@ -1,0 +1,8 @@
+/target
+*.swp
+.direnv/
+result
+result-*
+CLAUDE.local.md
+AGENTS.override.md
+/docs/local/
