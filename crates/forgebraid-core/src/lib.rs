@@ -1,0 +1,8 @@
+pub mod agents;
+pub mod config;
+pub mod discovery;
+pub mod git;
+pub mod remote;
+
+pub use config::Config;
+pub use discovery::{Catalogue, Project, ScanOptions, scan};

@@ -18,8 +18,8 @@ Linux first; Windows and macOS later. Design: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Status
 
-Design stage, no code yet. Decisions are in `docs/DESIGN.md`, section "Decisions"; they
-outrank the rest of that document.
+Early development toward 1.0. Done: project discovery (`fbraid list`). Decisions are in
+`docs/DESIGN.md`, section "Decisions"; they outrank the rest of that document.
 
 ## Personal layer
 
@@ -61,7 +61,25 @@ The app works on people's real projects, including their employers' code.
   checked by a human, not by launching the app from an agent.
 - When a second agent is available, it reviews each notable change; fix findings and re-run
   tests, up to three review cycles.
+- The work runs like a small team. Role definitions exist for both agents:
+  `.claude/agents/*.md` (Claude Code) and `.codex/agents/*.toml` (Codex), same names and
+  intent:
+  - `analyst` turns a design item into requirements and acceptance criteria;
+  - developers (the main agents) build it; the GUI is usually Codex's part;
+  - `reviewer` reviews every notable change, `qa` adds edge-case tests and smoke-tests the
+    CLI on temporary trees;
+  - `pm` checks the definition of done before a step is called finished.
+  Keep the two sets of role files in agreement when changing one.
 
 ## Commands
 
-To be added with the first code (`cargo build`, `cargo test`, `cargo clippy`, `cargo fmt`).
+```sh
+cargo build                                   # whole workspace
+cargo test                                    # unit and integration tests (temp trees only)
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+cargo run -p forgebraid-cli -- list --root <dir> [--json]
+```
+
+Config: `$XDG_CONFIG_HOME/forgebraid/config.toml` (`projects_root`, `personal_remotes`,
+for example `["github.com/alice", "git.example.org"]`).
