@@ -131,15 +131,20 @@ fn main() -> Result<()> {
         } => {
             let target = std::fs::canonicalize(&project)
                 .with_context(|| format!("cannot resolve {}", project.display()))?;
-            let projects_root = root.or_else(|| config.resolved_projects_root());
+            let projects_root = root
+                .or_else(|| config.resolved_projects_root())
+                .map(|root| references::absolute(&root));
+            let home = forgebraid_core::config::home_dir();
             let mut roots: Vec<PathBuf> = projects_root.iter().cloned().collect();
             roots.extend(config.resolved_reference_roots());
             roots.extend(extra);
+            let written: Vec<PathBuf> = projects_root.iter().chain(home.iter()).cloned().collect();
             let report = references::find(&references::Search {
+                aliases: references::aliases_of(&target, &written),
                 target,
                 roots,
                 projects_root,
-                home: forgebraid_core::config::home_dir(),
+                home,
                 include_inside: inside,
             });
             if json {
@@ -150,6 +155,11 @@ fn main() -> Result<()> {
                         references::Kind::History => " [history]",
                         references::Kind::Inside => " [inside]",
                         references::Kind::Text => "",
+                    };
+                    let tag = if reference.form == references::Form::RootRelative {
+                        format!("{tag} [possible]")
+                    } else {
+                        tag.to_owned()
                     };
                     println!(
                         "{}:{}:{}{tag}  {}",
@@ -166,6 +176,9 @@ fn main() -> Result<()> {
                 );
                 for path in &report.unreadable {
                     eprintln!("warning: cannot read {}", path.display());
+                }
+                for path in &report.skipped_large {
+                    eprintln!("warning: skipped large file {}", path.display());
                 }
             }
         }

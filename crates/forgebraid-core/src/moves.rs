@@ -35,6 +35,12 @@ pub enum Step {
         after: String,
         edits: Vec<Edit>,
     },
+    Relink {
+        link: PathBuf,
+        link_after: PathBuf,
+        old: PathBuf,
+        new: PathBuf,
+    },
     RepairWorktrees {
         repository: PathBuf,
         repository_before: PathBuf,
@@ -77,6 +83,39 @@ pub struct PlanRequest {
     pub search_roots: Vec<PathBuf>,
     pub projects_root: Option<PathBuf>,
     pub home: Option<PathBuf>,
+}
+
+impl PlanRequest {
+    fn prefix_pairs(&self, from: &Path, to: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let mut pairs = vec![(from.to_owned(), to.to_owned())];
+        for written in self.projects_root.iter().chain(self.home.iter()) {
+            let written = references::absolute(written);
+            let Ok(canonical) = std::fs::canonicalize(&written) else {
+                continue;
+            };
+            if canonical == written {
+                continue;
+            }
+            if let Ok(rest) = from.strip_prefix(&canonical) {
+                let alias_to = match to.strip_prefix(&canonical) {
+                    Ok(to_rest) => join_rest(&written, to_rest),
+                    Err(_) => to.to_owned(),
+                };
+                pairs.push((join_rest(&written, rest), alias_to));
+            }
+        }
+        pairs
+    }
+
+    fn aliases(&self, target: &Path) -> Vec<PathBuf> {
+        let written: Vec<PathBuf> = self
+            .projects_root
+            .iter()
+            .chain(self.home.iter())
+            .cloned()
+            .collect();
+        references::aliases_of(target, &written)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -202,6 +241,7 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
     }
 
     let report = references::find(&references::Search {
+        aliases: request.aliases(&from),
         target: from.clone(),
         roots: request.search_roots.clone(),
         projects_root: request.projects_root.clone(),
@@ -217,21 +257,34 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
             excerpt: String::new(),
         });
     }
+    let outgoing = references::find_outgoing(&from);
+    let mut all = report.references;
+    all.extend(outgoing.references);
+    all.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
     let mut by_file: Vec<(PathBuf, Vec<Reference>)> = Vec::new();
-    for reference in report.references {
+    for reference in all {
         match by_file.last_mut() {
             Some((file, list)) if *file == reference.file => list.push(reference),
             _ => by_file.push((reference.file.clone(), vec![reference])),
         }
     }
     let context = Context {
+        prefixes: request.prefix_pairs(&from, &to),
         from: &from,
         to: &to,
-        projects_root: request.projects_root.as_deref().map(normalize),
-        home: request.home.as_deref(),
+        home: request.home.as_deref().map(references::absolute),
     };
     for (file, list) in by_file {
-        if let Some(step) = plan_file(&file, &list, &context, &mut manual)? {
+        let (links, text): (Vec<Reference>, Vec<Reference>) = list
+            .into_iter()
+            .partition(|reference| reference.form == Form::Symlink);
+        for link in links {
+            steps.push(relink(&link, &context));
+        }
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(step) = plan_file(&file, &text, &context, &mut manual)? {
             steps.push(step);
         }
     }
@@ -252,8 +305,48 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
 struct Context<'a> {
     from: &'a Path,
     to: &'a Path,
-    projects_root: Option<PathBuf>,
-    home: Option<&'a Path>,
+    prefixes: Vec<(PathBuf, PathBuf)>,
+    home: Option<PathBuf>,
+}
+
+impl Context<'_> {
+    fn map(&self, path: &Path) -> PathBuf {
+        map_path(path, self.from, self.to)
+    }
+}
+
+fn relink(reference: &Reference, context: &Context) -> Step {
+    let old = PathBuf::from(&reference.matched);
+    let link_after = context.map(&reference.file);
+    let new = if old.is_absolute() {
+        context
+            .prefixes
+            .iter()
+            .find_map(|(from, to)| {
+                normalize(&old)
+                    .strip_prefix(from)
+                    .ok()
+                    .map(|rest| join_rest(to, rest))
+            })
+            .unwrap_or_else(|| context.map(&reference.resolves_to))
+    } else {
+        let base = link_after.parent().unwrap_or(Path::new("/"));
+        relative_path(base, &context.map(&reference.resolves_to))
+    };
+    Step::Relink {
+        link: reference.file.clone(),
+        link_after,
+        old,
+        new,
+    }
+}
+
+fn join_rest(base: &Path, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() {
+        base.to_owned()
+    } else {
+        base.join(rest)
+    }
 }
 
 fn plan_file(
@@ -314,47 +407,83 @@ fn plan_file(
 fn rewrite(
     reference: &Reference,
     file_after: &Path,
-    text: &str,
+    _text: &str,
     context: &Context,
 ) -> Result<Option<String>, &'static str> {
-    let resolved_after = map_path(&reference.resolves_to, context.from, context.to);
+    let matched = reference.matched.as_str();
     let new = match reference.form {
-        Form::Absolute => resolved_after.to_string_lossy().into_owned(),
-        Form::Home => match context
-            .home
-            .and_then(|home| resolved_after.strip_prefix(home).ok())
-        {
-            Some(rest) => format!("~/{}", rest.to_string_lossy()),
-            None => resolved_after.to_string_lossy().into_owned(),
-        },
-        Form::Relative => {
+        Form::Absolute => {
+            let found = context.prefixes.iter().find_map(|(from, to)| {
+                let from = from.to_string_lossy();
+                matched
+                    .strip_prefix(from.as_ref())
+                    .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                    .map(|rest| format!("{}{rest}", to.display()))
+            });
+            match found {
+                Some(new) => new,
+                None => return Err("absolute path in an unexpected form"),
+            }
+        }
+        Form::Home => {
+            let prefix = ["${HOME}", "$HOME", "%h", "~"]
+                .into_iter()
+                .find(|prefix| matched.starts_with(&format!("{prefix}/")))
+                .ok_or("home path in an unexpected form")?;
+            let after_home = &matched[prefix.len() + 1..];
+            let home = context.home.as_deref().ok_or("home is unknown")?;
+            let from_rest = context
+                .prefixes
+                .iter()
+                .filter_map(|(from, _)| from.strip_prefix(home).ok())
+                .map(|rest| rest.to_string_lossy().into_owned())
+                .find(|rest| after_home.starts_with(rest.as_str()))
+                .ok_or("home path in an unexpected form")?;
+            let suffix = &after_home[from_rest.len()..];
+            match context.to.strip_prefix(home) {
+                Ok(rest) => format!("{prefix}/{}{suffix}", rest.display()),
+                Err(_) => format!("{}{suffix}", context.to.display()),
+            }
+        }
+        Form::Relative | Form::Outgoing => {
             let base = file_after.parent().unwrap_or(Path::new("/"));
-            let relative = relative_path(base, &resolved_after);
+            let target = if reference.form == Form::Outgoing {
+                reference.resolves_to.clone()
+            } else {
+                context.map(&reference.resolves_to)
+            };
+            let relative = relative_path(base, &target);
             let relative = relative.to_string_lossy();
-            if reference.matched.starts_with("./") && !relative.starts_with("../") {
+            if matched.starts_with("./") && !relative.starts_with("../") {
                 format!("./{relative}")
             } else {
                 relative.into_owned()
             }
         }
-        Form::RootRelative => {
-            let line = text.lines().nth(reference.line - 1).unwrap_or_default();
-            let before: String = line.chars().take(reference.column - 1).collect();
-            if before.ends_with('#') {
-                return Err("looks like a tag, not a path");
-            }
-            match context
-                .projects_root
-                .as_deref()
-                .and_then(|root| resolved_after.strip_prefix(root).ok())
-            {
-                Some(rest) => rest.to_string_lossy().into_owned(),
-                None => return Err("new location is outside the projects root"),
+        Form::FileUrl => {
+            let decoded = matched
+                .strip_prefix("file://")
+                .and_then(references::percent_decode)
+                .ok_or("file URL in an unexpected form")?;
+            let found = context.prefixes.iter().find_map(|(from, to)| {
+                let from = from.to_string_lossy();
+                decoded
+                    .strip_prefix(from.as_ref())
+                    .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                    .map(|rest| format!("{}{rest}", to.display()))
+            });
+            match found {
+                Some(new) => format!("file://{}", references::percent_encode_path(&new)),
+                None => return Err("file URL in an unexpected form"),
             }
         }
+        Form::RootRelative => {
+            return Err("possible reference relative to the projects root; check by hand");
+        }
+        Form::Symlink => return Err("symlink handled separately"),
     };
-    let new = keep_trailing_slash(&reference.matched, new);
-    Ok((new != reference.matched).then_some(new))
+    let new = keep_trailing_slash(matched, new);
+    Ok((new != matched).then_some(new))
 }
 
 fn keep_trailing_slash(old: &str, new: String) -> String {
@@ -580,6 +709,15 @@ fn run_step(step: &Step) -> Result<Vec<PathBuf>, MoveError> {
             write_atomic(file_after, new.as_bytes(), Some(file_after))?;
             Ok(Vec::new())
         }
+        Step::Relink {
+            link_after,
+            old,
+            new,
+            ..
+        } => {
+            replace_link(link_after, old, new)?;
+            Ok(Vec::new())
+        }
         Step::RepairWorktrees {
             repository,
             worktrees,
@@ -629,6 +767,12 @@ pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
                     let _ = std::fs::remove_dir(dir);
                 }
             }
+            Step::Relink {
+                link_after,
+                old,
+                new,
+                ..
+            } => replace_link(link_after, new, old)?,
             Step::RepairWorktrees { .. } => {}
         }
         journal.append(&LogEntry {
@@ -724,6 +868,7 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
         .map(|item| (item.file.as_path(), item.line))
         .collect();
     let report = references::find(&references::Search {
+        aliases: request.aliases(&plan.from),
         target: plan.from.clone(),
         roots: request.search_roots.clone(),
         projects_root: request.projects_root.clone(),
@@ -741,6 +886,23 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
         })
         .collect();
     result
+}
+
+fn replace_link(link: &Path, expected: &Path, destination: &Path) -> Result<(), MoveError> {
+    let current = std::fs::read_link(link).map_err(io(link))?;
+    if current != expected {
+        return Err(MoveError::Changed(link.to_owned()));
+    }
+    let name = link
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = link.with_file_name(format!(".{name}.fbraid-{}", std::process::id()));
+    std::os::unix::fs::symlink(destination, &temporary).map_err(io(&temporary))?;
+    std::fs::rename(&temporary, link).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        io(link)(error)
+    })
 }
 
 fn repair(repository: &Path, worktrees: &[PathBuf]) -> Result<(), MoveError> {

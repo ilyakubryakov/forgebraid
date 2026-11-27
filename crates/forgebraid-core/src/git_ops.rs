@@ -69,6 +69,7 @@ pub fn unstage(dir: &Path, paths: &[PathBuf]) -> Result<(), OpError> {
                 "-f",
                 "-q",
                 "-r",
+                "--ignore-unmatch",
                 "--",
             ],
             paths,

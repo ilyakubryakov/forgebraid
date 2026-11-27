@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6,10 +7,38 @@ use serde::Serialize;
 
 use crate::lossy;
 
-const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024;
+pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_EXCERPT: usize = 240;
-const SKIPPED_DIRS: &[&str] = &[".git", "node_modules", "target", ".direnv", "__pycache__"];
-const HISTORY_EXTENSIONS: &[&str] = &["jsonl", "log"];
+const SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".direnv",
+    "__pycache__",
+    "Cache",
+    "cache",
+    "CachedData",
+    "Code Cache",
+    "GPUCache",
+    "blob_storage",
+    "IndexedDB",
+    "Service Worker",
+    "Local Storage",
+    "Session Storage",
+    "chromium",
+    "google-chrome",
+    "BraveSoftware",
+];
+const HISTORY_EXTENSIONS: &[&str] = &["jsonl", "log", "history"];
+const HISTORY_NAMES: &[&str] = &[
+    ".zsh_history",
+    ".bash_history",
+    ".histfile",
+    ".python_history",
+    ".node_repl_history",
+    "history",
+];
+const HOME_PREFIXES: &[&str] = &["~", "$HOME", "${HOME}", "%h"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +47,9 @@ pub enum Form {
     Home,
     Relative,
     RootRelative,
+    Symlink,
+    Outgoing,
+    FileUrl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -45,10 +77,24 @@ pub struct Reference {
 #[derive(Debug, Clone)]
 pub struct Search {
     pub target: PathBuf,
+    pub aliases: Vec<PathBuf>,
     pub roots: Vec<PathBuf>,
     pub projects_root: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub include_inside: bool,
+}
+
+impl Search {
+    pub fn new(target: PathBuf, roots: Vec<PathBuf>) -> Self {
+        Self {
+            target,
+            aliases: Vec::new(),
+            roots,
+            projects_root: None,
+            home: None,
+            include_inside: false,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -56,20 +102,139 @@ pub struct Report {
     pub references: Vec<Reference>,
     #[serde(serialize_with = "lossy::paths")]
     pub unreadable: Vec<PathBuf>,
+    #[serde(serialize_with = "lossy::paths")]
+    pub skipped_large: Vec<PathBuf>,
     pub files_scanned: usize,
 }
 
-pub fn find(search: &Search) -> Report {
-    let target = normalize(&search.target);
-    let mut files = Vec::new();
-    let mut unreadable = Vec::new();
-    for root in &search.roots {
-        collect_files(root, &mut files, &mut unreadable);
+#[derive(Default)]
+struct Collected {
+    files: Vec<PathBuf>,
+    symlinks: Vec<PathBuf>,
+    unreadable: Vec<PathBuf>,
+    skipped_large: Vec<PathBuf>,
+    visited: HashSet<PathBuf>,
+}
+
+pub fn aliases_of(target: &Path, written: &[PathBuf]) -> Vec<PathBuf> {
+    let mut aliases = Vec::new();
+    for prefix in written {
+        let prefix = absolute(prefix);
+        let Ok(canonical) = std::fs::canonicalize(&prefix) else {
+            continue;
+        };
+        if canonical != prefix
+            && let Ok(rest) = target.strip_prefix(&canonical)
+        {
+            aliases.push(prefix.join(rest));
+        }
     }
-    files.sort();
-    files.dedup();
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
+pub fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        normalize(path)
+    } else {
+        std::env::current_dir()
+            .map(|dir| normalize(&dir.join(path)))
+            .unwrap_or_else(|_| path.to_owned())
+    }
+}
+
+pub fn find(search: &Search) -> Report {
+    let target = absolute(&search.target);
+    let mut collected = Collected::default();
+    for root in &search.roots {
+        collect(&absolute(root), &mut collected, true);
+    }
+    collected.files.sort();
+    collected.files.dedup();
 
     let matcher = Matcher::new(&target, search);
+    let mut references = scan_files(
+        &collected.files,
+        |file| !search.include_inside && file.starts_with(&target),
+        |file, bytes| matcher.scan_file(file, bytes),
+    )
+    .0;
+    let failed = Mutex::new(Vec::new());
+    for link in &collected.symlinks {
+        if !search.include_inside && link.starts_with(&target) {
+            continue;
+        }
+        match std::fs::read_link(link) {
+            Ok(destination) => {
+                let base = link.parent().unwrap_or(Path::new("/"));
+                let resolved = normalize(&base.join(&destination));
+                let points_inside = std::iter::once(&target)
+                    .chain(&matcher.aliases)
+                    .any(|prefix| resolved.starts_with(prefix));
+                if points_inside {
+                    references.push(Reference {
+                        file: link.clone(),
+                        line: 0,
+                        column: 0,
+                        matched: destination.to_string_lossy().into_owned(),
+                        resolves_to: matcher.canonical(&resolved),
+                        form: Form::Symlink,
+                        kind: if link.starts_with(&target) {
+                            Kind::Inside
+                        } else {
+                            Kind::Text
+                        },
+                        excerpt: format!("symlink -> {}", destination.to_string_lossy()),
+                    });
+                }
+            }
+            Err(_) => failed.lock().unwrap().push(link.clone()),
+        }
+    }
+    sort(&mut references);
+    let mut unreadable = collected.unreadable;
+    unreadable.extend(failed.into_inner().unwrap());
+    unreadable.sort();
+    Report {
+        references,
+        unreadable,
+        skipped_large: collected.skipped_large,
+        files_scanned: collected.files.len(),
+    }
+}
+
+pub fn find_outgoing(project: &Path) -> Report {
+    let project = absolute(project);
+    let mut collected = Collected::default();
+    collect(&project, &mut collected, true);
+    collected.files.sort();
+    let (references, unreadable) = scan_files(
+        &collected.files,
+        |_| false,
+        |file, bytes| outgoing_in_file(&project, file, bytes),
+    );
+    let mut references = references;
+    sort(&mut references);
+    let mut all_unreadable = collected.unreadable;
+    all_unreadable.extend(unreadable);
+    Report {
+        references,
+        unreadable: all_unreadable,
+        skipped_large: collected.skipped_large,
+        files_scanned: collected.files.len(),
+    }
+}
+
+fn sort(references: &mut [Reference]) {
+    references.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+}
+
+fn scan_files<S, F>(files: &[PathBuf], skip: S, scan: F) -> (Vec<Reference>, Vec<PathBuf>)
+where
+    S: Fn(&Path) -> bool + Sync,
+    F: Fn(&Path, &[u8]) -> Vec<Reference> + Sync,
+{
     let next = AtomicUsize::new(0);
     let found = Mutex::new(Vec::new());
     let failed = Mutex::new(Vec::new());
@@ -84,12 +249,12 @@ pub fn find(search: &Search) -> Report {
                     let Some(file) = files.get(index) else {
                         break;
                     };
-                    if !search.include_inside && file.starts_with(&target) {
+                    if skip(file) {
                         continue;
                     }
                     match std::fs::read(file) {
                         Ok(bytes) => {
-                            let references = matcher.scan_file(file, &bytes);
+                            let references = scan(file, &bytes);
                             if !references.is_empty() {
                                 found.lock().unwrap().extend(references);
                             }
@@ -100,98 +265,148 @@ pub fn find(search: &Search) -> Report {
             });
         }
     });
-
-    let mut references = found.into_inner().unwrap();
-    references.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
-    unreadable.extend(failed.into_inner().unwrap());
-    unreadable.sort();
-    Report {
-        references,
-        unreadable,
-        files_scanned: files.len(),
-    }
+    (found.into_inner().unwrap(), failed.into_inner().unwrap())
 }
 
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>, unreadable: &mut Vec<PathBuf>) {
-    let metadata = match dir.symlink_metadata() {
+fn collect(path: &Path, collected: &mut Collected, is_root: bool) {
+    let link = match path.symlink_metadata() {
         Ok(metadata) => metadata,
         Err(_) => {
-            unreadable.push(dir.to_owned());
+            collected.unreadable.push(path.to_owned());
+            return;
+        }
+    };
+    if link.file_type().is_symlink() {
+        if !is_root {
+            collected.symlinks.push(path.to_owned());
+        }
+        if !path.exists() {
+            return;
+        }
+    }
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            collected.unreadable.push(path.to_owned());
             return;
         }
     };
     if metadata.is_file() {
-        if metadata.len() <= MAX_FILE_SIZE {
-            files.push(dir.to_owned());
+        if metadata.len() > MAX_FILE_SIZE {
+            collected.skipped_large.push(path.to_owned());
+        } else {
+            collected.files.push(path.to_owned());
         }
         return;
     }
     if !metadata.is_dir() {
         return;
     }
-    let entries = match std::fs::read_dir(dir) {
+    if link.file_type().is_symlink() && !is_root {
+        return;
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if !collected.visited.insert(canonical) {
+        return;
+    }
+    let entries = match std::fs::read_dir(path) {
         Ok(entries) => entries,
         Err(_) => {
-            unreadable.push(dir.to_owned());
+            collected.unreadable.push(path.to_owned());
             return;
         }
     };
-    for entry in entries.filter_map(Result::ok) {
-        let Ok(kind) = entry.file_type() else {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            collected.unreadable.push(path.to_owned());
             continue;
         };
-        let path = entry.path();
-        if kind.is_dir() {
-            let name = entry.file_name();
-            if !SKIPPED_DIRS.contains(&name.to_string_lossy().as_ref()) {
-                collect_files(&path, files, unreadable);
-            }
-        } else if kind.is_file()
-            && entry
-                .metadata()
-                .is_ok_and(|metadata| metadata.len() <= MAX_FILE_SIZE)
+        let name = entry.file_name();
+        if SKIPPED_DIRS.contains(&name.to_string_lossy().as_ref())
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
-            files.push(path);
+            continue;
         }
+        collect(&entry.path(), collected, false);
     }
 }
 
 struct Matcher {
     target: PathBuf,
-    absolute: String,
-    home_form: Option<String>,
+    aliases: Vec<PathBuf>,
+    absolutes: Vec<(String, PathBuf)>,
+    home_rest: Vec<(String, PathBuf)>,
     name: String,
     projects_root: Option<PathBuf>,
 }
 
 impl Matcher {
     fn new(target: &Path, search: &Search) -> Self {
-        let home_form = search
-            .home
-            .as_deref()
-            .and_then(|home| target.strip_prefix(home).ok())
-            .map(|rest| format!("~/{}", rest.to_string_lossy()));
+        let aliases: Vec<PathBuf> = search.aliases.iter().map(|alias| absolute(alias)).collect();
+        let written: Vec<PathBuf> = std::iter::once(target.to_owned())
+            .chain(aliases.iter().cloned())
+            .collect();
+        let absolutes = written
+            .iter()
+            .map(|path| (path.to_string_lossy().into_owned(), path.clone()))
+            .collect();
+        let home_rest = match search.home.as_deref().map(absolute) {
+            Some(home) => {
+                let mut homes = vec![home.clone()];
+                if let Ok(canonical) = std::fs::canonicalize(&home)
+                    && canonical != home
+                {
+                    homes.push(canonical);
+                }
+                written
+                    .iter()
+                    .flat_map(|path| {
+                        homes.iter().filter_map(move |home| {
+                            path.strip_prefix(home)
+                                .ok()
+                                .map(|rest| (rest.to_string_lossy().into_owned(), path.clone()))
+                        })
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         Self {
             target: target.to_owned(),
-            absolute: target.to_string_lossy().into_owned(),
-            home_form,
+            aliases,
+            absolutes,
+            home_rest,
             name: target
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            projects_root: search.projects_root.as_deref().map(normalize),
+            projects_root: search.projects_root.as_deref().map(absolute),
         }
     }
 
+    fn canonical(&self, path: &Path) -> PathBuf {
+        for alias in &self.aliases {
+            if let Ok(rest) = path.strip_prefix(alias) {
+                return join(&self.target, rest);
+            }
+        }
+        path.to_owned()
+    }
+
+    fn inside(&self, path: &Path) -> bool {
+        path.starts_with(&self.target)
+    }
+
     fn scan_file(&self, file: &Path, bytes: &[u8]) -> Vec<Reference> {
-        if bytes.iter().take(8192).any(|&byte| byte == 0) || self.name.is_empty() {
+        if self.name.is_empty() || bytes.iter().take(8192).any(|&byte| byte == 0) {
             return Vec::new();
         }
         let text = String::from_utf8_lossy(bytes);
-        if !text.contains(self.name.as_str()) {
+        let mentions = |text: &str| text.contains(self.name.as_str()) || text.contains("file://");
+        if !mentions(&text) {
             return Vec::new();
         }
-        let kind = if file.starts_with(&self.target) {
+        let kind = if self.inside(file) {
             Kind::Inside
         } else if is_history(file) {
             Kind::History
@@ -201,125 +416,369 @@ impl Matcher {
         let base = file.parent().unwrap_or(Path::new("/"));
         let mut found = Vec::new();
         for (index, line) in text.lines().enumerate() {
-            if !line.contains(self.name.as_str()) {
+            if !mentions(line) {
                 continue;
             }
-            let mut claimed: Vec<(usize, usize)> = Vec::new();
-            let mut push = |start: usize, end: usize, resolved: PathBuf, form: Form| {
-                if claimed.iter().any(|&(s, e)| start < e && s < end) {
-                    return;
-                }
-                claimed.push((start, end));
+            let runs = Runs::new(line);
+            let mut columns = Columns::new(line);
+            for (start, end, resolved, form) in self.matches(line, &runs, base) {
                 found.push(Reference {
                     file: file.to_owned(),
                     line: index + 1,
-                    column: line[..start].chars().count() + 1,
+                    column: columns.at(start),
                     matched: line[start..end].to_owned(),
                     resolves_to: resolved,
                     form,
                     kind,
                     excerpt: excerpt(line),
                 });
-            };
-            for (literal, form) in [
-                (Some(self.absolute.as_str()), Form::Absolute),
-                (self.home_form.as_deref(), Form::Home),
-            ] {
-                let Some(literal) = literal else { continue };
-                for start in occurrences(line, literal) {
-                    let end = token_end(line, start + literal.len());
-                    let resolved = PathBuf::from(format!(
-                        "{}{}",
-                        self.absolute,
-                        &line[start + literal.len()..end]
-                    ));
-                    push(start, end, normalize(&resolved), form);
-                }
-            }
-            for start in occurrences(line, &self.name) {
-                let token_start = token_begin(line, start);
-                let token_end = token_end(line, start + self.name.len());
-                let token = &line[token_start..token_end];
-                if token.starts_with('/') || token.starts_with('~') || token.contains("://") {
-                    continue;
-                }
-                if token.starts_with("./") || token.starts_with("../") {
-                    let resolved = normalize(&base.join(token));
-                    if resolved.starts_with(&self.target) {
-                        push(token_start, token_end, resolved, Form::Relative);
-                    }
-                } else if let Some(root) = &self.projects_root
-                    && token.contains('/')
-                {
-                    let resolved = normalize(&root.join(token));
-                    if resolved.starts_with(&self.target) {
-                        push(token_start, token_end, resolved, Form::RootRelative);
-                    }
-                }
             }
         }
         found
     }
+
+    fn matches(&self, line: &str, runs: &Runs, base: &Path) -> Vec<(usize, usize, PathBuf, Form)> {
+        let mut found: Vec<(usize, usize, PathBuf, Form)> = Vec::new();
+        let overlaps = |found: &[(usize, usize, PathBuf, Form)], start: usize, end: usize| {
+            found.iter().any(|&(s, e, _, _)| start < e && s < end)
+        };
+        for (literal, written) in &self.absolutes {
+            for (start, _) in line.match_indices(literal.as_str()) {
+                let run_start = runs.start(start);
+                let prefix = &line[run_start..start];
+                let allowed = prefix.is_empty()
+                    || (prefix.chars().all(|character| character == '/')
+                        && line[..run_start].ends_with(':'));
+                let after = start + literal.len();
+                if !allowed || continues_name(&line[after..]) {
+                    continue;
+                }
+                let end = runs.end(line, after);
+                let resolved = normalize(&PathBuf::from(format!(
+                    "{}{}",
+                    written.display(),
+                    &line[after..end]
+                )));
+                if resolved.starts_with(written) && !overlaps(&found, start, end) {
+                    found.push((start, end, self.canonical(&resolved), Form::Absolute));
+                }
+            }
+        }
+        for prefix in HOME_PREFIXES {
+            for (rest_literal, written) in &self.home_rest {
+                let literal = format!("{prefix}/{rest_literal}");
+                for (start, _) in line.match_indices(literal.as_str()) {
+                    let after = start + literal.len();
+                    if runs.start(start) != start || continues_name(&line[after..]) {
+                        continue;
+                    }
+                    let end = runs.end(line, after);
+                    let resolved = normalize(&PathBuf::from(format!(
+                        "{}{}",
+                        written.display(),
+                        &line[after..end]
+                    )));
+                    if resolved.starts_with(written) && !overlaps(&found, start, end) {
+                        found.push((start, end, self.canonical(&resolved), Form::Home));
+                    }
+                }
+            }
+        }
+        for (offset, _) in line.match_indices("file://") {
+            let after = offset + "file://".len();
+            let end = runs.end(line, after);
+            let raw = &line[after..end];
+            if !raw.contains('%') {
+                continue;
+            }
+            let Some(decoded) = percent_decode(raw) else {
+                continue;
+            };
+            let decoded = PathBuf::from(decoded);
+            let resolved = normalize(&decoded);
+            let inside = self
+                .absolutes
+                .iter()
+                .any(|(_, written)| resolved.starts_with(written));
+            if inside && !overlaps(&found, offset, end) {
+                found.push((offset, end, self.canonical(&resolved), Form::FileUrl));
+            }
+        }
+        for (name_start, _) in line.match_indices(self.name.as_str()) {
+            let after = name_start + self.name.len();
+            if continues_name(&line[after..]) {
+                continue;
+            }
+            let start = runs.start(name_start);
+            let end = runs.end(line, after);
+            if end - start > MAX_TOKEN || overlaps(&found, start, end) {
+                continue;
+            }
+            let text = &line[start..end];
+            let before = &line[..start];
+            if text.starts_with('/')
+                || text.starts_with('~')
+                || text.starts_with('$')
+                || text.starts_with('%')
+                || before.ends_with(':')
+                || before.ends_with("[[")
+                || before.ends_with('#')
+            {
+                continue;
+            }
+            for (trim_start, candidate) in candidates(text) {
+                if !candidate.contains('/') {
+                    continue;
+                }
+                let candidate_start = start + trim_start;
+                let candidate_end = candidate_start + candidate.len();
+                let resolved = normalize(&base.join(candidate));
+                if self.inside(&resolved) {
+                    found.push((candidate_start, candidate_end, resolved, Form::Relative));
+                    break;
+                }
+                if candidate.starts_with("./") || candidate.starts_with("../") {
+                    continue;
+                }
+                if let Some(root) = &self.projects_root {
+                    let resolved = normalize(&root.join(candidate));
+                    if self.inside(&resolved) {
+                        found.push((candidate_start, candidate_end, resolved, Form::RootRelative));
+                        break;
+                    }
+                }
+            }
+        }
+        found.sort_by_key(|&(start, ..)| start);
+        found
+    }
 }
 
-fn is_history(file: &Path) -> bool {
-    file.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| HISTORY_EXTENSIONS.contains(&extension))
+const MAX_TOKEN: usize = 4096;
+
+struct Runs {
+    starts: Vec<usize>,
+    ends: Vec<usize>,
 }
 
-fn occurrences<'a>(line: &'a str, literal: &'a str) -> impl Iterator<Item = usize> + 'a {
-    line.match_indices(literal)
-        .map(|(start, _)| start)
-        .filter(move |&start| !continues_name(&line[start + literal.len()..]))
+impl Runs {
+    fn new(line: &str) -> Self {
+        let length = line.len();
+        let mut starts = vec![0; length + 1];
+        let mut ends = vec![0; length + 1];
+        let mut run_start = 0;
+        let mut previous_path = false;
+        for (index, character) in line.char_indices() {
+            let path = is_path_char(character);
+            if path && !previous_path {
+                run_start = index;
+            }
+            for slot in &mut starts[index..index + character.len_utf8()] {
+                *slot = if path {
+                    run_start
+                } else {
+                    index + character.len_utf8()
+                };
+            }
+            previous_path = path;
+        }
+        starts[length] = if previous_path { run_start } else { length };
+        let mut run_end = length;
+        let indices: Vec<(usize, char)> = line.char_indices().collect();
+        for &(index, character) in indices.iter().rev() {
+            if !is_path_char(character) {
+                run_end = index;
+            }
+            for slot in &mut ends[index..index + character.len_utf8()] {
+                *slot = run_end;
+            }
+        }
+        ends[length] = length;
+        Self { starts, ends }
+    }
+
+    fn start(&self, byte: usize) -> usize {
+        self.starts[byte]
+    }
+
+    fn end(&self, line: &str, byte: usize) -> usize {
+        let end = self.ends[byte].max(byte);
+        byte + line[byte..end].trim_end_matches(['.', '*']).len()
+    }
+}
+
+fn candidates(text: &str) -> Vec<(usize, &str)> {
+    let mut list = vec![(0, text)];
+    let starred = text.trim_start_matches('*');
+    let offset = text.len() - starred.len();
+    let starred = starred.trim_end_matches('*');
+    if starred.len() != text.len() {
+        list.push((offset, starred));
+    }
+    let underscored = starred.trim_start_matches('_');
+    let offset2 = offset + (starred.len() - underscored.len());
+    let underscored = underscored.trim_end_matches('_');
+    if underscored.len() != starred.len() {
+        list.push((offset2, underscored));
+    }
+    list
+}
+
+fn outgoing_in_file(project: &Path, file: &Path, bytes: &[u8]) -> Vec<Reference> {
+    if bytes.iter().take(8192).any(|&byte| byte == 0) {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    if !text.contains("../") {
+        return Vec::new();
+    }
+    let base = file.parent().unwrap_or(Path::new("/"));
+    let kind = if is_history(file) {
+        Kind::History
+    } else {
+        Kind::Inside
+    };
+    let mut found = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if !line.contains("../") {
+            continue;
+        }
+        let runs = Runs::new(line);
+        let mut columns = Columns::new(line);
+        let mut last_end = 0;
+        for (offset, _) in line.match_indices("../") {
+            let start = runs.start(offset);
+            if start < last_end {
+                continue;
+            }
+            let end = runs.end(line, offset + 3);
+            last_end = end;
+            if end - start > MAX_TOKEN {
+                continue;
+            }
+            for (trim_start, candidate) in candidates(&line[start..end]) {
+                if !candidate.starts_with("../") {
+                    continue;
+                }
+                let resolved = normalize(&base.join(candidate));
+                if resolved.starts_with(project) || !resolved.exists() {
+                    break;
+                }
+                found.push(Reference {
+                    file: file.to_owned(),
+                    line: index + 1,
+                    column: columns.at(start + trim_start),
+                    matched: candidate.to_owned(),
+                    resolves_to: resolved,
+                    form: Form::Outgoing,
+                    kind,
+                    excerpt: excerpt(line),
+                });
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn is_path_char(character: char) -> bool {
+    character.is_alphanumeric()
+        || matches!(
+            character,
+            '/' | '-' | '_' | '.' | '~' | '+' | '@' | '%' | '$' | '{' | '}' | '*'
+        )
+        || is_combining(character)
+}
+
+struct Columns<'a> {
+    line: &'a str,
+    byte: usize,
+    column: usize,
+}
+
+impl<'a> Columns<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            line,
+            byte: 0,
+            column: 1,
+        }
+    }
+
+    fn at(&mut self, byte: usize) -> usize {
+        if byte < self.byte {
+            self.byte = 0;
+            self.column = 1;
+        }
+        self.column += self.line[self.byte..byte].chars().count();
+        self.byte = byte;
+        self.column
+    }
+}
+
+fn is_combining(character: char) -> bool {
+    matches!(
+        u32::from(character),
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
 }
 
 fn continues_name(rest: &str) -> bool {
     let mut characters = rest.chars();
     match characters.next() {
-        Some(character) if character.is_alphanumeric() || matches!(character, '-' | '_') => true,
-        Some('.') => characters.next().is_some_and(char::is_alphanumeric),
+        Some(character)
+            if character.is_alphanumeric()
+                || matches!(character, '-' | '_' | '+' | '~' | '@')
+                || is_combining(character) =>
+        {
+            true
+        }
+        Some('.') => characters
+            .next()
+            .is_some_and(|next| next.is_alphanumeric() || next == '_' || next == '-'),
         _ => false,
     }
 }
 
-fn is_path_char(character: char) -> bool {
-    !character.is_whitespace()
-        && !matches!(
-            character,
-            '"' | '\''
-                | '`'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '<'
-                | '>'
-                | '{'
-                | '}'
-                | ','
-                | ';'
-                | '|'
-                | '='
-        )
+pub fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
-fn token_begin(line: &str, from: usize) -> usize {
-    line[..from]
-        .char_indices()
-        .rev()
-        .find(|&(_, character)| !is_path_char(character) || character == ':')
-        .map_or(0, |(index, character)| index + character.len_utf8())
+pub fn percent_encode_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
-fn token_end(line: &str, from: usize) -> usize {
-    let tail = &line[from..];
-    let length = tail
-        .char_indices()
-        .find(|&(_, character)| !is_path_char(character) || character == ':')
-        .map_or(tail.len(), |(index, _)| index);
-    let token = &tail[..length];
-    from + token.trim_end_matches(['.', '!', '?', '#']).len()
+pub fn is_history(file: &Path) -> bool {
+    let by_extension = file
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| HISTORY_EXTENSIONS.contains(&extension));
+    let by_name = file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| HISTORY_NAMES.contains(&name));
+    by_extension || by_name
 }
 
 fn excerpt(line: &str) -> String {
@@ -332,12 +791,22 @@ fn excerpt(line: &str) -> String {
     }
 }
 
+fn join(base: &Path, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() {
+        base.to_owned()
+    } else {
+        base.join(rest)
+    }
+}
+
 pub fn normalize(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
         match component {
             Component::ParentDir => {
-                result.pop();
+                if !result.pop() {
+                    result.push("..");
+                }
             }
             Component::CurDir => {}
             other => result.push(other),
@@ -350,17 +819,13 @@ pub fn normalize(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    const TARGET: &str = "/home/user/Projects/personal/tool";
+
     fn matcher() -> Matcher {
-        Matcher::new(
-            Path::new("/home/user/Projects/personal/tool"),
-            &Search {
-                target: "/home/user/Projects/personal/tool".into(),
-                roots: vec![],
-                projects_root: Some("/home/user/Projects".into()),
-                home: Some("/home/user".into()),
-                include_inside: false,
-            },
-        )
+        let mut search = Search::new(TARGET.into(), vec![]);
+        search.projects_root = Some("/home/user/Projects".into());
+        search.home = Some("/home/user".into());
+        Matcher::new(Path::new(TARGET), &search)
     }
 
     fn scan(file: &str, text: &str) -> Vec<(String, Form)> {
@@ -376,7 +841,9 @@ mod tests {
         let found = scan(
             "/home/user/Projects/personal/other/notes.md",
             "see /home/user/Projects/personal/tool/src and ~/Projects/personal/tool.\n\
-             [link](../tool/README.md) or personal/tool, not personal/tool-old",
+             [link](../tool/README.md) or personal/tool, not personal/tool-old\n\
+             $HOME/Projects/personal/tool ${HOME}/Projects/personal/tool %h/Projects/personal/tool\n\
+             file:///home/user/Projects/personal/tool/x **personal/tool**",
         );
         assert_eq!(
             found,
@@ -388,34 +855,89 @@ mod tests {
                 ("~/Projects/personal/tool".into(), Form::Home),
                 ("../tool/README.md".into(), Form::Relative),
                 ("personal/tool".into(), Form::RootRelative),
+                ("$HOME/Projects/personal/tool".into(), Form::Home),
+                ("${HOME}/Projects/personal/tool".into(), Form::Home),
+                ("%h/Projects/personal/tool".into(), Form::Home),
+                ("/home/user/Projects/personal/tool/x".into(), Form::Absolute),
+                ("personal/tool".into(), Form::RootRelative),
             ]
         );
     }
 
     #[test]
-    fn ignores_longer_names_and_other_paths() {
-        assert!(scan(
-            "/home/user/Projects/a/notes.md",
-            "/home/user/Projects/personal/tool-2 and /home/user/Projects/personal/tool.old and ../tool and tool alone"
-        )
-        .is_empty());
+    fn sibling_relative_without_dot() {
+        let found = scan(
+            "/home/user/Projects/personal/README.md",
+            "[x](tool/README.md) and tool/src",
+        );
+        assert_eq!(
+            found,
+            [
+                ("tool/README.md".into(), Form::Relative),
+                ("tool/src".into(), Form::Relative),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_look_alikes() {
+        let lines = [
+            "/home/user/Projects/personal/tool-2 /home/user/Projects/personal/tool.old",
+            "/mnt/backup/home/user/Projects/personal/tool/src",
+            "https://example.com/home/user/Projects/personal/tool",
+            "git@github.com:personal/tool github:personal/tool [[personal/tool]] #personal/tool",
+            "/home/user/Projects/personal/tool/../tool-2",
+            "../tool and tool alone and /home/user/Projects/personal/tool\u{301}",
+        ];
+        for line in lines {
+            assert!(
+                scan("/home/user/Projects/a/notes.md", line).is_empty(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_punctuation_is_not_part_of_the_path() {
+        let found = scan(
+            "/x/notes.md",
+            "~/Projects/personal/tool… and /home/user/Projects/personal/tool🦀",
+        );
+        assert_eq!(
+            found,
+            [
+                ("~/Projects/personal/tool".into(), Form::Home),
+                ("/home/user/Projects/personal/tool".into(), Form::Absolute),
+            ]
+        );
     }
 
     #[test]
     fn marks_history_files() {
-        let references = matcher().scan_file(
-            Path::new("/home/user/.agent/sessions/x.jsonl"),
-            br#"{"cwd":"/home/user/Projects/personal/tool"}"#,
-        );
-        assert_eq!(references.len(), 1);
-        assert_eq!(references[0].kind, Kind::History);
-        assert_eq!(references[0].matched, "/home/user/Projects/personal/tool");
+        for file in ["/h/.agent/sessions/x.jsonl", "/h/.zsh_history"] {
+            let references = matcher().scan_file(Path::new(file), TARGET.as_bytes());
+            assert_eq!(references.len(), 1);
+            assert_eq!(references[0].kind, Kind::History);
+        }
     }
 
     #[test]
     fn skips_binary_files() {
-        let mut bytes = b"/home/user/Projects/personal/tool".to_vec();
+        let mut bytes = TARGET.as_bytes().to_vec();
         bytes.push(0);
         assert!(matcher().scan_file(Path::new("/x/bin"), &bytes).is_empty());
+    }
+
+    #[test]
+    fn long_lines_are_linear() {
+        let line = "a/tool+".repeat(500_000);
+        let started = std::time::Instant::now();
+        matcher().scan_file(Path::new("/x/big.txt"), line.as_bytes());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn normalize_keeps_leading_parent_dirs() {
+        assert_eq!(normalize(Path::new("../a/./b/..")), Path::new("../a"));
     }
 }

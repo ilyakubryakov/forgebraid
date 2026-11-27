@@ -89,6 +89,129 @@ pub enum GitError {
     Spawn(#[from] std::io::Error),
     #[error("git {args} failed: {stderr}")]
     Failed { args: String, stderr: String },
+    #[error("git did not answer within {0} seconds")]
+    Timeout(u64),
+}
+
+pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub fn output_with_timeout(
+    mut command: Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, GitError> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let out_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stdout.read_to_end(&mut buffer);
+        buffer
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stderr.read_to_end(&mut buffer);
+        buffer
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitError::Timeout(timeout.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: out_reader.join().unwrap_or_default(),
+        stderr: err_reader.join().unwrap_or_default(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Ordinary,
+    Renamed,
+    Unmerged,
+    Untracked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub original_path: Option<String>,
+    pub staged: char,
+    pub unstaged: char,
+    pub kind: ChangeKind,
+}
+
+pub fn changed_files(dir: &Path) -> Result<Vec<ChangedFile>, GitError> {
+    let output = run(
+        dir,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--ignore-submodules=dirty",
+            "--untracked-files=all",
+        ],
+        &[0],
+    )?;
+    Ok(parse_changed_files(&output))
+}
+
+fn parse_changed_files(output: &str) -> Vec<ChangedFile> {
+    let mut files = Vec::new();
+    let mut records = output.split('\0');
+    while let Some(record) = records.next() {
+        let (kind, fields) = match record.split_once(' ') {
+            Some(("1", rest)) => (ChangeKind::Ordinary, rest),
+            Some(("2", rest)) => (ChangeKind::Renamed, rest),
+            Some(("u", rest)) => (ChangeKind::Unmerged, rest),
+            Some(("?", path)) => {
+                files.push(ChangedFile {
+                    path: path.to_owned(),
+                    original_path: None,
+                    staged: '?',
+                    unstaged: '?',
+                    kind: ChangeKind::Untracked,
+                });
+                continue;
+            }
+            _ => continue,
+        };
+        let skip = match kind {
+            ChangeKind::Ordinary => 7,
+            ChangeKind::Renamed => 8,
+            _ => 9,
+        };
+        let mut parts = fields.splitn(skip + 1, ' ');
+        let xy: Vec<char> = parts.next().unwrap_or("..").chars().collect();
+        let Some(path) = parts.nth(skip - 1) else {
+            continue;
+        };
+        let original_path = (kind == ChangeKind::Renamed)
+            .then(|| records.next().map(str::to_owned))
+            .flatten();
+        files.push(ChangedFile {
+            path: path.to_owned(),
+            original_path,
+            staged: xy.first().copied().unwrap_or('.'),
+            unstaged: xy.get(1).copied().unwrap_or('.'),
+            kind,
+        });
+    }
+    files
 }
 
 pub fn checkout_kind(dir: &Path) -> Option<CheckoutKind> {
@@ -218,11 +341,11 @@ pub(crate) fn command(dir: &Path) -> Command {
 fn run(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String, GitError> {
     // Reads must not write: --no-optional-locks keeps `git status` from refreshing the
     // index, and fsmonitor is off because it can start a daemon or run a configured hook.
-    let output = command(dir)
+    let mut command = command(dir);
+    command
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()?;
+        .args(args);
+    let output = output_with_timeout(command, READ_TIMEOUT)?;
     match output.status.code() {
         Some(code) if ok_codes.contains(&code) => {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -327,6 +450,40 @@ mod tests {
         let status = parse_status("# branch.oid (initial)\0# branch.head (detached)\0");
         assert_eq!(status.head, None);
         assert_eq!(status.branch, None);
+    }
+
+    #[test]
+    fn parses_changed_files() {
+        let output = [
+            "1 M. N... 100644 100644 100644 aaa bbb dir/a file.txt",
+            "2 R. N... 100644 100644 100644 aaa bbb R100 new name.txt",
+            "old name.txt",
+            "u UU N... 100644 100644 100644 100644 a b c conflict.txt",
+            "? new.txt",
+            "",
+        ]
+        .join("\0");
+        let files = parse_changed_files(&output);
+        let summary: Vec<_> = files
+            .iter()
+            .map(|file| {
+                (
+                    file.path.as_str(),
+                    file.original_path.as_deref(),
+                    file.staged,
+                    file.unstaged,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("dir/a file.txt", None, 'M', '.'),
+                ("new name.txt", Some("old name.txt"), 'R', '.'),
+                ("conflict.txt", None, 'U', 'U'),
+                ("new.txt", None, '?', '?'),
+            ]
+        );
     }
 
     #[test]
