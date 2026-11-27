@@ -126,3 +126,19 @@ for window manager rules.
 8. Name: **ForgeBraid**; CLI `fbraid` (`braid` is taken on crates.io); crates
    `forgebraid-core`, `forgebraid-cli`, `forgebraid-gui`. A project, its git, agents, memory
    and references are one braid that a move does not cut.
+
+## Provisional choices
+
+Made by the team while building; the owner confirms or changes them.
+
+- Agent sessions: non-interactive runs (Claude `-p`, `codex exec`) are hidden unless asked
+  for; sessions started in a subfolder or worktree belong to the project, marked as such.
+- Agent memory is browsed and linted in 1.0; editing opens the user's editor.
+- Agent terminals: optional tmux socket in the config; agents start through the user's
+  interactive shell so shell wrappers apply (argv passed as arguments, never a shell
+  string); a setting turns this off.
+- Moves: mentions relative to the projects root (`group/name`) are listed for a manual
+  check, not rewritten, because tags and notes look the same. A plan file is applied only
+  if every step is one a fresh plan of the same move would make; removing steps is allowed.
+- Git reads time out after 60 seconds; pushes never recurse into submodules.
+- New dependencies: `serde_json`, `sha2`, `zstd`, `rusqlite` (bundled SQLite).

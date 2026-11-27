@@ -18,7 +18,7 @@ Linux first; Windows and macOS later. Design: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Status
 
-Early development toward 1.0. Done: project discovery (`fbraid list`). Decisions are in
+Early development toward 1.0; progress in `docs/ROADMAP.md`. Decisions are in
 `docs/DESIGN.md`, section "Decisions"; they outrank the rest of that document.
 
 ## Personal layer
@@ -79,7 +79,12 @@ cargo test                                    # unit and integration tests (temp
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo run -p forgebraid-cli -- list --root <dir> [--json]
+cargo run -p forgebraid-cli -- refs <project> --root <dir>
+cargo run -p forgebraid-cli -- git -p <project> diff|stage|unstage|commit|fetch|pull|push
+cargo run -p forgebraid-cli -- move plan|apply|verify|rollback ...
+cargo run -p forgebraid-gui                    # binary `forgebraid`; checked by a human
 ```
 
 Config: `$XDG_CONFIG_HOME/forgebraid/config.toml` (`projects_root`, `personal_remotes`,
-for example `["github.com/alice", "git.example.org"]`).
+for example `["github.com/alice", "git.example.org"]`, `reference_roots`). Move journals
+live in `$XDG_STATE_HOME/forgebraid/journal`.
