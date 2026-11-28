@@ -105,3 +105,37 @@ jobs:
           for file in dist/*; do
             curl -sf -X POST -H "Authorization: token $TOKEN" -F "attachment=@$file" "$api/releases/$id/assets?name=$(basename "$file")" > /dev/null
           done
+
+  release-macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos]
+    runs-on: macos-arm64
+    steps:
+      - name: Checkout
+        run: |
+          rm -rf src && git init -q src && cd src
+          git fetch -q --depth 1 "https://token:${{ github.token }}@${GITHUB_SERVER_URL#https://}/${{ github.repository }}.git" "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: Build
+        working-directory: src
+        env:
+          FORGEBRAID_MAC_HOST: local
+        run: |
+          command -v cargo-about >/dev/null || cargo install --locked cargo-about
+          cargo xtask release --only macos
+      - name: Attach to the release
+        working-directory: src
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          api="${GITHUB_SERVER_URL}/api/v1/repos/${{ github.repository }}"
+          id=$(curl -sf -H "Authorization: token $TOKEN" "$api/releases/tags/$tag" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+          if [ -z "$id" ]; then
+            id=$(curl -sf -X POST -H "Authorization: token $TOKEN" -H "Content-Type: application/json" \
+              -d "{\"tag_name\":\"$tag\",\"name\":\"$tag\",\"draft\":true,\"prerelease\":$(case $tag in *-*) echo true;; *) echo false;; esac)}" \
+              "$api/releases" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+          fi
+          for file in dist/*.dmg; do
+            curl -sf -X POST -H "Authorization: token $TOKEN" -F "attachment=@$file" "$api/releases/$id/assets?name=$(basename "$file")" > /dev/null
+          done

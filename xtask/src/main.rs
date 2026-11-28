@@ -115,10 +115,12 @@ fn release(root: &Path, options: &Options) -> Result<()> {
     for artifact in &artifacts {
         println!("  {}", artifact.display());
     }
-    println!(
-        "  {} (fill in its source checksum after the tag is published)",
-        out.join("PKGBUILD").display()
-    );
+    if wanted(options, "linux") {
+        println!(
+            "  {} (fill in its source checksum after the tag is published)",
+            out.join("PKGBUILD").display()
+        );
+    }
     Ok(())
 }
 
@@ -315,6 +317,25 @@ fn linux(
 /// Builds the .app and .dmg on a Mac over ssh from the committed tree (HEAD), so the
 /// build is reproducible from git; uncommitted changes are not part of it.
 fn macos(root: &Path, version: &str, host: &str, out: &Path, notices: &Path) -> Result<PathBuf> {
+    if host == "local" {
+        let output = Command::new("sh")
+            .current_dir(root)
+            .arg("packaging/macos/build.sh")
+            .arg(version)
+            .arg(notices)
+            .arg(out)
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .map_err(|error| format!("packaging/macos/build.sh: {error}"))?;
+        if !output.status.success() {
+            return Err("the macOS build failed".into());
+        }
+        return String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .map(|line| PathBuf::from(line.trim()))
+            .ok_or_else(|| "the macOS build printed no .dmg path".into());
+    }
     let remote = "forgebraid-release";
     run_command(Command::new("ssh").args([
         host,
