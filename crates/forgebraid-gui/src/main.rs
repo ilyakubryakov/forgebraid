@@ -23,6 +23,8 @@ pub(crate) struct Args {
     root: Option<PathBuf>,
     #[arg(long, value_name = "FILE", help = "Use this ForgeBraid config file")]
     config: Option<PathBuf>,
+    #[arg(skip)]
+    default_config: Option<PathBuf>,
     #[arg(
         long,
         default_value_t = 120,
@@ -63,6 +65,12 @@ fn window_settings() -> window::Settings {
     window::Settings {
         size: Size::new(1200.0, 800.0),
         exit_on_close_request: false,
+        icon: window::icon::from_rgba(
+            include_bytes!("../../../packaging/icons/forgebraid.rgba").to_vec(),
+            64,
+            64,
+        )
+        .ok(),
         min_size: Some(Size::new(820.0, 500.0)),
         #[cfg(target_os = "linux")]
         platform_specific: window::settings::PlatformSpecific {

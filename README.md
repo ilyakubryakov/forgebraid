@@ -42,7 +42,9 @@ cargo fmt --check
 ## Configure
 
 `$XDG_CONFIG_HOME/forgebraid/config.toml` (usually `~/.config/forgebraid/config.toml`).
-Every key is optional.
+Every key is optional. The desktop app edits it in Settings and keeps your comments and
+layout; a symlinked config is written at its target. `fbraid config check` reports values
+that would make an action fail.
 
 ```toml
 projects_root = "~/Projects"
@@ -65,12 +67,19 @@ personal_remotes = ["github.com/alice", "git.example.org"]
 
 # Replace kitty: an argv template; {dir}, {title} and {class} must be whole arguments.
 # terminal = ["foot", "--app-id", "{class}", "--title", "{title}", "--working-directory", "{dir}"]
+
+# Editor for "Open in editor" and `fbraid edit`: an argv; the path is appended, or goes where
+# a whole {path} argument stands. Without it, $VISUAL or $EDITOR opens in the terminal.
+# editor = ["code", "--new-window"]
+# editor_in_terminal = false            # true for terminal editors such as nvim or hx
 ```
 
 ## Use
 
 ```sh
-fbraid list [--json]                      # every project: branch, state, remote, agents
+fbraid list [--tree] [--json]             # every project: branch, state, remote, agents
+fbraid edit [PATH] [--dry-run]            # open a project or a file in your editor
+fbraid config path|show|check             # where the config is, what it holds, what is wrong
 fbraid refs ~/Projects/group/tool         # who references this project
 fbraid git -p ~/Projects/group/tool diff|stage|unstage|commit|fetch|pull|push
 fbraid agents|sessions|memory [DIR]       # agent hub (read-only)

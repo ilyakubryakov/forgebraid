@@ -2058,7 +2058,7 @@ fn write_atomic(
     })
 }
 
-fn copy_xattrs(from: &Path, to: &Path) {
+pub(crate) fn copy_xattrs(from: &Path, to: &Path) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let (Ok(from_c), Ok(to_c)) = (

@@ -7,20 +7,19 @@ use forgebraid_core::hub::Attribution;
 use forgebraid_core::hub::instructions::{Relation, Scope, Via};
 use forgebraid_core::hub::launch::LaunchPlan;
 use forgebraid_core::hub::memory::{Location, MemoryReport, Problem};
-use iced::widget::{button, checkbox, column, container, row, scrollable, text, tooltip};
-use iced::{Element, Fill, Font};
+use iced::widget::{button, checkbox, column, container, row, scrollable, tooltip};
+use iced::{Element, Fill};
 
 use crate::agent_hub::{HubReport, OpenRequest};
 use crate::app::{Message, ProjectMessage};
 use crate::project_actions::{ProjectActivity, display_error};
 
-use super::{action_button, badge, caption, heading, mono, section};
-use crate::views::{Tone, notice};
+use super::{action_button, section};
+use crate::views::design::*;
 
 pub(super) fn panel<'a>(
     project: &'a Project,
     activity: &'a ProjectActivity,
-    has_editor: bool,
 ) -> Element<'a, Message> {
     let path = &project.path;
     let hub = &activity.hub;
@@ -40,12 +39,13 @@ pub(super) fn panel<'a>(
         column![
             notice("Work project", request.description()),
             row![
-                action_button(path, "Confirm", Some(ProjectMessage::ConfirmOpen(*id))),
+                action_button(path, "Confirm", Some(ProjectMessage::ConfirmOpen(*id)))
+                    .style(primary),
                 action_button(path, "Cancel", Some(ProjectMessage::CancelOpen)),
             ]
-            .spacing(6),
+            .spacing(8),
         ]
-        .spacing(6)
+        .spacing(8)
     });
     let body = hub.report.as_ref().map(|result| match result {
         Ok(report) => {
@@ -55,17 +55,11 @@ pub(super) fn panel<'a>(
                 .on_toggle(move |enabled| {
                     Message::Project(target.clone(), ProjectMessage::ShowNonInteractive(enabled))
                 });
-            let agents = column(Agent::ALL.into_iter().map(|agent| {
-                agent_panel(
-                    path,
-                    agent,
-                    report,
-                    enabled,
-                    hub.show_non_interactive,
-                    has_editor,
-                )
-            }))
-            .spacing(12);
+            let agents =
+                column(Agent::ALL.into_iter().map(|agent| {
+                    agent_panel(path, agent, report, enabled, hub.show_non_interactive)
+                }))
+                .spacing(12);
             column![
                 sessions_toggle,
                 (!report.sessions.ambiguous_with.is_empty()).then(|| notice(
@@ -80,16 +74,18 @@ pub(super) fn panel<'a>(
                 )),
                 agents,
                 drift(path, report, hub.expanded_drift),
-                memory(path, &report.memory, has_editor && enabled),
+                memory(path, &report.memory, enabled),
             ]
-            .spacing(14)
+            .spacing(12)
             .into()
         }
         Err(error) => notice("Could not load agent hub", error),
     });
     section(
         "Agent hub",
-        column![load, confirmation, body].spacing(8).into(),
+        column![load.style(primary), confirmation, body]
+            .spacing(8)
+            .into(),
     )
 }
 
@@ -99,7 +95,6 @@ fn agent_panel<'a>(
     report: &'a HubReport,
     enabled: bool,
     include_non_interactive: bool,
-    has_editor: bool,
 ) -> Element<'a, Message> {
     let status = report
         .instructions
@@ -127,7 +122,7 @@ fn agent_panel<'a>(
                     )
                 },
             ))
-            .spacing(3);
+            .spacing(4);
             column![
                 row![
                     badge(scope, Tone::Neutral),
@@ -139,13 +134,13 @@ fn agent_panel<'a>(
                             .to_string()
                     )
                     .width(Fill),
-                    edit_button(&contained, &file.path, has_editor && enabled),
+                    edit_button(&contained, &file.path, enabled),
                 ]
-                .spacing(5)
+                .spacing(4)
                 .wrap(),
                 imports,
             ]
-            .spacing(3)
+            .spacing(4)
             .into()
         }))
         .spacing(4);
@@ -184,7 +179,7 @@ fn agent_panel<'a>(
                 .as_ref()
                 .map(|cwd| mono(cwd.display().to_string())),
         ]
-        .spacing(3)
+        .spacing(4)
         .into()
     }))
     .spacing(4);
@@ -206,7 +201,6 @@ fn agent_panel<'a>(
                 .as_deref()
                 .or(session.started.as_deref())
                 .unwrap_or("Time unknown"),
-            &status,
             if session.interactive {
                 "Interactive"
             } else {
@@ -225,15 +219,27 @@ fn agent_panel<'a>(
         .join(" · ");
         row![
             column![
-                heading(display_error(title), 13),
-                caption(display_error(details), 12),
+                row![
+                    heading(display_error(title), BODY).width(Fill),
+                    badge(
+                        status,
+                        if session.live.is_some() {
+                            Tone::Success
+                        } else {
+                            Tone::Neutral
+                        }
+                    ),
+                ]
+                .spacing(8)
+                .wrap(),
+                caption(display_error(details), SMALL),
                 session
                     .cwd
                     .as_ref()
                     .filter(|cwd| cwd.as_path() != path)
                     .map(|cwd| mono(cwd.display().to_string())),
             ]
-            .spacing(3)
+            .spacing(4)
             .width(Fill),
             launch_button(path, "Resume", report.resume_plan(index), enabled),
         ]
@@ -241,7 +247,7 @@ fn agent_panel<'a>(
         .wrap()
         .into()
     }))
-    .spacing(7);
+    .spacing(8);
     let session_content: Element<'_, Message> = if sessions.len() > 6 {
         scrollable(session_rows).height(250).width(Fill).into()
     } else {
@@ -249,7 +255,7 @@ fn agent_panel<'a>(
     };
     column![
         row![
-            heading(agent.name(), 17).width(Fill),
+            heading(agent.name(), SECTION).width(Fill),
             launch_button(
                 path,
                 "New session",
@@ -265,31 +271,32 @@ fn agent_panel<'a>(
         status.and_then(|status| status
             .trust_level
             .as_deref()
-            .map(|level| caption(format!("Trust: {level}"), 12))
-            .or_else(|| status
-                .trusted
-                .map(|trusted| caption(if trusted { "Trusted" } else { "Trust required" }, 12)))),
+            .map(|level| caption(format!("Trust: {level}"), SMALL))
+            .or_else(|| status.trusted.map(|trusted| caption(
+                if trusted { "Trusted" } else { "Trust required" },
+                SMALL
+            )))),
         if status.is_some_and(|status| status.configured) {
-            "Configured"
+            badge("Configured", Tone::Success)
         } else {
-            "No configuration detected"
+            caption("No configuration detected", SMALL).into()
         },
-        heading("Instruction files", 13),
+        heading("Instruction files", SMALL),
         (!report
             .instructions
             .files
             .iter()
             .any(|file| file.agents.contains(&agent)))
-        .then(|| caption("No instruction files found.", 13)),
+        .then(|| caption("No instruction files found.", SMALL)),
         files,
-        heading("Sessions", 13),
+        heading("Sessions", SMALL),
         sessions
             .is_empty()
-            .then(|| caption("No matching sessions.", 13)),
+            .then(|| caption("No matching sessions.", SMALL)),
         standalone,
         session_content,
     ]
-    .spacing(6)
+    .spacing(8)
     .into()
 }
 
@@ -332,7 +339,7 @@ fn launch_button(
         container(mono(preview)).max_width(560).padding(6),
         tooltip::Position::Bottom,
     )
-    .style(container::rounded_box)
+    .style(surface)
     .into()
 }
 
@@ -346,7 +353,7 @@ fn edit_button(path: &Path, file: &Path, enabled: bool) -> button::Button<'stati
 
 fn drift<'a>(path: &Path, report: &'a HubReport, expanded: Option<usize>) -> Element<'a, Message> {
     if report.instructions.drift.is_empty() {
-        return caption("No instruction pairs to compare.", 13).into();
+        return caption("No instruction pairs to compare.", SMALL).into();
     }
     let rows = column(
         report
@@ -388,27 +395,22 @@ fn drift<'a>(path: &Path, report: &'a HubReport, expanded: Option<usize>) -> Ele
                             Some(ProjectMessage::ToggleDrift(index))
                         )),
                     ]
-                    .spacing(7)
+                    .spacing(8)
                     .wrap(),
                     (expanded == Some(index)).then(|| -> Element<'_, Message> {
                         diff.map_or_else(
-                            || caption("A diff is unavailable for these files.", 13).into(),
-                            |diff| {
-                                scrollable(text(diff).font(Font::MONOSPACE).size(12))
-                                    .width(Fill)
-                                    .height(190)
-                                    .into()
-                            },
+                            || caption("A diff is unavailable for these files.", SMALL).into(),
+                            |diff| super::git_actions::diff_content(diff, 192),
                         )
                     }),
                 ]
-                .spacing(5)
+                .spacing(4)
                 .into()
             }),
     )
-    .spacing(7);
-    column![heading("Instruction drift", 17), rows]
-        .spacing(7)
+    .spacing(8);
+    column![heading("Instruction drift", SECTION), rows]
+        .spacing(8)
         .into()
 }
 
@@ -450,23 +452,23 @@ fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'
                         .display()
                         .to_string()
                 ),
-                file.name.as_ref().map(|name| heading(name.as_str(), 13)),
+                file.name.as_ref().map(|name| heading(name.as_str(), SMALL)),
                 file.description
                     .as_ref()
-                    .map(|description| caption(description.as_str(), 12)),
+                    .map(|description| caption(description.as_str(), SMALL)),
                 file.modified
                     .as_ref()
-                    .map(|modified| caption(modified.as_str(), 12)),
+                    .map(|modified| caption(modified.as_str(), SMALL)),
             ]
             .width(Fill)
-            .spacing(2),
+            .spacing(4),
             edit_button(path, &file.path, enabled),
         ]
-        .spacing(6)
+        .spacing(8)
         .wrap()
         .into()
     }))
-    .spacing(6);
+    .spacing(8);
     let index = column(report.index.iter().map(|entry| {
         caption(
             format!(
@@ -482,9 +484,9 @@ fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'
         )
         .into()
     }))
-    .spacing(3);
+    .spacing(4);
     column![
-        heading("Claude Code memory", 17),
+        heading("Claude Code memory", SECTION),
         location,
         if report.exists {
             mono(report.dir.display().to_string())
@@ -498,15 +500,15 @@ fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'
                 .any(|issue| matches!(issue, Problem::NoIndex)))
         .then(|| {
             row![
-                heading("MEMORY.md", 13),
+                heading("MEMORY.md", SMALL),
                 edit_button(path, &report.dir.join("MEMORY.md"), enabled)
             ]
-            .spacing(6)
+            .spacing(8)
         }),
         index,
         problems,
         files,
     ]
-    .spacing(7)
+    .spacing(8)
     .into()
 }

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +10,7 @@ use forgebraid_core::hub::live::{self, ProcTable};
 use forgebraid_core::hub::memory::{self, MemoryReport};
 use forgebraid_core::hub::{self, AgentHomes, SessionOptions, SessionReport, claude};
 
-use crate::project_actions::{self, OpenAction, display_error};
+use crate::project_actions::{self, OpenAction, OpenError, display_error};
 
 #[derive(Debug, Clone)]
 pub enum OpenRequest {
@@ -20,12 +19,15 @@ pub enum OpenRequest {
 }
 
 impl OpenRequest {
-    pub fn run(&self, project: &Path, editor: Option<&OsStr>) -> Result<(), String> {
+    pub fn run(&self, project: &Path, config: &Config) -> Result<(), OpenError> {
         match self {
             Self::Launch(plan) => {
                 if let Mode::Resume(id) = &plan.mode {
-                    let homes = AgentHomes::from_env()
-                        .ok_or("Cannot check if the agent session is still running.")?;
+                    let homes = AgentHomes::from_env().ok_or_else(|| {
+                        OpenError::Other(
+                            "Cannot check if the agent session is still running.".into(),
+                        )
+                    })?;
                     let procs = ProcTable::read(&homes.proc_root);
                     let mut report = hub::sessions(
                         &homes,
@@ -41,15 +43,17 @@ impl OpenRequest {
                     if let Some(session) = report.sessions.iter().find(|session| session.id == *id)
                     {
                         if session.live.is_some() || session.live_unverified {
-                            return Err("This session may be running. Return to its terminal or refresh the agent hub.".into());
+                            return Err("This session may be running. Return to its terminal or refresh the agent hub.".to_owned().into());
                         }
                     } else {
-                        return Err("The session no longer appears for this project. Refresh the agent hub.".into());
+                        return Err("The session no longer appears for this project. Refresh the agent hub.".to_owned().into());
                     }
                 }
-                launch::spawn(plan).map(|_| ()).map_err(display_error)
+                launch::spawn(plan)
+                    .map(|_| ())
+                    .map_err(|error| OpenError::Other(display_error(error)))
             }
-            Self::EditFile(path) => project_actions::open(path, OpenAction::Editor, editor),
+            Self::EditFile(path) => project_actions::open(path, OpenAction::Editor, config),
         }
     }
 

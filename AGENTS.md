@@ -78,7 +78,9 @@ cargo build                                   # whole workspace
 cargo test                                    # unit and integration tests (temp trees only)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-cargo run -p forgebraid-cli -- list --root <dir> [--json]
+cargo run -p forgebraid-cli -- list --root <dir> [--tree] [--json]
+cargo run -p forgebraid-cli -- edit [PATH] --dry-run
+cargo run -p forgebraid-cli -- config path|show|check
 cargo run -p forgebraid-cli -- refs <project> --root <dir>
 cargo run -p forgebraid-cli -- git -p <project> diff|stage|unstage|commit|fetch|pull|push
 cargo run -p forgebraid-cli -- move plan|adopt|apply|verify|rollback ...
@@ -92,5 +94,6 @@ cargo run -p forgebraid-gui                    # binary `forgebraid`; checked by
 
 Config: `$XDG_CONFIG_HOME/forgebraid/config.toml` (`projects_root`, `personal_remotes`,
 for example `["github.com/alice", "git.example.org"]`, `reference_roots`, `tmux_socket`,
-`launch_via_shell`, `terminal`, `source_dir`, `upstream_remote`). Move journals
+`launch_via_shell`, `terminal`, `editor`, `editor_in_terminal`, `source_dir`,
+`upstream_remote`); the GUI writes it through `Config::save`, which keeps comments. Move journals
 live in `$XDG_STATE_HOME/forgebraid/journal`.

@@ -36,8 +36,26 @@ enum Command {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = ScanOptions::default().max_depth)]
         max_depth: usize,
+        /// Show projects as a folder tree
+        #[arg(long)]
+        tree: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Open a project folder or a file in the configured editor
+    Edit {
+        #[arg(value_name = "PATH", default_value = ".")]
+        path: PathBuf,
+        /// Print the command instead of starting it
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The config file: where it is, what it holds, what is wrong with it
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
     },
     /// Find every reference to a project's path (read-only)
     Refs {
@@ -127,6 +145,19 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum ConfigAction {
+    /// Print the path of the config file in use
+    Path,
+    /// Print the settings as TOML (or JSON)
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report values that would make an action fail; exits with 1 if there are any
+    Check,
+}
+
+#[derive(Subcommand)]
 enum GitAction {
     /// Show unstaged changes, or staged ones with --staged
     Diff {
@@ -171,11 +202,19 @@ enum GitAction {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     selfcmd::confirm_start();
+    let config_path = cli.config.clone().or_else(Config::default_path);
+    let command = match cli.command {
+        Command::Config { action } => {
+            return config_command(action, config_path, || load_config(cli.config.as_deref()));
+        }
+        command => command,
+    };
     let config = load_config(cli.config.as_deref())?;
-    match cli.command {
+    match command {
         Command::List {
             root,
             max_depth,
+            tree,
             json,
         } => {
             let root = root
@@ -186,12 +225,54 @@ fn main() -> Result<()> {
                 ..ScanOptions::default()
             };
             let catalogue = scan(&root, &config, &options)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&catalogue)?);
-            } else {
-                print_table(&catalogue);
+            match (json, tree) {
+                (true, false) => println!("{}", serde_json::to_string_pretty(&catalogue)?),
+                (true, true) => {
+                    #[derive(serde::Serialize)]
+                    struct WithTree<'a> {
+                        #[serde(flatten)]
+                        catalogue: &'a Catalogue,
+                        tree: Vec<forgebraid_core::tree::Node>,
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&WithTree {
+                            tree: forgebraid_core::tree::tree(&catalogue),
+                            catalogue: &catalogue,
+                        })?
+                    );
+                }
+                (false, false) => {
+                    print_table(&catalogue, catalogue.projects.iter().map(row).collect())
+                }
+                (false, true) => print_table(&catalogue, tree_rows(&catalogue)),
             }
         }
+        Command::Edit {
+            path,
+            dry_run,
+            json,
+        } => {
+            let plan = forgebraid_core::editor::plan(&config, &path)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else if dry_run {
+                let words: Vec<String> = plan
+                    .argv
+                    .iter()
+                    .map(|word| word.to_string_lossy().into_owned())
+                    .collect();
+                println!(
+                    "cd {} && {}",
+                    forgebraid_core::args::join(&[plan.dir.to_string_lossy()]),
+                    forgebraid_core::args::join(&words)
+                );
+            }
+            if !dry_run {
+                forgebraid_core::editor::spawn(&plan)?;
+            }
+        }
+        Command::Config { .. } => unreachable!("handled before the config is required"),
         Command::Refs {
             project,
             root,
@@ -407,6 +488,44 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn config_command(
+    action: ConfigAction,
+    path: Option<PathBuf>,
+    load: impl FnOnce() -> Result<Config>,
+) -> Result<()> {
+    match action {
+        ConfigAction::Path => match path {
+            Some(path) => println!("{}", path.display()),
+            None => anyhow::bail!("cannot find the config folder: set XDG_CONFIG_HOME or HOME"),
+        },
+        ConfigAction::Show { json } => {
+            let config = load()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&config)?);
+            } else {
+                print!("{}", toml::to_string(&config)?);
+            }
+        }
+        ConfigAction::Check => {
+            let problems: Vec<String> = match load() {
+                Ok(config) => config
+                    .problems()
+                    .into_iter()
+                    .map(|problem| format!("{}: {}", problem.key, problem.message))
+                    .collect(),
+                Err(error) => vec![error.to_string()],
+            };
+            for problem in &problems {
+                println!("{problem}");
+            }
+            if !problems.is_empty() {
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_git(project: &std::path::Path, config: &Config, action: GitAction) -> Result<()> {
     match action {
         GitAction::Diff { staged } => {
@@ -451,8 +570,46 @@ fn load_config(path: Option<&std::path::Path>) -> Result<Config> {
     }
 }
 
-fn print_table(catalogue: &Catalogue) {
-    let rows: Vec<[String; 5]> = catalogue.projects.iter().map(row).collect();
+fn tree_rows(catalogue: &Catalogue) -> Vec<[String; 5]> {
+    fn walk(
+        catalogue: &Catalogue,
+        nodes: &[forgebraid_core::tree::Node],
+        depth: usize,
+        rows: &mut Vec<[String; 5]>,
+    ) {
+        use forgebraid_core::tree::NodeKind;
+        for node in nodes {
+            let indent = "  ".repeat(depth);
+            let mut cells = match node.kind {
+                NodeKind::Project(index) => row(&catalogue.projects[index]),
+                NodeKind::Group(_) | NodeKind::Folder => [
+                    String::new(),
+                    String::new(),
+                    format!("{} projects", node.projects),
+                    String::new(),
+                    String::new(),
+                ],
+            };
+            cells[0] = match node.kind {
+                NodeKind::Project(_) => format!("{indent}{}", node.name),
+                NodeKind::Group(_) => format!("{indent}{}/ (group)", node.name),
+                NodeKind::Folder => format!("{indent}{}/", node.name),
+            };
+            rows.push(cells);
+            walk(catalogue, &node.children, depth + 1, rows);
+        }
+    }
+    let mut rows = Vec::new();
+    walk(
+        catalogue,
+        &forgebraid_core::tree::tree(catalogue),
+        0,
+        &mut rows,
+    );
+    rows
+}
+
+fn print_table(catalogue: &Catalogue, rows: Vec<[String; 5]>) {
     let header = ["PROJECT", "BRANCH", "STATE", "REMOTE", "AGENTS"].map(String::from);
     let mut widths = header.clone().map(|cell| cell.chars().count());
     for row in &rows {

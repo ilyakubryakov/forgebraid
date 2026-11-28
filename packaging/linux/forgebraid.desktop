@@ -4,6 +4,7 @@ Name=ForgeBraid
 GenericName=Project manager
 Comment=Projects, git and coding agents in one place; safe moves with rollback
 Exec=forgebraid
+Icon=forgebraid
 Terminal=false
 Categories=Development;
 StartupWMClass=forgebraid

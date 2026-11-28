@@ -54,26 +54,6 @@ impl fmt::Display for ProjectKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Sort {
-    #[default]
-    Group,
-    Name,
-}
-
-impl Sort {
-    pub const ALL: [Self; 2] = [Self::Group, Self::Name];
-}
-
-impl fmt::Display for Sort {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Group => "Group",
-            Self::Name => "Name",
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub enum GitFilter {
     Dirty,
@@ -222,22 +202,6 @@ impl Filters {
 
 pub struct Placement {
     pub group: Option<PathBuf>,
-    ancestry: Vec<(String, PathBuf)>,
-}
-
-impl Placement {
-    pub fn depth(&self) -> usize {
-        self.ancestry.len() - 1
-    }
-
-    pub fn visible_depth(&self, visible: &std::collections::HashSet<&Path>) -> usize {
-        self.ancestry
-            .iter()
-            .rev()
-            .skip(1)
-            .take_while(|(_, path)| visible.contains(path.as_path()))
-            .count()
-    }
 }
 
 pub fn placements(projects: &[Project]) -> Vec<Placement> {
@@ -248,7 +212,6 @@ pub fn placements(projects: &[Project]) -> Vec<Placement> {
     projects
         .iter()
         .map(|project| {
-            let mut path = vec![project];
             let mut child = project;
             while let Some(parent) = child
                 .nested_in
@@ -259,16 +222,10 @@ pub fn placements(projects: &[Project]) -> Vec<Placement> {
                         && child.relative.starts_with(&parent.relative)
                 })
             {
-                path.push(parent);
                 child = parent;
             }
             Placement {
                 group: child.group.clone(),
-                ancestry: path
-                    .into_iter()
-                    .rev()
-                    .map(|item| (name(item).to_lowercase(), item.relative.clone()))
-                    .collect(),
             }
         })
         .collect()
@@ -315,38 +272,18 @@ pub fn matching_indices(
     projects: &[Project],
     placements: &[Placement],
     filters: &Filters,
-    sort: Sort,
 ) -> Vec<usize> {
     let query = filters.search.to_lowercase();
     let terms: Vec<_> = query.split_whitespace().collect();
-    let mut matches: Vec<_> = projects
+    projects
         .iter()
         .enumerate()
-        .filter(|(index, project)| {
-            filters.matches(project, placements[*index].group.as_deref(), &terms)
+        .filter_map(|(index, project)| {
+            filters
+                .matches(project, placements[index].group.as_deref(), &terms)
+                .then_some(index)
         })
-        .map(|(index, project)| {
-            let placement = &placements[index];
-            let group = placement
-                .group
-                .as_deref()
-                .map(|path| (path.to_string_lossy().to_lowercase(), path));
-            (
-                index,
-                group,
-                &placement.ancestry,
-                name(project).to_lowercase(),
-                &project.relative,
-            )
-        })
-        .collect();
-
-    matches.sort_unstable_by(|left, right| match sort {
-        Sort::Group => (&left.1, left.2).cmp(&(&right.1, right.2)),
-        Sort::Name => (&left.3, left.4).cmp(&(&right.3, right.4)),
-    });
-
-    matches.into_iter().map(|(index, ..)| index).collect()
+        .collect()
 }
 
 fn matches_search(project: &Project, terms: &[&str]) -> bool {
@@ -417,8 +354,8 @@ mod tests {
     use forgebraid_core::git::{Changes, CheckoutKind, GitState, Remote};
     use forgebraid_core::remote::RemoteLocation;
 
-    fn matching_indices(projects: &[Project], filters: &Filters, sort: Sort) -> Vec<usize> {
-        super::matching_indices(projects, &placements(projects), filters, sort)
+    fn matching_indices(projects: &[Project], filters: &Filters) -> Vec<usize> {
+        super::matching_indices(projects, &placements(projects), filters)
     }
 
     fn project(root: &Path, relative: &str, group: Option<&str>) -> Project {
@@ -487,21 +424,14 @@ mod tests {
                 search: query.into(),
                 ..Filters::default()
             };
-            assert_eq!(
-                matching_indices(&projects, &filters, Sort::Group),
-                [0],
-                "{query}"
-            );
+            assert_eq!(matching_indices(&projects, &filters), [0], "{query}");
         }
         for query in ["tools unknown", "abc123", "token=hidden"] {
             let filters = Filters {
                 search: query.into(),
                 ..Filters::default()
             };
-            assert!(
-                matching_indices(&projects, &filters, Sort::Group).is_empty(),
-                "{query}"
-            );
+            assert!(matching_indices(&projects, &filters).is_empty(), "{query}");
         }
     }
 
@@ -520,7 +450,7 @@ mod tests {
         ];
 
         for (kind, indices) in [
-            (ProjectKind::All, vec![1, 0, 3, 2]),
+            (ProjectKind::All, vec![0, 1, 2, 3]),
             (ProjectKind::Work, vec![0]),
             (ProjectKind::NoGit, vec![1]),
             (ProjectKind::Personal, vec![2]),
@@ -530,7 +460,7 @@ mod tests {
                 kind,
                 ..Filters::default()
             };
-            assert_eq!(matching_indices(&projects, &filters, Sort::Group), indices);
+            assert_eq!(matching_indices(&projects, &filters), indices);
         }
     }
 
@@ -549,7 +479,7 @@ mod tests {
         };
         assert_eq!(ProjectKind::of(&projects[0]), ProjectKind::Work);
         assert_eq!(ProjectKind::of(&projects[1]), ProjectKind::Work);
-        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [0, 1]);
+        assert_eq!(matching_indices(&projects, &filters), [0, 1]);
     }
 
     #[test]
@@ -621,27 +551,24 @@ mod tests {
             ahead_or_behind: true,
             ..Filters::default()
         };
-        assert_eq!(
-            matching_indices(&projects, &filters, Sort::Group),
-            [5, 0, 1]
-        );
+        assert_eq!(matching_indices(&projects, &filters), [0, 1, 5]);
         filters.dirty = true;
-        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [0, 1]);
+        assert_eq!(matching_indices(&projects, &filters), [0, 1]);
         filters.agents = vec![Agent::ClaudeCode, Agent::Codex];
-        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [0]);
+        assert_eq!(matching_indices(&projects, &filters), [0]);
         filters = Filters {
             no_upstream: true,
             ..Filters::default()
         };
-        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [2]);
+        assert_eq!(matching_indices(&projects, &filters), [2]);
         filters.agents = vec![Agent::Antigravity];
-        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [2]);
+        assert_eq!(matching_indices(&projects, &filters), [2]);
         filters.agents.clear();
         filters.no_upstream = false;
         filters.upstream_gone = true;
-        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [6]);
+        assert_eq!(matching_indices(&projects, &filters), [6]);
         filters.no_upstream = true;
-        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [2, 6]);
+        assert_eq!(matching_indices(&projects, &filters), [2, 6]);
     }
 
     #[test]
@@ -660,8 +587,8 @@ mod tests {
             project(root, "ungrouped", None),
         ];
         let placements = placements(&projects);
-        assert_eq!(placements[1].depth(), 1);
-        assert_eq!(placements[2].depth(), 2);
+        assert_eq!(placements[1].group.as_deref(), Some(Path::new("tools")));
+        assert_eq!(placements[2].group.as_deref(), Some(Path::new("tools")));
         assert_eq!(
             group_options(&placements),
             [
@@ -674,16 +601,9 @@ mod tests {
             group: GroupFilter::Group("tools".into()),
             ..Filters::default()
         };
-        assert_eq!(
-            matching_indices(&projects, &filters, Sort::Group),
-            [3, 1, 2, 0]
-        );
-        assert_eq!(
-            matching_indices(&projects, &filters, Sort::Name),
-            [2, 3, 0, 1]
-        );
+        assert_eq!(matching_indices(&projects, &filters), [0, 1, 2, 3]);
         filters.search = "zebra".into();
-        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [1, 2]);
+        assert_eq!(matching_indices(&projects, &filters), [1, 2]);
     }
 
     #[test]
@@ -715,28 +635,6 @@ mod tests {
             hosting: HostingFilter::Host("mirror.example".into()),
             ..Filters::default()
         };
-        assert_eq!(matching_indices(&projects, &filters, Sort::Group), [0]);
-    }
-
-    #[test]
-    fn sorts_groups_and_names_with_deterministic_ties() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = [
-            project(dir.path(), "b/Alpha", Some("b")),
-            project(dir.path(), "a/Zeta", Some("a")),
-            project(dir.path(), "a/alpha", Some("a")),
-            project(dir.path(), "zulu", None),
-            project(dir.path(), "Nested/Branched", None),
-            project(dir.path(), "A/gnu", Some("A")),
-        ];
-        let filters = Filters::default();
-        assert_eq!(
-            matching_indices(&projects, &filters, Sort::Group),
-            [4, 3, 5, 2, 1, 0]
-        );
-        assert_eq!(
-            matching_indices(&projects, &filters, Sort::Name),
-            [2, 0, 4, 5, 1, 3]
-        );
+        assert_eq!(matching_indices(&projects, &filters), [0]);
     }
 }

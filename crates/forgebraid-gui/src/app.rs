@@ -1,16 +1,22 @@
 mod operations;
+mod settings;
+mod tree;
+
+pub use settings::{EDITOR_INPUT, ListField, Settings, SettingsMessage, TextField, ToggleField};
+pub use tree::{SEARCH, TREE_ROW_HEIGHT, TreeAction};
 
 pub use operations::OPERATION_SCROLL;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use forgebraid_core::agents::Agent;
+use forgebraid_core::discovery::Catalogue;
 use forgebraid_core::references::{self, Report};
+use forgebraid_core::tree::{Node, NodeKind, tree_of};
 use forgebraid_core::{Config, Project, ScanOptions, scan};
 use iced::widget::operation::snap_to;
 use iced::widget::scrollable::RelativeOffset;
@@ -20,7 +26,7 @@ use iced::{Subscription, Task, Theme, window};
 use crate::Args;
 use crate::agent_hub::{self, HubReport, OpenRequest};
 use crate::catalogue::{
-    self, Filters, GitFilter, GroupFilter, HostingFilter, Placement, ProjectKind, Sort,
+    self, Filters, GitFilter, GroupFilter, HostingFilter, Placement, ProjectKind,
 };
 use crate::management;
 use crate::project_actions::{
@@ -44,16 +50,20 @@ pub enum Message {
     Hosting(HostingFilter),
     GitFilter(GitFilter, bool),
     Agent(Agent, bool),
-    Sort(Sort),
+    Tree(TreeAction),
+    FocusSearch,
+    FilterOptions,
+    Tab(ProjectTab),
+    Settings(SettingsMessage),
     ClearFilters,
     Select(PathBuf),
     Theme(ThemeChoice),
     ThemeLoaded(Result<Theme, String>),
     Project(PathBuf, ProjectMessage),
     GitFinished(PathBuf, Result<GitCompletion, String>),
-    ReferencesFound(PathBuf, Result<Arc<Report>, String>),
-    OpenFinished(PathBuf, Result<(), String>),
-    HubLoaded(PathBuf, Result<Arc<HubReport>, String>),
+    ReferencesFound(PathBuf, u64, Result<Arc<Report>, String>),
+    OpenFinished(PathBuf, u64, Result<(), project_actions::OpenError>),
+    HubLoaded(PathBuf, u64, Result<Arc<HubReport>, String>),
     CheckLiveSessions,
     Manage(management::Message),
     DismissCreateNotice,
@@ -69,6 +79,7 @@ pub enum Message {
 pub enum ProjectMessage {
     Git(GitAction),
     CloseDiff,
+    SelectDiffFile(Option<usize>),
     EditCommit(text_editor::Action),
     SelectPushRemote(String),
     PreparePush(String),
@@ -85,14 +96,58 @@ pub enum ProjectMessage {
     CancelOpen,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProjectTab {
+    #[default]
+    Overview,
+    Git,
+    Agents,
+    References,
+}
+
+impl ProjectTab {
+    pub const ALL: [Self; 4] = [Self::Overview, Self::Git, Self::Agents, Self::References];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Git => "Git",
+            Self::Agents => "Agents",
+            Self::References => "References",
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Snapshot {
-    pub root: PathBuf,
-    pub projects: Vec<Project>,
-    pub unreadable: Vec<PathBuf>,
+    pub catalogue: Catalogue,
     written_root: PathBuf,
     pub config: Config,
     self_source: Option<PathBuf>,
+}
+
+impl Clone for Snapshot {
+    fn clone(&self) -> Self {
+        let Catalogue {
+            root,
+            projects,
+            groups,
+            unreadable,
+            skipped_symlinks,
+        } = &self.catalogue;
+        Self {
+            catalogue: Catalogue {
+                root: root.clone(),
+                projects: projects.clone(),
+                groups: groups.clone(),
+                unreadable: unreadable.clone(),
+                skipped_symlinks: skipped_symlinks.clone(),
+            },
+            written_root: self.written_root.clone(),
+            config: self.config.clone(),
+            self_source: self.self_source.clone(),
+        }
+    }
 }
 
 pub struct App {
@@ -101,7 +156,13 @@ pub struct App {
     pub scanning: bool,
     pub scan_error: Option<String>,
     pub filters: Filters,
-    pub sort: Sort,
+    pub tree: Vec<Node>,
+    pub tree_state: tree::TreeState,
+    pub filter_options: bool,
+    pub tab: ProjectTab,
+    pub settings: Option<Settings>,
+    config_revision: u64,
+    discard_scan: bool,
     placements: Vec<Placement>,
     pub groups: Vec<GroupFilter>,
     pub hosts: Vec<HostingFilter>,
@@ -120,7 +181,6 @@ pub struct App {
     pub create_notice: Option<String>,
     activity: HashMap<PathBuf, ProjectActivity>,
     empty_activity: ProjectActivity,
-    pub editor: Option<OsString>,
     pub theme_choice: ThemeChoice,
     pub theme_file: Option<PathBuf>,
     file_theme: Option<Theme>,
@@ -128,7 +188,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(args: Args, theme_file: Option<PathBuf>) -> (Self, Task<Message>) {
+    pub fn new(mut args: Args, theme_file: Option<PathBuf>) -> (Self, Task<Message>) {
+        if args.config.is_none() && args.default_config.is_none() {
+            args.default_config = Config::default_path();
+        }
+        for path in [&mut args.config, &mut args.default_config]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(absolute) = std::path::absolute(&*path) {
+                *path = absolute;
+            }
+        }
         let (theme_file, mut theme_error) = match theme_file.map(std::path::absolute).transpose() {
             Ok(path) => (path, None),
             Err(error) => (
@@ -151,7 +222,13 @@ impl App {
             scanning: false,
             scan_error: None,
             filters: Filters::default(),
-            sort: Sort::default(),
+            tree: Vec::new(),
+            tree_state: tree::TreeState::default(),
+            filter_options: false,
+            tab: ProjectTab::default(),
+            settings: None,
+            config_revision: 0,
+            discard_scan: false,
             placements: Vec::new(),
             groups: vec![GroupFilter::All],
             hosts: vec![HostingFilter::All],
@@ -170,7 +247,6 @@ impl App {
             create_notice: None,
             activity: HashMap::new(),
             empty_activity: ProjectActivity::default(),
-            editor: project_actions::preferred_editor(),
             theme_choice: if theme_file.is_some() {
                 ThemeChoice::File
             } else {
@@ -185,7 +261,6 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        let sorting = matches!(message, Message::Sort(_));
         match message {
             Message::Refresh => {
                 self.create_notice = None;
@@ -205,7 +280,17 @@ impl App {
                 }
             }
             Message::Agent(agent, false) => self.filters.agents.retain(|item| *item != agent),
-            Message::Sort(sort) => self.sort = sort,
+            Message::Tree(action) => return self.update_tree(action),
+            Message::FocusSearch => return self.focus_search(),
+            Message::FilterOptions => {
+                self.filter_options = !self.filter_options;
+                return Task::none();
+            }
+            Message::Tab(tab) => {
+                self.tab = tab;
+                return reset_details_scroll();
+            }
+            Message::Settings(message) => return self.update_settings(message),
             Message::ClearFilters => self.filters = Filters::default(),
             Message::Select(path) => {
                 let next = self
@@ -238,22 +323,28 @@ impl App {
             }
             Message::Project(path, message) => return self.update_project(path, message),
             Message::GitFinished(path, result) => return self.finish_git(path, result),
-            Message::ReferencesFound(path, result) => {
-                if let Some(activity) = self.activity.get_mut(&path) {
+            Message::ReferencesFound(path, revision, result) => {
+                if revision == self.config_revision
+                    && let Some(activity) = self.activity.get_mut(&path)
+                {
                     activity.finding_references = false;
                     activity.references = Some(result.map_err(display_error));
                 }
                 return Task::none();
             }
-            Message::OpenFinished(path, result) => {
+            Message::OpenFinished(path, revision, result) => {
                 if let Some(activity) = self.activity.get_mut(&path) {
                     activity.opening = false;
-                    activity.open_error = result.err().map(display_error);
+                    if revision == self.config_revision {
+                        activity.open_error = result.err();
+                    }
                 }
                 return Task::none();
             }
-            Message::HubLoaded(path, result) => {
-                if let Some(activity) = self.activity.get_mut(&path) {
+            Message::HubLoaded(path, revision, result) => {
+                if revision == self.config_revision
+                    && let Some(activity) = self.activity.get_mut(&path)
+                {
                     activity.hub.loading = false;
                     activity.hub.expanded_drift = None;
                     activity.hub.report = Some(result.map_err(display_error));
@@ -266,7 +357,10 @@ impl App {
                 }
                 return Task::none();
             }
-            Message::Manage(message) => return self.update_management(message),
+            Message::Manage(message) if self.settings.is_none() => {
+                return self.update_management(message);
+            }
+            Message::Manage(_) => return Task::none(),
             Message::DismissCreateNotice => {
                 self.create_notice = None;
                 return Task::none();
@@ -304,9 +398,8 @@ impl App {
         }
 
         let previous = self.selected().map(|project| project.path.clone());
-        if !sorting {
-            self.pinned_path = None;
-        }
+        self.pinned_path = None;
+        self.tree_state.clear_filter_overrides();
         self.rebuild_visible();
         let reset_list = snap_to(LIST_SCROLL, RelativeOffset::START);
         if self.selected().map(|project| project.path.as_path()) == previous.as_deref() {
@@ -320,13 +413,11 @@ impl App {
     pub fn projects(&self) -> &[Project] {
         self.snapshot
             .as_ref()
-            .map_or(&[], |snapshot| &snapshot.projects)
+            .map_or(&[], |snapshot| &snapshot.catalogue.projects)
     }
 
-    pub fn visible(&self) -> impl ExactSizeIterator<Item = (&Project, &Placement)> {
-        self.visible
-            .iter()
-            .map(|&i| (&self.projects()[i], &self.placements[i]))
+    pub fn visible_count(&self) -> usize {
+        self.visible.len()
     }
 
     pub fn selected(&self) -> Option<&Project> {
@@ -358,7 +449,7 @@ impl App {
     }
 
     pub fn visible_card_project(&self) -> Option<&Project> {
-        if self.management.is_none() && self.close_warning.is_none() {
+        if self.management.is_none() && self.close_warning.is_none() && self.settings.is_none() {
             self.selected()
         } else {
             None
@@ -414,12 +505,8 @@ impl App {
     }
 
     fn rebuild_visible(&mut self) {
-        self.visible = catalogue::matching_indices(
-            self.projects(),
-            &self.placements,
-            &self.filters,
-            self.sort,
-        );
+        self.visible =
+            catalogue::matching_indices(self.projects(), &self.placements, &self.filters);
         if let Some(path) = &self.pinned_path
             && let Some(index) = self
                 .projects()
@@ -428,6 +515,18 @@ impl App {
             && !self.visible.contains(&index)
         {
             self.visible.insert(0, index);
+        }
+        if let Some(snapshot) = &self.snapshot {
+            let paths: HashSet<_> = self
+                .visible
+                .iter()
+                .map(|&index| snapshot.catalogue.projects[index].path.as_path())
+                .collect();
+            self.tree = tree_of(&snapshot.catalogue, |project| {
+                paths.contains(project.path.as_path())
+            });
+        } else {
+            self.tree.clear();
         }
         if self
             .preferred_path
@@ -445,7 +544,15 @@ impl App {
                     .copied()
                     .find(|&i| &self.projects()[i].path == path)
             })
-            .or_else(|| self.visible.first().copied());
+            .or_else(|| {
+                self.tree_state
+                    .rows(&self.tree, self.filters.is_active())
+                    .into_iter()
+                    .find_map(|(node, _)| match node.kind {
+                        NodeKind::Project(index) => Some(index),
+                        _ => None,
+                    })
+            });
         if self.preferred_path.is_none() {
             self.preferred_path = self.selected().map(|project| project.path.clone());
         }
@@ -472,6 +579,9 @@ impl App {
         let preserve = std::mem::take(&mut self.scan_preserve_git);
         let queued = std::mem::take(&mut self.rescan);
         let mut scroll = Task::none();
+        if std::mem::take(&mut self.discard_scan) {
+            return self.refresh();
+        }
         match result {
             Ok(mut snapshot) => {
                 let previous = self.selected().map(|project| project.path.clone());
@@ -483,7 +593,7 @@ impl App {
                         .map(|project| (&project.path, &project.git))
                         .collect();
                     let snapshot = Arc::make_mut(&mut snapshot);
-                    for project in &mut snapshot.projects {
+                    for project in &mut snapshot.catalogue.projects {
                         if let Some(git) = by_path.get(&project.path) {
                             project.git.clone_from(git);
                             project.ownership = project
@@ -503,14 +613,20 @@ impl App {
                         || entry.finding_references
                         || entry.hub.loading
                         || snapshot
+                            .catalogue
                             .projects
                             .iter()
                             .any(|project| &project.path == path)
                 });
                 if !queued
                     && let Some(path) = self.focus_after_scan.take()
-                    && snapshot.projects.iter().any(|project| project.path == path)
+                    && let Some(project) = snapshot
+                        .catalogue
+                        .projects
+                        .iter()
+                        .find(|project| project.path == path)
                 {
+                    self.tree_state.reveal(&project.relative);
                     self.preferred_path = Some(path.clone());
                     self.pinned_path = Some(path);
                 }
@@ -551,13 +667,13 @@ impl App {
     }
 
     fn update_project(&mut self, path: PathBuf, message: ProjectMessage) -> Task<Message> {
-        if self.management.is_some() || self.close_warning.is_some() {
+        if self.management.is_some() || self.close_warning.is_some() || self.settings.is_some() {
             return Task::none();
         }
         let Some((snapshot, selected)) = self.snapshot.clone().zip(self.selected) else {
             return Task::none();
         };
-        let project = &snapshot.projects[selected];
+        let project = &snapshot.catalogue.projects[selected];
         if project.path != path {
             return Task::none();
         }
@@ -574,6 +690,16 @@ impl App {
             ProjectMessage::Git(action) if git_ready => action_to_start = Some(action),
             ProjectMessage::Git(_) => {}
             ProjectMessage::CloseDiff => activity.diff = None,
+            ProjectMessage::SelectDiffFile(index) => {
+                if activity
+                    .diff
+                    .as_ref()
+                    .is_some_and(|(_, diff)| index.is_none_or(|index| index < diff.files.len()))
+                {
+                    activity.diff_file = index;
+                    return snap_to(DIFF_SCROLL, RelativeOffset::START);
+                }
+            }
             ProjectMessage::EditCommit(action) => {
                 if git_ready {
                     activity.commit_message.perform(action);
@@ -634,17 +760,18 @@ impl App {
             ProjectMessage::FindReferences => {
                 if !activity.finding_references {
                     activity.finding_references = true;
+                    let revision = self.config_revision;
                     let target = path.clone();
                     return Task::perform(
                         worker::run("reference search", move || {
                             Arc::new(project_actions::find_references(
                                 target,
-                                snapshot.root.clone(),
+                                snapshot.catalogue.root.clone(),
                                 snapshot.written_root.clone(),
                                 &snapshot.config,
                             ))
                         }),
-                        move |result| Message::ReferencesFound(path.clone(), result),
+                        move |result| Message::ReferencesFound(path.clone(), revision, result),
                     );
                 }
             }
@@ -652,20 +779,20 @@ impl App {
                 if !activity.opening && activity.pending_open.is_none() =>
             {
                 let target = path.clone();
-                let editor = self.editor.clone();
-                return start_open(path, activity, move || {
-                    project_actions::open(&target, action, editor.as_deref())
+                return start_open(path, self.config_revision, activity, move || {
+                    project_actions::open(&target, action, &snapshot.config)
                 });
             }
             ProjectMessage::LoadHub if !activity.hub.loading && activity.pending_open.is_none() => {
                 activity.hub.loading = true;
+                let revision = self.config_revision;
                 let target = path.clone();
                 return Task::perform(
                     worker::run("load agent hub", move || {
                         agent_hub::load(&target, &snapshot.config)
                     }),
                     move |result| {
-                        Message::HubLoaded(path.clone(), result.and_then(|result| result))
+                        Message::HubLoaded(path.clone(), revision, result.and_then(|result| result))
                     },
                 );
             }
@@ -682,10 +809,9 @@ impl App {
                 if ProjectKind::of(project) == ProjectKind::Work {
                     activity.pending_open = Some((id, request, Instant::now()));
                 } else {
-                    let editor = self.editor.clone();
                     let target = path.clone();
-                    return start_open(path, activity, move || {
-                        request.run(&target, editor.as_deref())
+                    return start_open(path, self.config_revision, activity, move || {
+                        request.run(&target, &snapshot.config)
                     });
                 }
             }
@@ -698,10 +824,9 @@ impl App {
                     })
                     && let Some((_, request, _)) = activity.pending_open.take()
                 {
-                    let editor = self.editor.clone();
                     let target = path.clone();
-                    return start_open(path, activity, move || {
-                        request.run(&target, editor.as_deref())
+                    return start_open(path, self.config_revision, activity, move || {
+                        request.run(&target, &snapshot.config)
                     });
                 }
             }
@@ -757,6 +882,7 @@ impl App {
             Ok(GitOutcome::Files) => {}
             Ok(GitOutcome::Diff(scope, diff)) => {
                 activity.diff = Some((scope, diff));
+                activity.diff_file = None;
                 reset_diff = true;
             }
             Ok(GitOutcome::Done(message)) => activity.git_result = Some(Ok(message)),
@@ -778,6 +904,7 @@ impl App {
         if let Some(snapshot) = self.snapshot.as_mut() {
             let snapshot = Arc::make_mut(snapshot);
             if let Some(project) = snapshot
+                .catalogue
                 .projects
                 .iter_mut()
                 .find(|project| project.path == path)
@@ -825,6 +952,7 @@ impl App {
         Subscription::batch([
             theme,
             hub,
+            iced::event::listen_with(tree::keyboard_message),
             window::close_requests().map(Message::CloseRequested),
             window::open_events().map(|_| Message::WindowOpened),
         ])
@@ -840,13 +968,20 @@ async fn startup_checked(
 
 fn start_open(
     path: PathBuf,
+    revision: u64,
     activity: &mut ProjectActivity,
-    work: impl FnOnce() -> Result<(), String> + Send + 'static,
+    work: impl FnOnce() -> Result<(), project_actions::OpenError> + Send + 'static,
 ) -> Task<Message> {
     activity.opening = true;
     activity.open_error = None;
     Task::perform(worker::run("open project", work), move |result| {
-        Message::OpenFinished(path.clone(), result.and_then(|result| result))
+        Message::OpenFinished(
+            path.clone(),
+            revision,
+            result
+                .map_err(project_actions::OpenError::Other)
+                .and_then(|result| result),
+        )
     })
 }
 
@@ -907,8 +1042,8 @@ async fn scan_with_timeout(
 fn load_config(args: &Args) -> Result<Config> {
     Ok(match &args.config {
         Some(path) => Config::load(path)?,
-        None => match Config::default_path() {
-            Some(path) => Config::load_or_default(&path)?,
+        None => match &args.default_config {
+            Some(path) => Config::load_or_default(path)?,
             None => Config::default(),
         },
     })
@@ -927,10 +1062,8 @@ fn load_catalogue(args: Args) -> Result<Snapshot> {
         .flatten();
     Ok(Snapshot {
         self_source,
-        root: catalogue.root,
+        catalogue,
         written_root: references::absolute(&root),
-        projects: catalogue.projects,
-        unreadable: catalogue.unreadable,
         config,
     })
 }
@@ -945,11 +1078,13 @@ mod tests {
     use super::*;
 
     pub(super) fn test_args(root: &Path) -> Args {
-        Args::parse_from([
+        let mut args = Args::parse_from([
             OsStr::new("forgebraid"),
             OsStr::new("--root"),
             root.as_os_str(),
-        ])
+        ]);
+        args.default_config = Some(root.join("config.toml"));
+        args
     }
 
     #[test]
@@ -965,14 +1100,14 @@ mod tests {
         let mut args = test_args(temp.path());
         args.config = Some(config);
         let snapshot = load_catalogue(args.clone()).unwrap();
-        let path = snapshot.projects[0].path.clone();
+        let path = snapshot.catalogue.projects[0].path.clone();
         let (mut app, _) = App::new(args, None);
         let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
         let base_subscriptions = app.subscription().units();
 
         let (report, pid_dir) = agent_hub::tests::live_report(temp.path(), &path, false);
         let _ = app.update(Message::Project(path.clone(), ProjectMessage::LoadHub));
-        let _ = app.update(Message::HubLoaded(path.clone(), Ok(Arc::new(report))));
+        let _ = app.update(Message::HubLoaded(path.clone(), 0, Ok(Arc::new(report))));
         assert_eq!(app.subscription().units(), base_subscriptions + 1);
         let _ = app.update(Message::CheckLiveSessions);
         assert_eq!(app.subscription().units(), base_subscriptions + 1);
@@ -1173,16 +1308,17 @@ mod tests {
         let mut args = Args {
             root: None,
             config: Some(config),
+            default_config: None,
             theme_file: None,
             scan_timeout_secs: 120,
         };
         assert_eq!(
-            load_catalogue(args.clone()).unwrap().root,
+            load_catalogue(args.clone()).unwrap().catalogue.root,
             configured.canonicalize().unwrap()
         );
         args.root = Some(override_root.clone());
         assert_eq!(
-            load_catalogue(args).unwrap().root,
+            load_catalogue(args).unwrap().catalogue.root,
             override_root.canonicalize().unwrap()
         );
     }
@@ -1205,6 +1341,7 @@ mod tests {
         let args = Args {
             root: Some(root.clone()),
             config: Some(config),
+            default_config: None,
             theme_file: None,
             scan_timeout_secs: 120,
         };
@@ -1266,6 +1403,7 @@ mod tests {
         let args = Args {
             root: Some(dir.path().into()),
             config: Some(config),
+            default_config: None,
             theme_file: None,
             scan_timeout_secs: 120,
         };
@@ -1313,12 +1451,13 @@ mod tests {
         let args = Args {
             root: Some(temp.path().into()),
             config: Some(config),
+            default_config: None,
             theme_file: None,
             scan_timeout_secs: 120,
         };
         let mut snapshot = load_catalogue(args.clone()).unwrap();
-        let alpha = snapshot.projects[0].path.clone();
-        let beta = snapshot.projects[1].path.clone();
+        let alpha = snapshot.catalogue.projects[0].path.clone();
+        let beta = snapshot.catalogue.projects[1].path.clone();
         let status = forgebraid_core::git::Status {
             branch: Some("main".into()),
             head: Some("012345".into()),
@@ -1331,7 +1470,7 @@ mod tests {
             remotes_known: true,
             errors: Vec::new(),
         };
-        snapshot.projects[0].git = Some(git.clone());
+        snapshot.catalogue.projects[0].git = Some(git.clone());
         let (mut app, _) = App::new(args, None);
         let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
         app.activity
@@ -1388,11 +1527,12 @@ mod tests {
         let args = Args {
             root: Some(temp.path().into()),
             config: Some(config),
+            default_config: None,
             theme_file: None,
             scan_timeout_secs: 120,
         };
         let mut snapshot = load_catalogue(args.clone()).unwrap();
-        let path = snapshot.projects[0].path.clone();
+        let path = snapshot.catalogue.projects[0].path.clone();
         let git = GitState {
             checkout: CheckoutKind::Repository,
             status: Some(Status {
@@ -1406,7 +1546,7 @@ mod tests {
             remotes_known: true,
             errors: Vec::new(),
         };
-        snapshot.projects[0].git = Some(git.clone());
+        snapshot.catalogue.projects[0].git = Some(git.clone());
         let snapshot = Arc::new(snapshot);
         let (mut app, _) = App::new(args, None);
         let _ = app.update(Message::Scanned(Ok(snapshot.clone())));
@@ -1481,5 +1621,299 @@ mod tests {
         assert!(!confirmation.accepts(2, now + Duration::from_millis(499)));
         assert!(confirmation.accepts(2, now + Duration::from_millis(500)));
         assert!(!confirmation.accepts(1, now + Duration::from_secs(1)));
+    }
+    fn marked_project(root: &Path, relative: &str) -> PathBuf {
+        let project = root.join(relative);
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(".project.toml"), "").unwrap();
+        project.canonicalize().unwrap()
+    }
+
+    fn test_scan(app: &mut App) {
+        let snapshot = load_catalogue(app.args.clone()).unwrap();
+        let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
+    }
+
+    #[test]
+    fn tree_falls_back_to_the_first_project_in_display_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = marked_project(dir.path(), "alpha/tool");
+        marked_project(dir.path(), "Zeta");
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+        assert_eq!(app.tree[0].name, "alpha");
+        assert_eq!(app.selected().unwrap().path, first);
+    }
+
+    #[test]
+    fn tree_retains_relative_collapse_state_and_reveals_search_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = marked_project(dir.path(), "tools/editor");
+        marked_project(dir.path(), "tools/formatter");
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+        let row_count = |app: &App| {
+            app.tree_state
+                .rows(&app.tree, app.filters.is_active())
+                .len()
+        };
+        assert_eq!(row_count(&app), 3);
+
+        let _ = app.update(Message::Tree(TreeAction::Toggle("tools".into())));
+        assert_eq!(row_count(&app), 1);
+        marked_project(dir.path(), "alpha");
+        let _ = app.update(Message::Refresh);
+        test_scan(&mut app);
+        assert_eq!(row_count(&app), 2);
+
+        let _ = app.update(Message::Search("editor".into()));
+        assert_eq!(row_count(&app), 2);
+        assert_eq!(app.tree[0].projects, 1);
+        let _ = app.update(Message::ClearFilters);
+        let _ = app.update(Message::Tree(TreeAction::Click("tools".into())));
+        assert_eq!(row_count(&app), 4);
+        let _ = app.update(Message::Tree(TreeAction::Right));
+        let _ = app.update(Message::Tree(TreeAction::Enter));
+        assert_eq!(app.selected().unwrap().path, editor);
+        let _ = app.update(Message::Tree(TreeAction::Left));
+        let _ = app.update(Message::Tree(TreeAction::Left));
+        assert_eq!(row_count(&app), 2);
+    }
+
+    #[test]
+    fn invalid_editor_or_terminal_arguments_block_save() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# Keep this\ntmux_socket = \"coding\"\n";
+        fs::write(&path, original).unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+        let _ = app.update(Message::Settings(Edit::Open));
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::TmuxSocket,
+            "other".into(),
+        )));
+        for (field, key) in [
+            (TextField::Editor, "editor"),
+            (TextField::Terminal, "terminal"),
+        ] {
+            let _ = app.update(Message::Settings(Edit::Text(
+                field,
+                "command 'unfinished".into(),
+            )));
+            let draft = app.settings.as_ref().unwrap();
+            assert!(draft.problems.iter().any(|problem| problem.key == key));
+            assert!(!draft.can_save());
+            assert_eq!(app.update(Message::Settings(Edit::Save)).units(), 0);
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            let _ = app.update(Message::Settings(Edit::Text(
+                field,
+                "command 'two words'".into(),
+            )));
+            assert!(app.settings.as_ref().unwrap().can_save());
+        }
+
+        let _ = app.update(Message::Settings(Edit::Revert));
+        let draft = app.settings.as_ref().unwrap();
+        assert_eq!(draft.config.tmux_socket.as_deref(), Some("coding"));
+        assert!(!draft.can_save());
+        let _ = app.update(Message::Settings(Edit::Cancel));
+        assert!(app.settings.is_none());
+    }
+
+    #[test]
+    fn saving_settings_preserves_comments_and_reloads_the_catalogue() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_root = dir.path().join("old");
+        let new_root = dir.path().join("new");
+        let first_project = marked_project(&old_root, "alpha");
+        let second_project = marked_project(&new_root, "beta");
+        let path = dir.path().join("settings.toml");
+        fs::write(
+            &path,
+            format!(
+                "# User preferences\nprojects_root = {:?} # Catalogue location\n",
+                old_root.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let mut args = test_args(dir.path());
+        args.root = None;
+        args.config = Some(path.clone());
+        let (mut app, _) = App::new(args, None);
+        test_scan(&mut app);
+        assert_eq!(app.selected().unwrap().path, first_project);
+        let prior = app.snapshot.clone().unwrap();
+
+        let _ = app.update(Message::Refresh);
+        let _ = app.update(Message::Settings(Edit::Open));
+        assert_eq!(app.settings.as_ref().unwrap().path.as_ref(), Some(&path));
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::ProjectsRoot,
+            new_root.display().to_string(),
+        )));
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::Editor,
+            "edit 'two words' {path}".into(),
+        )));
+        let _ = app.update(Message::Settings(Edit::Add(ListField::PersonalRemotes)));
+        let _ = app.update(Message::Settings(Edit::Item(
+            ListField::PersonalRemotes,
+            0,
+            "github.com/alice".into(),
+        )));
+        let _ = app.update(Message::Settings(Edit::Save));
+        assert!(app.settings.is_none());
+        assert!(app.scanning);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# User preferences"));
+        assert!(written.contains("# Catalogue location"));
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.editor.as_deref().unwrap(),
+            ["edit", "two words", "{path}"]
+        );
+        assert_eq!(config.personal_remotes, ["github.com/alice"]);
+        assert!(app.snapshot.is_none());
+
+        let _ = app.update(Message::Scanned(Ok(prior)));
+        assert!(app.scanning);
+        assert!(app.snapshot.is_none());
+        test_scan(&mut app);
+        assert!(!app.scanning);
+        assert_eq!(app.selected().unwrap().path, second_project);
+        assert_eq!(app.snapshot.as_ref().unwrap().config, config);
+    }
+
+    #[test]
+    fn saving_a_personal_remote_reclassifies_projects_and_invalidates_old_reference_results() {
+        use SettingsMessage as Edit;
+        use forgebraid_core::git::{CheckoutKind, GitState, Remote};
+        use forgebraid_core::remote::{Ownership, RemoteLocation};
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = marked_project(dir.path(), "tool");
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let mut snapshot = load_catalogue(app.args.clone()).unwrap();
+        let url = "https://example.org/alice/tool.git";
+        snapshot.catalogue.projects[0].git = Some(GitState {
+            checkout: CheckoutKind::Repository,
+            remotes: vec![Remote {
+                name: "origin".into(),
+                url: url.into(),
+                location: RemoteLocation::parse(url),
+                push_urls: Vec::new(),
+                push_locations: Vec::new(),
+            }],
+            remotes_known: true,
+            status: None,
+            errors: Vec::new(),
+        });
+        snapshot.catalogue.projects[0].ownership = Some(Ownership::Work);
+        let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
+        let _ = app.update(Message::Kind(ProjectKind::Work));
+        let _ = app.update(Message::Project(
+            project.clone(),
+            ProjectMessage::FindReferences,
+        ));
+        let _ = app.update(Message::Settings(Edit::Open));
+        let _ = app.update(Message::Settings(Edit::Add(ListField::PersonalRemotes)));
+        let _ = app.update(Message::Settings(Edit::Item(
+            ListField::PersonalRemotes,
+            0,
+            "example.org/alice".into(),
+        )));
+        let _ = app.update(Message::Settings(Edit::Save));
+
+        assert_eq!(ProjectKind::of(&app.projects()[0]), ProjectKind::Personal);
+        assert_eq!(app.visible_count(), 0);
+        assert!(!app.activity(&project).finding_references);
+        let _ = app.update(Message::ReferencesFound(
+            project.clone(),
+            0,
+            Err("Old search".into()),
+        ));
+        assert!(app.activity(&project).references.is_none());
+    }
+
+    #[test]
+    fn settings_keeps_custom_reference_rows_and_rejects_an_empty_location() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("references");
+        fs::create_dir(&custom).unwrap();
+        let args = test_args(dir.path());
+        Config {
+            reference_roots: Some(vec![custom.clone()]),
+            ..Config::default()
+        }
+        .save(args.default_config.as_deref().unwrap())
+        .unwrap();
+        let (mut app, _) = App::new(args, None);
+        test_scan(&mut app);
+        let _ = app.update(Message::Settings(Edit::Open));
+        for enabled in [true, false] {
+            let _ = app.update(Message::Settings(Edit::Toggle(
+                ToggleField::DefaultReferenceRoots,
+                enabled,
+            )));
+        }
+        let draft = app.settings.as_ref().unwrap();
+        assert_eq!(
+            draft.config.reference_roots.as_deref(),
+            Some([custom].as_slice())
+        );
+        let _ = app.update(Message::Settings(Edit::Add(ListField::ReferenceRoots)));
+        let draft = app.settings.as_ref().unwrap();
+        assert!(
+            draft
+                .problems
+                .iter()
+                .any(|problem| problem.key == "reference_roots")
+        );
+        assert!(!draft.can_save());
+    }
+
+    #[test]
+    fn missing_editor_offers_editor_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = marked_project(dir.path(), "tool");
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+        let launch = app.update(Message::Project(
+            project.clone(),
+            ProjectMessage::Open(OpenAction::Editor),
+        ));
+        assert!(launch.units() > 0);
+        assert!(app.activity(&project).opening);
+        let _ = app.update(Message::OpenFinished(
+            project.clone(),
+            0,
+            Err(project_actions::OpenError::EditorNotConfigured),
+        ));
+        assert!(matches!(
+            app.activity(&project).open_error,
+            Some(project_actions::OpenError::EditorNotConfigured)
+        ));
+        assert!(!app.activity(&project).opening);
+        let focus = app.update(Message::Settings(SettingsMessage::OpenEditor));
+        assert!(app.settings.as_ref().unwrap().editable());
+        assert!(focus.units() > 0);
+        let _ = app.update(Message::Settings(SettingsMessage::Text(
+            TextField::Editor,
+            "edit".into(),
+        )));
+        let _ = app.update(Message::Settings(SettingsMessage::Save));
+        let _ = app.update(Message::OpenFinished(
+            project.clone(),
+            0,
+            Err(project_actions::OpenError::EditorNotConfigured),
+        ));
+        assert!(app.activity(&project).open_error.is_none());
     }
 }

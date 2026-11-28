@@ -163,12 +163,13 @@ fn posix_shell(shell: &Path) -> bool {
         .is_some_and(|name| matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh"))
 }
 
-const PLACEHOLDERS: &[&str] = &["{dir}", "{title}", "{class}"];
+pub const TERMINAL_PLACEHOLDERS: &[&str] = &["{dir}", "{title}", "{class}"];
 
-fn terminal_argv(
+pub(crate) fn terminal_argv(
     terminal: &[String],
     dir: &Path,
     title: &str,
+    class: &str,
 ) -> Result<Vec<OsString>, LaunchError> {
     if terminal.is_empty() {
         return Err(LaunchError::EmptyTerminal);
@@ -178,8 +179,8 @@ fn terminal_argv(
         .map(|part| match part.as_str() {
             "{dir}" => Ok(dir.into()),
             "{title}" => Ok(title.into()),
-            "{class}" => Ok(APP_ID.into()),
-            _ if PLACEHOLDERS
+            "{class}" => Ok(class.into()),
+            _ if TERMINAL_PLACEHOLDERS
                 .iter()
                 .any(|placeholder| part.contains(placeholder)) =>
             {
@@ -214,7 +215,7 @@ pub fn plan(
         agent.name()
     );
     let mut argv: Vec<OsString> = match &options.terminal {
-        Some(terminal) => terminal_argv(terminal, dir, &title)?,
+        Some(terminal) => terminal_argv(terminal, dir, &title, APP_ID)?,
         None => vec![
             "kitty".into(),
             "--class".into(),
@@ -252,21 +253,32 @@ pub fn plan(
 }
 
 pub fn spawn(plan: &LaunchPlan) -> Result<u32, LaunchError> {
-    use std::os::unix::process::CommandExt;
     let program = plan.argv.first().ok_or(LaunchError::EmptyTerminal)?;
-    let child = Command::new(program)
-        .args(&plan.argv[1..])
-        .current_dir(&plan.dir)
+    spawn_detached(program, &plan.argv[1..], &plan.dir).map_err(|source| LaunchError::Spawn {
+        program: program.to_string_lossy().into_owned(),
+        source,
+    })
+}
+
+/// Starts a program in its own process group with no stdio and reaps it from a
+/// thread, so a long-running app does not collect zombies.
+pub(crate) fn spawn_detached(
+    program: &OsString,
+    args: &[OsString],
+    dir: &Path,
+) -> std::io::Result<u32> {
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
-        .spawn()
-        .map_err(|source| LaunchError::Spawn {
-            program: program.to_string_lossy().into_owned(),
-            source,
-        })?;
-    Ok(child.id())
+        .spawn()?;
+    let id = child.id();
+    std::thread::spawn(move || child.wait());
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -335,15 +347,20 @@ mod tests {
     #[test]
     fn placeholders_must_be_whole_arguments() {
         let dir = Path::new("/p/x");
-        let argv =
-            terminal_argv(&["t".into(), "{dir}".into(), "{class}".into()], dir, "T").unwrap();
+        let argv = terminal_argv(
+            &["t".into(), "{dir}".into(), "{class}".into()],
+            dir,
+            "T",
+            APP_ID,
+        )
+        .unwrap();
         assert_eq!(argv, ["t", "/p/x", APP_ID]);
         assert!(matches!(
-            terminal_argv(&["t".into(), "--cwd={dir}".into()], dir, "T"),
+            terminal_argv(&["t".into(), "--cwd={dir}".into()], dir, "T", APP_ID),
             Err(LaunchError::EmbeddedPlaceholder(_))
         ));
         assert!(matches!(
-            terminal_argv(&[], dir, "T"),
+            terminal_argv(&[], dir, "T", APP_ID),
             Err(LaunchError::EmptyTerminal)
         ));
     }

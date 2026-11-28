@@ -158,7 +158,7 @@ impl App {
                 }
                 Operation::Create if !dialog.busy => {
                     if let Some(snapshot) = &self.snapshot {
-                        match dialog.request(&snapshot.root) {
+                        match dialog.request(&snapshot.catalogue.root) {
                             Ok(mut request) => {
                                 request.claude_home = forgebraid_core::hub::AgentHomes::from_env()
                                     .filter(|homes| !homes.claude_memory_override)
@@ -327,6 +327,7 @@ impl App {
 
 fn known_work(snapshot: &Snapshot) -> Vec<PathBuf> {
     snapshot
+        .catalogue
         .projects
         .iter()
         .filter(|project| project.ownership == Some(Ownership::Work))
@@ -356,13 +357,13 @@ fn update_move(
             dialog.invalidate();
         }
         Operation::Plan if editing => {
-            match dialog.request(&snapshot.root, &snapshot.written_root) {
+            match dialog.request(&snapshot.catalogue.root, &snapshot.written_root) {
                 Ok(request) => {
                     dialog.invalidate();
                     dialog.planning = true;
                     let config = snapshot.config.clone();
                     let group_root = (dialog.mode == DestinationMode::GroupAndName)
-                        .then(|| snapshot.root.clone());
+                        .then(|| snapshot.catalogue.root.clone());
                     let known_work = known_work(snapshot);
                     return run(
                         "plan move",
@@ -587,10 +588,14 @@ mod tests {
         )
         .unwrap();
         let snapshot = Snapshot {
-            root: root.clone(),
+            catalogue: Catalogue {
+                root: root.clone(),
+                projects: Vec::new(),
+                groups: Vec::new(),
+                unreadable: Vec::new(),
+                skipped_symlinks: Vec::new(),
+            },
             written_root: root.clone(),
-            projects: Vec::new(),
-            unreadable: Vec::new(),
             config: Config {
                 reference_roots: Some(Vec::new()),
                 ..Config::default()

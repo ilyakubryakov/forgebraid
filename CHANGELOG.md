@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Settings: every config key editable in the desktop app; `Config::save` keeps comments
+  and layout and writes a symlinked config at its target; `fbraid config path|show|check`.
+- Editor: `editor` and `editor_in_terminal` keys, "Open in editor" and `fbraid edit`;
+  without an editor set, `$VISUAL` or `$EDITOR` opens in the terminal.
+- Project tree: the catalogue as folders, groups and nested repositories, in the app's
+  sidebar and with `fbraid list --tree`.
+
 ## 1.0.0-rc.2
 
 - Moves: one move or rollback at a time per journal folder (an exclusive lock on the

@@ -2,10 +2,8 @@ use std::path::Path;
 
 use forgebraid_core::agents::Agent;
 use forgebraid_core::moves::Step;
-use iced::widget::{
-    button, checkbox, column, container, pick_list, row, rule, scrollable, text, text_input,
-};
-use iced::{Element, Fill, Font};
+use iced::widget::{button, checkbox, column, container, pick_list, row, scrollable};
+use iced::{Element, Fill};
 
 use crate::app::{App, Message, OPERATION_SCROLL};
 use crate::management::{
@@ -14,7 +12,11 @@ use crate::management::{
 };
 use crate::project_actions::display_error;
 
-use super::{Tone, badge, caption, heading, notice};
+use super::design;
+use super::design::{
+    BODY, SECTION, SMALL, TITLE, Tone, badge, caption, heading, mono, notice, primary, quiet,
+    separator, surface,
+};
 
 pub(super) fn view<'a>(app: &'a App, screen: &'a Screen) -> Element<'a, Message> {
     let could_write = !app.has_project_operations();
@@ -33,7 +35,7 @@ pub(super) fn view<'a>(app: &'a App, screen: &'a Screen) -> Element<'a, Message>
                 dialog,
                 app.snapshot
                     .as_ref()
-                    .map(|snapshot| snapshot.root.as_path()),
+                    .map(|snapshot| snapshot.catalogue.root.as_path()),
             ),
         ),
         Screen::Journal(dialog) => ("Move journal", journal(dialog, could_write)),
@@ -42,17 +44,18 @@ pub(super) fn view<'a>(app: &'a App, screen: &'a Screen) -> Element<'a, Message>
     let header = container(
         row![
             action("Back", app.can_leave_management().then_some(Manage::Back)),
-            heading(title, 24),
+            heading(title, TITLE),
         ]
         .align_y(iced::alignment::Vertical::Center)
-        .spacing(14),
+        .spacing(12),
     )
-    .padding([14, 18])
-    .width(Fill);
+    .padding([8, 16])
+    .width(Fill)
+    .style(surface);
     column![
         header,
-        rule::horizontal(1),
-        scrollable(container(content).padding(20).max_width(900))
+        separator(),
+        scrollable(container(content).padding(24).max_width(840).width(Fill))
             .id(OPERATION_SCROLL)
             .width(Fill)
             .height(Fill),
@@ -62,9 +65,7 @@ pub(super) fn view<'a>(app: &'a App, screen: &'a Screen) -> Element<'a, Message>
 }
 
 fn action<'a>(label: &'static str, message: Option<Manage>) -> button::Button<'a, Message> {
-    button(label)
-        .padding([6, 11])
-        .on_press_maybe(message.map(Message::Manage))
+    design::action(label).on_press_maybe(message.map(Message::Manage))
 }
 
 fn input<'a>(
@@ -73,12 +74,12 @@ fn input<'a>(
     field: TextField,
     enabled: bool,
 ) -> Element<'a, Message> {
-    let mut input = text_input(label, value).padding([7, 10]);
+    let mut input = design::input(label, value);
     if enabled {
         input = input.on_input(move |value| Message::Manage(Manage::Text(field, value)));
     }
-    column![caption(label, 13), input]
-        .spacing(3)
+    column![caption(label, SMALL), input]
+        .spacing(4)
         .width(Fill)
         .into()
 }
@@ -99,7 +100,7 @@ fn new_project<'a>(dialog: &'a NewDialog, root: Option<&Path>) -> Element<'a, Me
         })
         .into()
     } else {
-        caption(dialog.mode.to_string(), 14).into()
+        caption(dialog.mode.to_string(), BODY).into()
     };
     let optional = match dialog.mode {
         CreateMode::Init => Some("Optional origin URL"),
@@ -107,12 +108,14 @@ fn new_project<'a>(dialog: &'a NewDialog, root: Option<&Path>) -> Element<'a, Me
         CreateMode::Empty => None,
     };
     let create: Element<'_, Message> = if dialog.busy {
-        caption("Creating project…", 14).into()
+        caption("Creating project…", BODY).into()
     } else {
-        action("Create project", root.map(|_| Manage::Create)).into()
+        action("Create project", root.map(|_| Manage::Create))
+            .style(primary)
+            .into()
     };
     column![
-        root.map(|root| caption(format!("Projects root: {}", root.display()), 13)),
+        root.map(|root| caption(format!("Projects root: {}", root.display()), SMALL)),
         row![
             input("Group (optional)", &dialog.group, TextField::Group, enabled),
             input("Project name", &dialog.name, TextField::Name, enabled),
@@ -126,7 +129,7 @@ fn new_project<'a>(dialog: &'a NewDialog, root: Option<&Path>) -> Element<'a, Me
             enabled
         )),
         optional.map(|label| input(label, &dialog.remote, TextField::Remote, enabled)),
-        heading("Agent instructions", 15),
+        heading("Agent instructions", BODY),
         agents.wrap(),
         dialog
             .error
@@ -150,7 +153,7 @@ fn move_view(dialog: &MoveDialog, could_write: bool) -> Element<'_, Message> {
     let editing = !confirming && !dialog.planning && !dialog.applying;
     let plan = dialog.draft.as_ref().map(|draft| &draft.data.plan);
     let destination: Option<Element<'_, Message>> = if !editing {
-        plan.map(|plan| caption(format!("Destination: {}", plan.to.display()), 14).into())
+        plan.map(|plan| mono(format!("Destination: {}", plan.to.display())).into())
     } else {
         let picker = pick_list(DestinationMode::ALL, Some(dialog.mode), |mode| {
             Message::Manage(Manage::DestinationMode(mode))
@@ -180,16 +183,16 @@ fn move_view(dialog: &MoveDialog, could_write: bool) -> Element<'_, Message> {
                 editing,
             )
         },
-        |from| caption(format!("Source: {}", from.display()), 14).into(),
+        |from| mono(format!("Source: {}", from.display())).into(),
     );
     let controls: Element<'_, Message> = match (dialog.applying, confirming) {
-        (true, _) => caption("Applying the plan and verifying the result…", 14).into(),
+        (true, _) => caption("Applying the plan and verifying the result…", BODY).into(),
         (false, true) => row![
             action("Apply confirmed plan", could_write.then_some(Manage::Apply))
                 .style(button::danger),
-            action("Back to plan", Some(Manage::CancelApply)).style(button::secondary),
+            action("Back to plan", Some(Manage::CancelApply)).style(quiet),
         ]
-        .spacing(7)
+        .spacing(8)
         .into(),
         (false, false) => {
             let applicable =
@@ -202,13 +205,15 @@ fn move_view(dialog: &MoveDialog, could_write: bool) -> Element<'_, Message> {
                         "Generate plan"
                     },
                     editing.then_some(Manage::Plan)
-                ),
+                )
+                .style(if plan.is_some() { quiet } else { primary }),
                 plan.map(|_| action(
                     "Review and apply…",
                     applicable.then_some(Manage::ReviewApply)
-                )),
+                )
+                .style(primary)),
             ]
-            .spacing(7)
+            .spacing(8)
             .into()
         }
     };
@@ -217,8 +222,8 @@ fn move_view(dialog: &MoveDialog, could_write: bool) -> Element<'_, Message> {
         from,
         destination,
         (confirming && work).then(|| notice("Work project", "This plan affects a checkout with work remotes or unavailable remote information. Review the listed changes before applying.")),
-        (confirming && !work).then(|| caption("Apply the selected steps? ForgeBraid saves a journal for rollback.", 14)),
-        (!could_write).then(|| caption("Wait for active project operations before applying a move.", 13)),
+        (confirming && !work).then(|| caption("Apply the selected steps? ForgeBraid saves a journal for rollback.", BODY)),
+        (!could_write).then(|| caption("Wait for active project operations before applying a move.", SMALL)),
         controls,
         dialog.error.as_ref().map(|error| notice("Move operation failed", error)),
         dialog.draft.as_ref().map(|draft| plan_view(draft, editing)),
@@ -232,7 +237,7 @@ fn plan_view(draft: &MoveDraft, editing: bool) -> Element<'_, Message> {
             .iter()
             .map(|problem| danger("Blocker", problem)),
     )
-    .spacing(5);
+    .spacing(4);
     let steps = column(plan.steps.iter().enumerate().map(|(index, step)| {
         let label = step_label(step);
         let title: Element<'_, Message> = if matches!(step, Step::EditFile { .. }) {
@@ -243,21 +248,18 @@ fn plan_view(draft: &MoveDraft, editing: bool) -> Element<'_, Message> {
             }
             choice.into()
         } else {
-            heading(label, 14).into()
+            heading(label, BODY).into()
         };
         let details = match step {
             Step::EditFile { edits, .. } => Some(
                 column(edits.iter().map(|edit| {
-                    caption(
-                        display_error(format!(
-                            "{}:{}   {} → {}",
-                            edit.line, edit.column, edit.old, edit.new
-                        )),
-                        13,
-                    )
+                    mono(display_error(format!(
+                        "{}:{}   {} → {}",
+                        edit.line, edit.column, edit.old, edit.new
+                    )))
                     .into()
                 }))
-                .spacing(3),
+                .spacing(4),
             ),
             Step::RepairWorktrees {
                 worktrees,
@@ -265,23 +267,23 @@ fn plan_view(draft: &MoveDraft, editing: bool) -> Element<'_, Message> {
                 ..
             } => Some(
                 column(worktrees_before.iter().zip(worktrees).map(|(from, to)| {
-                    caption(
-                        display_error(format!("{} → {}", from.display(), to.display())),
-                        13,
-                    )
+                    mono(display_error(format!(
+                        "{} → {}",
+                        from.display(),
+                        to.display()
+                    )))
                     .into()
                 }))
-                .spacing(3),
+                .spacing(4),
             ),
             _ => None,
         };
-        container(column![title, details].spacing(5))
+        container(column![title, details].spacing(4))
             .padding([5, 8])
             .width(Fill)
-            .style(container::rounded_box)
             .into()
     }))
-    .spacing(6);
+    .spacing(8);
     let manual = column(plan.manual.iter().map(|item| {
         column![
             heading(
@@ -293,24 +295,24 @@ fn plan_view(draft: &MoveDraft, editing: bool) -> Element<'_, Message> {
                 )),
                 13
             ),
-            caption(display_error(&item.reason), 13),
-            caption(display_error(&item.excerpt), 12),
+            caption(display_error(&item.reason), SMALL),
+            caption(display_error(&item.excerpt), SMALL),
         ]
-        .spacing(3)
+        .spacing(4)
         .into()
     }))
     .spacing(8);
     column![
-        heading("Plan", 18),
+        heading("Plan", SECTION),
         blockers,
         plan.steps
             .is_empty()
-            .then(|| caption("No automatic steps are needed.", 13)),
+            .then(|| caption("No automatic steps are needed.", SMALL)),
         steps,
-        heading("Manual checks", 16),
+        heading("Manual checks", SECTION),
         plan.manual
             .is_empty()
-            .then(|| caption("No manual checks recorded.", 13)),
+            .then(|| caption("No manual checks recorded.", SMALL)),
         manual,
     ]
     .spacing(8)
@@ -373,7 +375,7 @@ fn move_result<'a>(
             .iter()
             .map(|problem| danger("Verification", problem)),
     )
-    .spacing(5);
+    .spacing(4);
     let references = column(
         result
             .verification
@@ -392,7 +394,7 @@ fn move_result<'a>(
                 )
             }),
     )
-    .spacing(5);
+    .spacing(4);
     column![
         heading(
             if rolled_back {
@@ -425,7 +427,7 @@ fn move_result<'a>(
         (!rolled_back).then_some(problems),
         (!rolled_back).then_some(references),
     ]
-    .spacing(10)
+    .spacing(8)
     .into()
 }
 
@@ -441,7 +443,7 @@ fn journal(dialog: &JournalDialog, could_write: bool) -> Element<'_, Message> {
                     "Move"
                 };
                 column![
-                    heading(format!("{label} {}", summary.id), 15),
+                    heading(format!("{label} {}", summary.id), BODY),
                     caption(
                         display_error(format!(
                             "{} → {}",
@@ -468,27 +470,27 @@ fn journal(dialog: &JournalDialog, could_write: bool) -> Element<'_, Message> {
                     ),
                     entry
                         .can_retry_worktree_repair
-                        .then(|| caption("Retry if worktree repair did not finish.", 12)),
-                    rule::horizontal(1),
+                        .then(|| caption("Retry if worktree repair did not finish.", SMALL)),
+                    separator(),
                 ]
-                .spacing(5)
+                .spacing(4)
                 .into()
             }))
-            .spacing(10);
+            .spacing(8);
             let errors = column(
                 list.errors
                     .iter()
                     .map(|error| notice("Unreadable move journal", error)),
             )
-            .spacing(5);
+            .spacing(4);
             column![
                 list.entries
                     .is_empty()
-                    .then(|| caption("No move journals found.", 14)),
+                    .then(|| caption("No move journals found.", BODY)),
                 rows,
                 errors,
             ]
-            .spacing(7)
+            .spacing(8)
             .into()
         }
         Err(error) => notice("Could not list move journals", error),
@@ -505,7 +507,7 @@ fn journal(dialog: &JournalDialog, could_write: bool) -> Element<'_, Message> {
         rollback_status(&dialog.rollback, could_write),
         list,
     ]
-    .spacing(10)
+    .spacing(8)
     .width(Fill)
     .into()
 }
@@ -521,11 +523,11 @@ fn rollback_status(rollback: &Rollback, could_write: bool) -> Element<'_, Messag
             row![
                 action("Confirm rollback", could_write.then_some(Manage::Rollback))
                     .style(button::danger),
-                action("Cancel", Some(Manage::CancelRollback)).style(button::secondary),
+                action("Cancel", Some(Manage::CancelRollback)).style(quiet),
             ]
-            .spacing(7),
+            .spacing(8),
         ]
-        .spacing(6)
+        .spacing(8)
     });
     let result = rollback.result.as_ref().map(|result| match result {
         Ok(path) => caption(
@@ -543,11 +545,13 @@ fn rollback_status(rollback: &Rollback, could_write: bool) -> Element<'_, Messag
         confirmation,
         rollback
             .reviewing
-            .then(|| caption("Checking which projects the rollback affects…", 14)),
-        rollback.busy.then(|| caption("Rolling back the move…", 14)),
+            .then(|| caption("Checking which projects the rollback affects…", BODY)),
+        rollback
+            .busy
+            .then(|| caption("Rolling back the move…", BODY)),
         result,
     ]
-    .spacing(7)
+    .spacing(8)
     .into()
 }
 
@@ -574,7 +578,7 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
                 )),
                 shown("Current build", status.current.as_deref()),
                 shown("Previous build", status.previous.as_deref()),
-                caption(format!("Installed builds: {}", status.builds.len()), 14),
+                caption(format!("Installed builds: {}", status.builds.len()), BODY),
                 caption(
                     display_error(format!(
                         "Cargo: {}",
@@ -604,15 +608,16 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
                         "Rebuild…",
                         (ready && info.supports(BuildAction::Rebuild))
                             .then_some(Manage::ReviewBuild(BuildAction::Rebuild))
-                    ),
+                    )
+                    .style(primary),
                     action(
                         "Roll back to previous build",
                         (ready && info.supports(BuildAction::Rollback))
                             .then_some(Manage::ReviewBuild(BuildAction::Rollback))
                     )
-                    .style(button::secondary),
+                    .style(quiet),
                 ]
-                .spacing(7),
+                .spacing(8),
             ]
             .spacing(8)
             .into()
@@ -627,7 +632,7 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
         dialog.busy.map(BuildAction::progress_label)
     };
     let result = dialog.result.as_ref().map(|result| match result {
-        Ok(message) => caption(message.as_str(), 14).into(),
+        Ok(message) => caption(message.as_str(), BODY).into(),
         Err(error) => danger("Build operation failed", error),
     });
     let confirmation = dialog.confirmation.map(|(build, _)| {
@@ -652,11 +657,11 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
                         .ready(could_write)
                         .then_some(Manage::ConfirmBuild(build))
                 ),
-                action("Cancel", Some(Manage::CancelBuild)).style(button::secondary),
+                action("Cancel", Some(Manage::CancelBuild)).style(quiet),
             ]
-            .spacing(7),
+            .spacing(8),
         ]
-        .spacing(6)
+        .spacing(8)
     });
     column![
         confirmation,
@@ -665,19 +670,18 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
             "Wait for active project operations before changing builds or restarting.",
             13
         )),
-        progress.map(|label| caption(label, 14)),
+        progress.map(|label| caption(label, BODY)),
         result,
         dialog.restart.as_ref().map(|_| action(
             "Restart now",
             dialog.can_restart(could_write).then_some(Manage::Restart)
-        )),
+        )
+        .style(primary)),
         dialog.log.as_deref().map(|log| column![
-            heading("Cargo log", 15),
-            scrollable(text(log).font(Font::MONOSPACE).size(12))
-                .width(Fill)
-                .height(220),
+            heading("Cargo log", BODY),
+            scrollable(mono(log)).width(Fill).height(220),
         ]
-        .spacing(6)),
+        .spacing(8)),
     ]
     .spacing(12)
     .width(Fill)
@@ -687,7 +691,7 @@ fn builds(dialog: &BuildDialog, could_write: bool) -> Element<'_, Message> {
 fn danger<'a>(title: &'static str, body: impl AsRef<str>) -> Element<'a, Message> {
     column![
         badge(title, Tone::Danger),
-        caption(display_error(body.as_ref()), 13)
+        mono(display_error(body.as_ref()))
     ]
     .spacing(4)
     .into()

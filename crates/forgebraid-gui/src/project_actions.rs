@@ -1,4 +1,4 @@
-use std::ffi::{OsStr, OsString};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -169,7 +169,7 @@ fn file_paths(file: &ChangedFile, status: char) -> Option<Vec<PathBuf>> {
 #[derive(Debug, Clone)]
 pub enum GitOutcome {
     Files,
-    Diff(DiffScope, Arc<str>),
+    Diff(DiffScope, Arc<Diff>),
     Done(String),
     Committed(String),
     PreparedPush(PushConfirmation),
@@ -182,20 +182,87 @@ pub struct GitCompletion {
     pub outcome: Result<GitOutcome, String>,
 }
 
+#[derive(Debug)]
+pub struct Diff {
+    pub text: String,
+    pub files: Vec<DiffFile>,
+}
+
+#[derive(Debug)]
+pub struct DiffFile {
+    pub name: String,
+    pub range: Range<usize>,
+}
+
+impl Diff {
+    fn new(text: String) -> Self {
+        let mut files = Vec::<DiffFile>::new();
+        let starts = text.match_indices("diff --git ").filter_map(|(index, _)| {
+            (index == 0 || text.as_bytes()[index - 1] == b'\n').then_some(index)
+        });
+        for start in starts.chain(std::iter::once(text.len())) {
+            if let Some(file) = files.last_mut() {
+                file.range.end = start;
+            }
+            if start < text.len() {
+                files.push(DiffFile {
+                    name: String::new(),
+                    range: start..text.len(),
+                });
+            }
+        }
+        for file in &mut files {
+            let mut lines = text[file.range.clone()].lines();
+            let header = lines
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("diff --git ");
+            let mut old_path = None;
+            let mut new_path = None;
+            let mut renamed = None;
+            for line in lines.take_while(|line| !line.starts_with("@@")) {
+                if let Some(path) = line.strip_prefix("--- ") {
+                    old_path = Some(path.trim_end_matches('\t'));
+                }
+                if let Some(path) = line.strip_prefix("+++ ") {
+                    new_path = Some(path.trim_end_matches('\t'));
+                }
+                if let Some(path) = line
+                    .strip_prefix("rename to ")
+                    .or_else(|| line.strip_prefix("copy to "))
+                {
+                    renamed = Some(path);
+                }
+            }
+            let path = new_path
+                .filter(|path| *path != "/dev/null")
+                .or_else(|| old_path.filter(|path| *path != "/dev/null"))
+                .map(|path| {
+                    path.strip_prefix("a/")
+                        .or_else(|| path.strip_prefix("b/"))
+                        .unwrap_or(path)
+                });
+            file.name = renamed.or(path).unwrap_or(header).to_owned();
+        }
+        Self { text, files }
+    }
+}
+
 #[derive(Default)]
 pub struct ProjectActivity {
     pub git_busy: Option<&'static str>,
     pub git_needs_close_warning: bool,
     pub push_selection_epoch: u64,
     pub git_result: Option<Result<String, String>>,
-    pub diff: Option<(DiffScope, Arc<str>)>,
+    pub diff: Option<(DiffScope, Arc<Diff>)>,
+    pub diff_file: Option<usize>,
     pub commit_message: text_editor::Content,
     pub push_remote: Option<String>,
     pub confirmation: Option<Confirmation>,
     pub files: Option<Result<Arc<[ChangedFile]>, String>>,
     pub finding_references: bool,
     pub references: Option<Result<Arc<Report>, String>>,
-    pub open_error: Option<String>,
+    pub open_error: Option<OpenError>,
     pub opening: bool,
     pub pending_open: Option<(u64, OpenRequest, Instant)>,
     pub hub: HubActivity,
@@ -222,7 +289,7 @@ fn run_git_action(path: &Path, config: &Config, action: GitAction) -> Result<Git
         GitAction::ChangedFiles => return Ok(GitOutcome::Files),
         GitAction::Diff(scope) => {
             return git_ops::diff(path, scope)
-                .map(|diff| GitOutcome::Diff(scope, Arc::from(diff)))
+                .map(|diff| GitOutcome::Diff(scope, Arc::new(Diff::new(diff))))
                 .map_err(display_error);
         }
         GitAction::Stage(file) => return change_file(path, &file, true),
@@ -363,114 +430,42 @@ pub enum OpenAction {
     Editor,
 }
 
-pub fn preferred_editor() -> Option<OsString> {
-    ["VISUAL", "EDITOR"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .find(|value| !value.to_string_lossy().trim().is_empty())
+#[derive(Debug, Clone)]
+pub enum OpenError {
+    EditorNotConfigured,
+    Other(String),
 }
 
-pub fn open(path: &Path, action: OpenAction, editor: Option<&OsStr>) -> Result<(), String> {
-    let mut command = match action {
-        OpenAction::Folder => Command::new(if cfg!(target_os = "macos") {
-            "open"
-        } else if cfg!(windows) {
-            "explorer.exe"
-        } else {
-            "xdg-open"
-        }),
-        OpenAction::Editor => {
-            let editor = editor.ok_or("Set VISUAL or EDITOR to open a project in an editor.")?;
-            let (program, args) = editor_args(editor)?;
-            if terminal_editor(&program, &args) {
-                return Err("This editor or wrapper may need a terminal. Set VISUAL to a GUI editor executable or open it from your terminal.".into());
-            }
-            let mut command = Command::new(program);
-            command.args(args);
-            command
-        }
-    };
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+pub fn open(path: &Path, action: OpenAction, config: &Config) -> Result<(), OpenError> {
+    if matches!(action, OpenAction::Editor) {
+        use forgebraid_core::editor::{self, EditorError};
+        return editor::plan(config, path)
+            .and_then(|plan| editor::spawn(&plan))
+            .map(|_| ())
+            .map_err(|error| match error {
+                EditorError::NotConfigured => OpenError::EditorNotConfigured,
+                error => OpenError::Other(display_error(error)),
+            });
+    }
 
     if !path.exists() {
-        return Err(display_error(format!(
-            "{} no longer exists.",
-            path.display()
-        )));
+        return Err(display_error(format!("{} no longer exists.", path.display())).into());
     }
-    command.arg(path);
-    spawn_detached(command)
-}
-
-fn terminal_editor(program: &OsStr, args: &[String]) -> bool {
-    let terminal = |program: &OsStr| {
-        let name = Path::new(program)
-            .file_name()
-            .unwrap_or(program)
-            .to_string_lossy();
-        let name = name.strip_suffix(".exe").unwrap_or(&name);
-        let name = name
-            .trim_start_matches('.')
-            .strip_suffix("-wrapped")
-            .unwrap_or(name);
-        let emacs = name.starts_with("emacs") || name == "emacsclient";
-        let terminal_flag = args.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "-nw" | "-t" | "--no-window-system" | "--tty" | "--terminal" | "--batch" | "-batch"
-            )
-        });
-        let graphical_client = args
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "-c" | "--create-frame"));
-        matches!(
-            name,
-            "vi" | "vim"
-                | "vim.basic"
-                | "vim.tiny"
-                | "nvim"
-                | "nano"
-                | "pico"
-                | "helix"
-                | "hx"
-                | "micro"
-                | "kak"
-                | "kakoune"
-                | "ne"
-                | "ed"
-                | "joe"
-                | "mcedit"
-                | "notepad-tui"
-                | "neovim"
-                | "view"
-                | "vimdiff"
-                | "nvimdiff"
-                | "rview"
-                | "rvim"
-                | "env"
-                | "sh"
-                | "bash"
-                | "zsh"
-                | "fish"
-                | "dash"
-                | "ksh"
-        ) || emacs
-            && (name.contains("nox") || terminal_flag || name == "emacsclient" && !graphical_client)
-    };
-    if terminal(program) {
-        return true;
-    }
-    let path = Path::new(program);
-    let resolved = if path.components().count() > 1 {
-        path.canonicalize().ok()
+    let mut command = Command::new(if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer.exe"
     } else {
-        std::env::var_os("PATH").and_then(|search| {
-            std::env::split_paths(&search)
-                .map(|dir| dir.join(path))
-                .find(|candidate| candidate.is_file())
-                .and_then(|candidate| candidate.canonicalize().ok())
-        })
-    };
-    resolved.is_some_and(|path| terminal(path.as_os_str()))
+        "xdg-open"
+    });
+    command.arg(path);
+    spawn_detached(command).map_err(OpenError::Other)
 }
 
 pub fn spawn_detached(mut command: Command) -> Result<(), String> {
@@ -494,43 +489,6 @@ pub fn spawn_detached(mut command: Command) -> Result<(), String> {
         let _ = child.wait();
     });
     Ok(())
-}
-
-fn editor_args(editor: &OsStr) -> Result<(OsString, Vec<String>), String> {
-    let Some(text) = editor.to_str().filter(|_| !Path::new(editor).is_file()) else {
-        return Ok((editor.to_owned(), Vec::new()));
-    };
-    let mut args = Vec::new();
-    let mut word = None::<String>;
-    let mut quote = None;
-    let mut escaped = false;
-    for ch in text.chars() {
-        if escaped {
-            word.get_or_insert_default().push(ch);
-            escaped = false;
-        } else if ch == '\\' && quote != Some('\'') {
-            escaped = true;
-        } else if Some(ch) == quote {
-            quote = None;
-        } else if quote.is_none() && matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-            word.get_or_insert_default();
-        } else if quote.is_none() && ch.is_whitespace() {
-            args.extend(word.take());
-        } else {
-            word.get_or_insert_default().push(ch);
-        }
-    }
-    if quote.is_some() || escaped {
-        return Err("VISUAL or EDITOR contains an unfinished quote or escape.".into());
-    }
-    args.extend(word);
-    let mut args = args.into_iter();
-    let program = args
-        .next()
-        .filter(|arg| !arg.is_empty())
-        .ok_or("VISUAL or EDITOR is missing the editor command.")?;
-    Ok((program.into(), args.collect()))
 }
 
 #[cfg(test)]
@@ -627,6 +585,28 @@ mod tests {
     }
 
     #[test]
+    fn diff_indexes_file_paths_without_losing_raw_submodule_output() {
+        let text = "Submodule lib abc..def:\n  > Updated lib\n\
+                    diff --git a/two words b/two words\n\
+                    --- a/two words\t\n\
+                    +++ b/two words\t\n\
+                    @@ -1 +1 @@\n-old\n+new\n\
+                    diff --git a/old b/new\n\
+                    rename from old\nrename to new\n";
+        let diff = Diff::new(text.into());
+        assert_eq!(diff.text, text);
+        assert_eq!(
+            diff.files
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>(),
+            ["two words", "new"]
+        );
+        assert!(diff.text[diff.files[0].range.clone()].ends_with("+new\n"));
+        assert!(diff.text[diff.files[1].range.clone()].starts_with("diff --git a/old b/new"));
+    }
+
+    #[test]
     fn lists_changes_and_stages_only_the_selected_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
@@ -646,7 +626,7 @@ mod tests {
         let diff = git_action(path, checkout, &config, GitAction::Diff(DiffScope::Staged));
         assert!(matches!(
             diff.outcome,
-            Ok(GitOutcome::Diff(DiffScope::Staged, text)) if text.contains("+selected text") && !text.contains("other text")
+            Ok(GitOutcome::Diff(DiffScope::Staged, text)) if text.text.contains("+selected text") && !text.text.contains("other text")
         ));
         let files = staged.files.unwrap();
         let file = files.iter().find(|file| file.path == selected).unwrap();
@@ -733,6 +713,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stages_and_unstages_a_non_utf8_path_without_touching_its_lossy_alias() {
+        use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -761,18 +742,6 @@ mod tests {
                 .iter()
                 .all(|file| file.kind == ChangeKind::Untracked)
         );
-    }
-
-    #[test]
-    fn terminal_editors_are_refused_before_spawning() {
-        for editor in ["vim", "nvim", "nano", "helix", "emacs -nw", "micro", "kak"] {
-            let dir = tempfile::tempdir().unwrap();
-            assert!(
-                open(dir.path(), OpenAction::Editor, Some(OsStr::new(editor)))
-                    .unwrap_err()
-                    .contains("need a terminal")
-            );
-        }
     }
 
     #[test]
@@ -864,16 +833,5 @@ mod tests {
                 .all(|reference| reference.file == outside)
         );
         assert_eq!(report.references[1].form, references::Form::RootRelative);
-    }
-
-    #[test]
-    fn editor_arguments_are_literal_and_allow_quoted_paths() {
-        let (program, args) = editor_args(OsStr::new(
-            r#""/example/My Editor" --flag 'two words' '$(a command)'"#,
-        ))
-        .unwrap();
-        assert_eq!(program, "/example/My Editor");
-        assert_eq!(args, ["--flag", "two words", "$(a command)"]);
-        assert!(editor_args(OsStr::new("editor '")).is_err());
     }
 }
