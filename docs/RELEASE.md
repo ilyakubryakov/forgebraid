@@ -25,9 +25,24 @@ NixOS and Nix users build from the flake: `nix run github:<owner>/forgebraid`, o
 `nix profile install`. The package wraps the GUI with the Wayland, xkbcommon and Vulkan
 libraries winit loads at run time. A nixpkgs package can be derived from `flake.nix`.
 
-## macOS and Windows
+## macOS
 
-Being ported; the release task will build them over ssh on a Mac and a Windows machine.
+`FORGEBRAID_MAC_HOST=<ssh host> cargo xtask release --only macos` copies the committed tree
+(HEAD) to a Mac, where `packaging/macos/build.sh` builds both binaries for macOS 12+,
+assembles `ForgeBraid.app` (icon, notices), signs it ad hoc and makes
+`ForgeBraid-<version>-aarch64-macos.dmg`. On a Mac itself use `FORGEBRAID_MAC_HOST=local`.
+The Mac needs rustup's Rust and Xcode or its command line tools; the binaries link only to
+system frameworks. The app is not notarised: on first launch use Open from the context
+menu, or allow it in System Settings > Privacy & Security.
+
+## Windows
+
+Being ported; the release task will build it on a Windows machine.
+
+## CI
+
+`.forgejo/workflows/ci.yaml` runs checks on Linux, macOS and Windows runners for every
+push, and for a `v*` tag attaches the Linux and macOS artifacts to a draft release.
 
 ## Publishing
 
