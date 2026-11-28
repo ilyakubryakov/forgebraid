@@ -315,6 +315,7 @@ fn edit_falls_back_to_visual_then_editor_in_a_terminal() {
     let home = Home::new();
     let project = home.home.join("proj");
     std::fs::create_dir_all(&project).unwrap();
+    home.write_default_config("terminal = [\"kitty\", \"--class\", \"{class}\"]\n");
     let run = |visual: Option<&str>, editor: Option<&str>| {
         let mut command = home.command(&project, &["edit", "--dry-run", "--json"]);
         if let Some(visual) = visual {

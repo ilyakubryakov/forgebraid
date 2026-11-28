@@ -257,6 +257,18 @@ fn fake_shell(fake: &Fake, name: &str) -> std::path::PathBuf {
     path
 }
 
+fn kitty() -> Option<Vec<String>> {
+    Some(
+        [
+            "kitty", "--class", "{class}", "-d", "{dir}", "-T", "{title}",
+        ]
+        .map(String::from)
+        .to_vec(),
+    )
+}
+
+// tmux and the shell wrapper do not exist on Windows; its plans are tested in the crate.
+#[cfg(not(windows))]
 #[test]
 fn launch_plans_are_argv_only() {
     let fake = Fake::new();
@@ -269,7 +281,7 @@ fn launch_plans_are_argv_only() {
         &LaunchOptions {
             tmux_socket: Some("agents".into()),
             shell: Some(zsh.clone()),
-            terminal: None,
+            terminal: kitty(),
         },
     )
     .unwrap();
@@ -352,6 +364,7 @@ fn launch_plans_are_argv_only() {
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn tmux_never_sees_the_project_path() {
     let fake = Fake::new();
@@ -361,7 +374,10 @@ fn tmux_never_sees_the_project_path() {
             Agent::ClaudeCode,
             &project,
             Mode::New,
-            &LaunchOptions::default(),
+            &LaunchOptions {
+                terminal: kitty(),
+                ..LaunchOptions::default()
+            },
         )
         .unwrap();
         assert_eq!(plan.dir, project);
@@ -382,6 +398,7 @@ fn tmux_never_sees_the_project_path() {
     }
 }
 
+#[cfg(not(windows))]
 #[test]
 fn shells_are_validated_and_only_posix_shells_wrap() {
     let fake = Fake::new();
@@ -394,6 +411,7 @@ fn shells_are_validated_and_only_posix_shells_wrap() {
             Mode::New,
             &LaunchOptions {
                 shell: Some(shell.into()),
+                terminal: kitty(),
                 ..LaunchOptions::default()
             },
         )
