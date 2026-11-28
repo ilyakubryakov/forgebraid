@@ -16,6 +16,9 @@
 - Built-in editor for instruction, memory, config and changed files, with syntax
   highlighting; a file changed on disk is never overwritten, the user's version can be
   kept as a private copy in the state folder.
+- Agents in existing projects: projects with no agent set up are marked, and
+  `fbraid init` (or the app) writes the missing instruction files, the personal-layer
+  `.gitignore` lines and the Claude Code memory folder, keeping every existing file.
 - Tags: create your own tags with a colour, assign them to projects, filter by them;
   `fbraid tag list|create|colour|rename|delete|add|remove`, `fbraid list --tag`. Tags
   follow a project through a safe move.

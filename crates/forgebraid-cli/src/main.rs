@@ -55,6 +55,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Set up coding agents in an existing project: instruction files, .gitignore lines,
+    /// the Claude Code memory folder; existing files are kept
+    Init {
+        #[arg(value_name = "PROJECT_DIR", default_value = ".")]
+        dir: PathBuf,
+        /// Agents to set up: claude, codex, antigravity
+        #[arg(long, value_delimiter = ',', default_value = "claude,codex")]
+        agents: Vec<String>,
+        /// Print what would be written, without writing anything
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Your own project tags: create, colour, assign and remove them
     Tag {
         #[command(subcommand)]
@@ -265,6 +279,49 @@ fn main() -> Result<()> {
     let config = load_config(cli.config.as_deref())?;
     match command {
         Command::Tag { action } => tag_command(action)?,
+        Command::Init {
+            dir,
+            agents,
+            dry_run,
+            json,
+        } => {
+            let request = create::InitAgents {
+                dir,
+                agents: parse_agents(&agents)?,
+                claude_home: forgebraid_core::hub::AgentHomes::from_env().map(|homes| homes.claude),
+            };
+            if dry_run {
+                let plan = create::init_agents_plan(&request)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else {
+                    for folder in &plan.folders {
+                        println!("folder {}", folder.display());
+                    }
+                    for file in &plan.files {
+                        println!("write  {}", file.display());
+                    }
+                    for kept in &plan.kept {
+                        println!("keep   {}", kept.display());
+                    }
+                }
+            } else {
+                let created = create::init_agents(&request)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&created)?);
+                } else {
+                    for file in &created.files {
+                        println!("wrote {}", file.display());
+                    }
+                    for file in &created.kept {
+                        println!("kept existing {}", file.display());
+                    }
+                    for path in &created.agent_data {
+                        println!("agent data {}", path.display());
+                    }
+                }
+            }
+        }
         Command::List {
             root,
             max_depth,
@@ -484,16 +541,7 @@ fn main() -> Result<()> {
             let root = root
                 .or_else(|| config.resolved_projects_root())
                 .context("no projects root: pass --root or set projects_root in the config")?;
-            let agents = agents
-                .iter()
-                .filter(|name| !name.is_empty() && name.as_str() != "none")
-                .map(|name| match name.as_str() {
-                    "claude" => Ok(Agent::ClaudeCode),
-                    "codex" => Ok(Agent::Codex),
-                    "antigravity" => Ok(Agent::Antigravity),
-                    other => anyhow::bail!("unknown agent {other}"),
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let agents = parse_agents(&agents)?;
             let source = match (clone, init) {
                 (Some(url), _) => create::Source::Clone(url),
                 (None, true) => create::Source::Init,
@@ -550,6 +598,19 @@ fn main() -> Result<()> {
         Command::Hub(command) => hub::run(command, &config)?,
     }
     Ok(())
+}
+
+fn parse_agents(names: &[String]) -> Result<Vec<Agent>> {
+    names
+        .iter()
+        .filter(|name| !name.is_empty() && name.as_str() != "none")
+        .map(|name| match name.as_str() {
+            "claude" => Ok(Agent::ClaudeCode),
+            "codex" => Ok(Agent::Codex),
+            "antigravity" => Ok(Agent::Antigravity),
+            other => anyhow::bail!("unknown agent {other}"),
+        })
+        .collect()
 }
 
 fn tag_command(action: TagAction) -> Result<()> {

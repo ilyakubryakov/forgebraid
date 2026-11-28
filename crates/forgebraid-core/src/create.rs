@@ -179,8 +179,12 @@ pub fn create(request: &NewProject) -> Result<Created, CreateError> {
 }
 
 fn claude_memory_dir(request: &NewProject, path: &Path) -> Option<PathBuf> {
-    let home = request.claude_home.as_ref()?;
-    if !request.agents.contains(&Agent::ClaudeCode) {
+    memory_dir_for(request.claude_home.as_deref(), &request.agents, path)
+}
+
+fn memory_dir_for(claude_home: Option<&Path>, agents: &[Agent], path: &Path) -> Option<PathBuf> {
+    let home = claude_home?;
+    if !agents.contains(&Agent::ClaudeCode) {
         return None;
     }
     Some(
@@ -312,6 +316,146 @@ fn build(request: &NewProject, path: &Path, name: &str) -> Result<Created, Creat
         }
     }
     Ok(created)
+}
+
+/// Setting up agents in an existing project: instruction files that are missing, the
+/// personal-layer lines in `.gitignore` and the Claude Code memory folder. Nothing that
+/// exists is replaced; nothing is committed.
+#[derive(Debug, Clone)]
+pub struct InitAgents {
+    pub dir: PathBuf,
+    pub agents: Vec<Agent>,
+    pub claude_home: Option<PathBuf>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InitError {
+    #[error("{0} is not a folder")]
+    NotAFolder(PathBuf),
+    #[error("choose at least one agent")]
+    NoAgents,
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+fn init_checks(request: &InitAgents) -> Result<(PathBuf, String), InitError> {
+    if request.agents.is_empty() {
+        return Err(InitError::NoAgents);
+    }
+    if !request.dir.is_dir() {
+        return Err(InitError::NotAFolder(request.dir.clone()));
+    }
+    let dir = std::path::absolute(&request.dir).unwrap_or_else(|_| request.dir.clone());
+    let name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok((dir, name))
+}
+
+/// What `init_agents` would do: files to write, `.gitignore` to extend, files kept.
+pub fn init_agents_plan(request: &InitAgents) -> Result<Plan, InitError> {
+    let (dir, name) = init_checks(request)?;
+    let mut plan = Plan {
+        path: dir.clone(),
+        ..Plan::default()
+    };
+    for (file, text) in plan_files(&name, &request.agents) {
+        let target = dir.join(&file);
+        match target.symlink_metadata() {
+            Ok(_) if file == Path::new(".gitignore") => {
+                let current = std::fs::read_to_string(&target).unwrap_or_default();
+                let existing: Vec<&str> = current.lines().map(str::trim).collect();
+                if text.lines().any(|line| !existing.contains(&line.trim())) {
+                    plan.files.push(target);
+                } else {
+                    plan.kept.push(target);
+                }
+            }
+            Ok(_) => plan.kept.push(target),
+            Err(_) => plan.files.push(target),
+        }
+    }
+    if let Some(memory) = memory_dir_for(
+        request.claude_home.as_deref(),
+        &request.agents,
+        &resolved(&dir),
+    ) {
+        if memory.symlink_metadata().is_ok() {
+            plan.kept.push(memory);
+        } else {
+            plan.folders.extend(missing_parents(&memory));
+            plan.folders.push(memory.clone());
+            plan.files.push(memory.join(MEMORY_INDEX));
+        }
+    }
+    Ok(plan)
+}
+
+pub fn init_agents(request: &InitAgents) -> Result<Created, InitError> {
+    let (dir, name) = init_checks(request)?;
+    let io = |path: &Path| {
+        let path = path.to_owned();
+        move |source| InitError::Io { path, source }
+    };
+    let mut created = Created {
+        path: dir.clone(),
+        ..Created::default()
+    };
+    for (file, text) in plan_files(&name, &request.agents) {
+        let target = dir.join(&file);
+        if target.symlink_metadata().is_ok() {
+            if file == Path::new(".gitignore") {
+                append_missing_lines(&target, &text).map_err(io(&target))?;
+                created.files.push(file);
+            } else {
+                created.kept.push(file);
+            }
+            continue;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .and_then(|mut out| std::io::Write::write_all(&mut out, text.as_bytes()))
+            .map_err(io(&target))?;
+        created.files.push(file);
+    }
+    if let Some(memory) = memory_dir_for(
+        request.claude_home.as_deref(),
+        &request.agents,
+        &resolved(&dir),
+    ) {
+        if memory.symlink_metadata().is_ok() {
+            created.kept.push(memory);
+        } else {
+            created
+                .agent_data
+                .push(create_memory(&memory).map_err(|error| match error {
+                    CreateError::Io { path, source } => InitError::Io { path, source },
+                    other => InitError::Io {
+                        path: memory.clone(),
+                        source: std::io::Error::other(other.to_string()),
+                    },
+                })?);
+        }
+    }
+    Ok(created)
+}
+
+/// A project with no agent instruction files and no Claude Code project folder: no agent
+/// has been set up or run there (sessions of other agents are not looked up here).
+pub fn without_agents(project: &crate::Project, claude_home: Option<&Path>) -> bool {
+    project.agents.is_empty()
+        && claude_home.is_none_or(|home| {
+            !home
+                .join("projects")
+                .join(claude::slug(&project.path))
+                .is_dir()
+        })
 }
 
 fn append_missing_lines(path: &Path, text: &str) -> std::io::Result<()> {

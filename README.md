@@ -89,6 +89,7 @@ fbraid agents|sessions|memory [DIR]       # agent hub (read-only)
 fbraid open claude|codex|antigravity [DIR] [--resume ID | --continue] [--dry-run]
 fbraid review [DIR] --reviewer codex [--commit SHA | --uncommitted]   # cross-review
 fbraid new group/name --init --agents claude,codex [--remote URL]
+fbraid init [DIR] --agents claude,codex [--dry-run]   # set up agents in an existing project
 fbraid self status|rebuild|rollback|update
 ```
 

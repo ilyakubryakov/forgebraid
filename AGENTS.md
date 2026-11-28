@@ -89,6 +89,7 @@ cargo run -p forgebraid-cli -- agents|sessions|memory [DIR]
 cargo run -p forgebraid-cli -- open claude|codex|antigravity [DIR] --dry-run
 cargo run -p forgebraid-cli -- review [DIR] --reviewer codex [--commit SHA|--uncommitted]
 cargo run -p forgebraid-cli -- new group/name --init --agents claude,codex
+cargo run -p forgebraid-cli -- init [DIR] --agents claude,codex --dry-run
 cargo run -p forgebraid-cli -- self status|rebuild|rollback|update
 cargo run -p forgebraid-gui                    # binary `forgebraid`; checked by a human
 ```
