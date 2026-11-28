@@ -32,6 +32,13 @@
   PowerShell line on Windows.
 - macOS: the desktop app reads `PATH` from the login shell at start, so git and the agents
   are found when it is opened from the Finder.
+- References on Windows and case-insensitive volumes: every spelling of a project path
+  is found (`C:\a`, `c:/a`, `C:\\a` escaped, `/c/a` and `/mnt/c/a`, `file:///C:/a` and
+  `file:///c%3A/a`, `~`, `%USERPROFILE%`, `$env:USERPROFILE`), letter case ignored where
+  the volume ignores it, and a move rewrites each in the style it was written in. UTF-16
+  files with a byte order mark (PowerShell profiles) are searched and edited. Claude Code
+  folders whose names differ only in case are found; when there are several, the plan
+  lists them for the user to merge.
 
 ## 1.0.0-rc.2
 

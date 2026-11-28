@@ -5,8 +5,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::git::{self, CheckoutKind};
+use crate::pathforms::{self, HomePair, Spelled, Style};
 use crate::platform::{self, FileIdentity, Support};
-use crate::references::{self, Form, Kind, Reference, normalize};
+use crate::references::{self, Encoding, Form, Kind, Reference, normalize};
+
+#[cfg(test)]
+mod forms_tests;
+#[cfg(test)]
+use forms_tests::processes_inside;
+#[cfg(not(test))]
+use platform::processes_inside;
 
 pub const PLAN_VERSION: u32 = 1;
 
@@ -228,7 +236,7 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
     } else if to.exists() {
         blockers.push(format!("destination {} already exists", to.display()));
     }
-    if to.starts_with(&from) {
+    if pathforms::starts_with(&to, &from, pathforms::case_insensitive(&from)) {
         blockers.push("destination is inside the folder being moved".into());
     }
     if request.projects_root.as_deref().map(normalize).as_deref() == Some(from.as_path()) {
@@ -252,7 +260,7 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
                 .into(),
         );
     }
-    let (processes, support) = platform::processes_inside(&here);
+    let (processes, support) = processes_inside(&here);
     for process in processes {
         blockers.push(format!(
             "process {} ({}) works inside {}; close it first",
@@ -410,12 +418,12 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
             _ => by_file.push((reference.file.clone(), vec![reference])),
         }
     }
-    let context = Context {
-        prefixes: request.prefix_pairs(&from, &to),
-        from: &from,
-        to: &to,
-        home: request.home.as_deref().map(references::absolute),
-    };
+    let context = Context::new(
+        request.prefix_pairs(&from, &to),
+        &from,
+        &to,
+        request.home.as_deref().map(references::absolute),
+    );
     for (file, list) in by_file {
         let (links, text): (Vec<Reference>, Vec<Reference>) = list
             .into_iter()
@@ -452,10 +460,24 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
     }
     let from_identity = identity(if adopt { &to } else { &from });
     if let Some(homes) = &request.agent_homes {
-        let old = crate::hub::claude::project_folder(homes, &from);
+        let olds = crate::hub::claude::folders_of(homes, &from);
         let new = crate::hub::claude::project_folder(homes, &to);
-        if old != new && old.is_dir() {
-            if new.symlink_metadata().is_ok() {
+        if olds.len() > 1 {
+            for old in &olds {
+                manual.push(Manual {
+                    file: old.clone(),
+                    line: 0,
+                    column: 0,
+                    reason: "Claude Code keeps several folders for this project whose names differ only in case; move and merge them by hand".into(),
+                    excerpt: String::new(),
+                });
+            }
+        } else if let Some(old) = olds.into_iter().next()
+            && old != new
+        {
+            let taken = new.symlink_metadata().is_ok()
+                || !crate::hub::claude::folders_of(homes, &to).is_empty();
+            if taken {
                 manual.push(Manual {
                     file: new,
                     line: 0,
@@ -466,7 +488,7 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
                     ),
                     excerpt: String::new(),
                 });
-            } else if let Some(other) = foreign_session(&old, &from) {
+            } else if let Some(other) = foreign_session(&old, &from, style_fold(&from)) {
                 manual.push(Manual {
                     file: old,
                     line: 0,
@@ -508,9 +530,50 @@ struct Context<'a> {
     to: &'a Path,
     prefixes: Vec<(PathBuf, PathBuf)>,
     home: Option<PathBuf>,
+    style: Style,
+    spelled: Vec<(Spelled, Spelled)>,
+    home_pairs: Vec<HomePair>,
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
+    fn new(
+        prefixes: Vec<(PathBuf, PathBuf)>,
+        from: &'a Path,
+        to: &'a Path,
+        home: Option<PathBuf>,
+    ) -> Self {
+        let style = Style::of(from);
+        let spelled = prefixes
+            .iter()
+            .filter_map(|(old, new)| Some((pathforms::spell(old)?, pathforms::spell(new)?)))
+            .collect();
+        let home_pairs = match &home {
+            Some(home) if style.flexible() => prefixes
+                .iter()
+                .filter_map(|(old, new)| {
+                    let from = pathforms::relative_names(&pathforms::strip_prefix(
+                        old, home, style.fold,
+                    )?)?;
+                    let to = match pathforms::strip_prefix(new, home, style.fold) {
+                        Some(rest) => Ok(pathforms::relative_names(&rest)?),
+                        None => Err(pathforms::spell(new)?),
+                    };
+                    (!from.is_empty()).then_some(HomePair { from, to })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Self {
+            from,
+            to,
+            prefixes,
+            home,
+            style,
+            spelled,
+            home_pairs,
+        }
+    }
+
     fn map(&self, path: &Path) -> PathBuf {
         map_path(path, self.from, self.to)
     }
@@ -636,13 +699,14 @@ fn plan_file(
         return Ok(None);
     }
     let bytes = std::fs::read(file).map_err(io(file))?;
-    let Ok(text) = std::str::from_utf8(&bytes) else {
+    let Some((text, encoding)) = Encoding::decode(&bytes) else {
         manual.extend(
             list.iter()
                 .map(|reference| note(reference, "file is not UTF-8")),
         );
         return Ok(None);
     };
+    let text = text.as_str();
     let file_after = map_path(file, context.from, context.to);
     let mut edits = Vec::new();
     for reference in list {
@@ -680,7 +744,7 @@ fn plan_file(
         file: file.to_owned(),
         file_after,
         before: digest(&bytes),
-        after: digest(after.as_bytes()),
+        after: digest(&encoding.encode(&after)),
         edits,
     }))
 }
@@ -692,13 +756,39 @@ fn rewrite(
     context: &Context,
 ) -> Result<Option<String>, &'static str> {
     let matched = reference.matched.as_str();
+    let style = context.style;
+    // A path this system spells in several ways is rewritten in the way it was written;
+    // one it cannot spell (a UNC share) falls back to the exact rewrite below.
+    let flexible = if style.flexible() {
+        match reference.form {
+            Form::Absolute => pathforms::rewrite_absolute(matched, &context.spelled, style),
+            Form::Home => pathforms::rewrite_home(matched, &context.home_pairs, style),
+            Form::FileUrl => {
+                pathforms::rewrite_file_url(matched, &context.spelled, style, |text, encoded| {
+                    if encoded {
+                        references::percent_encode_path(text)
+                    } else {
+                        references::percent_encode_unsafe(text)
+                    }
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let new = match reference.form {
+        _ if flexible.is_some() => flexible.unwrap_or_default(),
         Form::Absolute => {
             let found = context.prefixes.iter().find_map(|(from, to)| {
                 let from = from.to_string_lossy();
                 matched
                     .strip_prefix(from.as_ref())
-                    .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                    .filter(|rest| {
+                        rest.is_empty()
+                            || rest.starts_with('/')
+                            || (cfg!(windows) && rest.starts_with('\\'))
+                    })
                     .map(|rest| format!("{}{rest}", to.display()))
             });
             match found {
@@ -739,7 +829,9 @@ fn rewrite(
             };
             let relative = relative_path(base, &target);
             let relative = relative.to_string_lossy();
-            if matched.starts_with("./") && !relative.starts_with("../") {
+            if cfg!(windows) {
+                windows_relative(matched, &relative)
+            } else if matched.starts_with("./") && !relative.starts_with("../") {
                 format!("./{relative}")
             } else {
                 relative.into_owned()
@@ -773,6 +865,27 @@ fn rewrite(
     };
     let new = keep_trailing_slash(matched, new);
     Ok((new != matched).then_some(new))
+}
+
+/// `relative`, made with `\`, spelled with the separator `old` was written with: `/`,
+/// `\` or the escaped `\\`, with its leading `./` and trailing separator.
+fn windows_relative(old: &str, relative: &str) -> String {
+    let separator = if old.contains("\\\\") {
+        "\\\\"
+    } else if old.contains('\\') {
+        "\\"
+    } else {
+        "/"
+    };
+    let mut new = relative.replace('\\', separator);
+    let dot = format!(".{separator}");
+    if old.starts_with(&dot) && !new.starts_with("..") {
+        new = format!("{dot}{new}");
+    }
+    if old.ends_with(['/', '\\']) && !new.ends_with(separator) {
+        new.push_str(separator);
+    }
+    new
 }
 
 fn keep_trailing_slash(old: &str, new: String) -> String {
@@ -1111,7 +1224,7 @@ pub fn apply(
 
     // The last check before the first change, so the result it acts on is as fresh as
     // possible; the fresh plan above ran its own scan, which does not count.
-    let (processes, support) = platform::processes_inside(here);
+    let (processes, support) = processes_inside(here);
     let mut busy: Vec<String> = processes
         .into_iter()
         .map(|process| {
@@ -1251,17 +1364,18 @@ fn run_step(step: &Step, created_dirs: &[PathBuf]) -> Result<(), MoveError> {
             if digest(&bytes) != *before {
                 return Err(MoveError::Changed(file_after.clone()));
             }
-            let text =
-                std::str::from_utf8(&bytes).map_err(|_| MoveError::NotUtf8(file_after.clone()))?;
-            let new = apply_edits(text, edits).ok_or_else(|| MoveError::EditMismatch {
+            let (text, encoding) =
+                Encoding::decode(&bytes).ok_or_else(|| MoveError::NotUtf8(file_after.clone()))?;
+            let new = apply_edits(&text, edits).ok_or_else(|| MoveError::EditMismatch {
                 file: file_after.clone(),
                 line: edits.first().map_or(0, |edit| edit.line),
                 column: edits.first().map_or(0, |edit| edit.column),
             })?;
-            if digest(new.as_bytes()) != *after {
+            let new = encoding.encode(&new);
+            if digest(&new) != *after {
                 return Err(MoveError::Changed(file_after.clone()));
             }
-            write_atomic(file_after, new.as_bytes(), Some(file_after), Some(before))
+            write_atomic(file_after, &new, Some(file_after), Some(before))
         }
         Step::Relink {
             link_after,
@@ -1335,7 +1449,7 @@ fn rollback_locked(journal: &Journal, accept_partial: bool) -> Result<(), MoveEr
     } else {
         &plan.from
     };
-    let (processes, support) = platform::processes_inside(moved);
+    let (processes, support) = processes_inside(moved);
     let mut blockers: Vec<String> = processes
         .into_iter()
         .map(|process| {
@@ -1795,6 +1909,10 @@ fn inside_other_repository(to: &Path, from: &Path) -> Option<PathBuf> {
 }
 
 fn sync_dir(dir: &Path) -> Result<(), MoveError> {
+    // A folder cannot be opened as a file on Windows, and NTFS journals the names in it.
+    if cfg!(windows) {
+        return Ok(());
+    }
     std::fs::File::open(dir)
         .and_then(|folder| folder.sync_all())
         .map_err(io(dir))
@@ -1820,7 +1938,11 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn foreign_session(claude_folder: &Path, project: &Path) -> Option<PathBuf> {
+fn style_fold(path: &Path) -> bool {
+    pathforms::case_insensitive(path)
+}
+
+fn foreign_session(claude_folder: &Path, project: &Path, fold: bool) -> Option<PathBuf> {
     let entries = std::fs::read_dir(claude_folder).ok()?;
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
@@ -1842,7 +1964,7 @@ fn foreign_session(claude_folder: &Path, project: &Path) -> Option<PathBuf> {
             };
             if let Some(cwd) = record.get("cwd").and_then(|cwd| cwd.as_str()) {
                 let cwd = Path::new(cwd);
-                if !cwd.starts_with(project) {
+                if !pathforms::starts_with(cwd, project, fold) {
                     return Some(cwd.to_owned());
                 }
                 break;

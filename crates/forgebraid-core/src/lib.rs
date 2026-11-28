@@ -12,6 +12,7 @@ pub mod hub;
 mod login_path;
 mod lossy;
 pub mod moves;
+mod pathforms;
 mod platform;
 pub mod references;
 pub mod remote;

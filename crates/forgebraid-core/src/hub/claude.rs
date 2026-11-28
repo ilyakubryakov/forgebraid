@@ -70,8 +70,65 @@ fn base36(mut value: u32) -> String {
     String::from_utf8(digits).unwrap_or_default()
 }
 
+/// The folder Claude Code keeps for `project`: the one named after its slug, or the
+/// only folder whose name is another spelling of it (see [`folders_of`]).
 pub fn project_folder(homes: &AgentHomes, project: &Path) -> PathBuf {
-    homes.claude.join("projects").join(slug(project))
+    let exact = homes.claude.join("projects").join(slug(project));
+    if exact.is_dir() || !spelled_variously(project) {
+        return exact;
+    }
+    match folders_of(homes, project).as_slice() {
+        [only] => only.clone(),
+        _ => exact,
+    }
+}
+
+/// Whether Claude Code may have named the folder of `project` after another spelling
+/// of its path: on Windows the drive letter is written as the session's working folder
+/// had it (`C--x` or `c--x`), and on a case-insensitive volume so is every letter.
+fn spelled_variously(project: &Path) -> bool {
+    cfg!(windows) || crate::pathforms::case_insensitive(project)
+}
+
+/// Whether `name` is the folder name `exact` spelled with other letter case where the
+/// path of `project` allows it.
+fn same_slug(name: &str, exact: &str, fold: bool) -> bool {
+    let (name, exact) = (name.as_bytes(), exact.as_bytes());
+    if fold {
+        name.eq_ignore_ascii_case(exact)
+    } else if cfg!(windows) {
+        name.len() == exact.len()
+            && name
+                .first()
+                .zip(exact.first())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && name[1..] == exact[1..]
+    } else {
+        name == exact
+    }
+}
+
+/// Every existing folder Claude Code keeps for `project`. There can be several on
+/// Windows when the folder holding them is case-sensitive: one per spelling of the
+/// drive letter. They are never merged automatically.
+pub fn folders_of(homes: &AgentHomes, project: &Path) -> Vec<PathBuf> {
+    let exact = slug(project);
+    if !spelled_variously(project) {
+        let folder = homes.claude.join("projects").join(&exact);
+        return if folder.is_dir() {
+            vec![folder]
+        } else {
+            Vec::new()
+        };
+    }
+    let fold = crate::pathforms::case_insensitive(project);
+    let mut found: Vec<PathBuf> = project_folders(homes)
+        .into_iter()
+        .filter(|(name, folder)| same_slug(name, &exact, fold) && folder.is_dir())
+        .map(|(_, folder)| folder)
+        .collect();
+    found.sort();
+    found
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,11 +297,15 @@ pub fn sessions(homes: &AgentHomes, project: &Path) -> ClaudeSessions {
     let mut found = ClaudeSessions::default();
     let exact = slug(project);
     let prefix = format!("{}-", &exact[..exact.len().min(SLUG_LIMIT)]);
+    let fold = spelled_variously(project) && crate::pathforms::case_insensitive(project);
     let mut slug_only = Vec::new();
     let mut other_heads: Option<Vec<String>> = None;
     for (name, folder) in project_folders(homes) {
-        let is_exact = name == exact;
-        if !is_exact && !name.starts_with(&prefix) {
+        let is_exact = same_slug(&name, &exact, fold);
+        let is_below = name
+            .get(..prefix.len())
+            .is_some_and(|head| same_slug(head, &prefix, fold));
+        if !is_exact && !is_below {
             continue;
         }
         for file in session_files(&folder) {
@@ -254,7 +315,7 @@ pub fn sessions(homes: &AgentHomes, project: &Path) -> ClaudeSessions {
             let attribution = match transcript.cwd() {
                 Some(cwd) => match attribute(cwd, project) {
                     Some(attribution) => attribution,
-                    None if slug(cwd) == name && cwd.is_dir() => {
+                    None if same_slug(&slug(cwd), &name, fold) && cwd.is_dir() => {
                         if is_exact {
                             push_unique(&mut found.ambiguous_with, cwd.to_owned());
                         }
