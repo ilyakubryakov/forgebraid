@@ -1837,8 +1837,15 @@ fn checkouts_inside(dir: &Path) -> Vec<(PathBuf, CheckoutKind)> {
 /// A check that did not run fully never counts as "no process inside": the move is
 /// blocked until the user can confirm it explicitly.
 fn unchecked_processes(support: Support) -> Option<String> {
-    (support != Support::Full)
-        .then(|| "the active-process check is not available on this system".to_owned())
+    match support {
+        Support::Full => None,
+        Support::Partial(reason) => {
+            Some(format!("the active-process check is incomplete: {reason}"))
+        }
+        Support::Unsupported(reason) => Some(format!(
+            "the active-process check is not available on this system: {reason}"
+        )),
+    }
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, MoveError> {

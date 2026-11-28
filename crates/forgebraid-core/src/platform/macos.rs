@@ -408,7 +408,10 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
     }
     found.sort_by_key(|process| process.pid);
     let support = if skipped {
-        Support::Partial("some processes of this user could not be inspected")
+        Support::Partial(
+            "macOS hid some of this user's processes; give the app Full Disk Access in \
+             System Settings > Privacy & Security, then plan again",
+        )
     } else {
         Support::Full
     };

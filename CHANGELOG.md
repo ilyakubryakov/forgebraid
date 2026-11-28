@@ -97,4 +97,8 @@ release; the desktop app is waiting for a hands-on check.
 - Not in 1.0: hosting API adapters and the OS keyring (no tokens are stored), a project
   index with stable ids and favourites, ACP, offering changes upstream, installing
   the toolchain, the "waiting for input" state, handing drift merges to an agent.
-- Windows and macOS are not supported yet.
+- macOS (port in progress): the check for processes working inside a project needs Full
+  Disk Access for the app (System Settings > Privacy & Security); without it macOS hides
+  some of the user's processes and a move is refused with that hint. Live agent sessions
+  are not detected on macOS yet.
+- Windows support is in progress.
