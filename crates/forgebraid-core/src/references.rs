@@ -704,7 +704,9 @@ impl Matcher {
                 let allowed = prefix.is_empty()
                     || (prefix.chars().all(|character| character == '/')
                         && line[..run_start].ends_with(':'));
-                if !allowed {
+                let slash_drive = matches!(line.as_bytes()[start..],
+                    [b'/', letter, b':', ..] if letter.is_ascii_alphabetic());
+                if !allowed || (slash_drive && !prefix.is_empty()) {
                     continue;
                 }
                 let Some(shape) = pathforms::absolute_at(line, start, spelled, style) else {
@@ -1439,6 +1441,11 @@ mod tests {
             (
                 "cd /c/Users/Ann/Projects/personal/tool",
                 "/c/Users/Ann/Projects/personal/tool",
+                Form::Absolute,
+            ),
+            (
+                r#""p": "/c:/Users/Ann/Projects/personal/tool/a.md""#,
+                "/c:/Users/Ann/Projects/personal/tool/a.md",
                 Form::Absolute,
             ),
             (
