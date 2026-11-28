@@ -233,7 +233,7 @@ fn a_read_only_folder_fails_cleanly() {
     .save(&path);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
-        matches!(result, Err(ConfigError::Write { .. })),
+        matches!(result, Err(ConfigError::Edit { ref message, .. }) if message.contains("folder")),
         "{result:?}"
     );
     assert_eq!(

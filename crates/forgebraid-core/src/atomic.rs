@@ -17,11 +17,24 @@ pub(crate) fn check_replaceable(target: &Path) -> Result<(), String> {
     if metadata.uid() != unsafe { libc::geteuid() } {
         return Err("the file belongs to another user".into());
     }
+    if metadata.nlink() > 1 {
+        return Err("the file has other hard links, which a save would split from it".into());
+    }
     let path = std::ffi::CString::new(target.as_os_str().as_bytes())
         .map_err(|_| "the path holds a NUL byte".to_owned())?;
     // SAFETY: the path is a valid NUL-terminated string.
     if unsafe { libc::access(path.as_ptr(), libc::W_OK) } != 0 {
         return Err("the file is read-only".into());
+    }
+    let folder = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes())
+        .map_err(|_| "the path holds a NUL byte".to_owned())?;
+    // SAFETY: the path is a valid NUL-terminated string.
+    if unsafe { libc::access(folder.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+        return Err("its folder is read-only, so the file cannot be replaced".into());
     }
     Ok(())
 }
@@ -58,9 +71,15 @@ fn umask() -> u32 {
 /// Reads a regular file. The type is checked on the opened descriptor, and the open
 /// does not block, so a pipe put in place of the file cannot hang the reader.
 pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_regular_limited(path, u64::MAX)
+}
+
+/// Like [`read_regular`], failing with `FileTooLarge` instead of reading more than
+/// `limit` bytes, however much the file grows meanwhile.
+pub(crate) fn read_regular_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
@@ -68,7 +87,10 @@ pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
         return Err(std::io::Error::other("not a regular file"));
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+    }
     Ok(bytes)
 }
 
@@ -165,11 +187,19 @@ pub(crate) fn write_atomically(
         sync_xattrs(target, file.path())?;
     }
     file.as_file().sync_all()?;
-    if let Some(link) = link
-        && std::fs::canonicalize(link).ok().as_deref() != Some(target)
-        && link.symlink_metadata().is_ok()
-    {
-        return Err(WriteError::Changed);
+    if let Some(link) = link {
+        let still_points_here = match std::fs::canonicalize(link) {
+            Ok(resolved) => resolved == target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                expected.is_none()
+                    && link.symlink_metadata().is_err()
+                    && std::path::absolute(link).ok().as_deref() == Some(target)
+            }
+            Err(_) => false,
+        };
+        if !still_points_here {
+            return Err(WriteError::Changed);
+        }
     }
     match expected {
         Some(expected) => {

@@ -48,6 +48,8 @@ pub enum TextError {
     TooLarge { path: PathBuf, size: u64 },
     #[error("{0} is not UTF-8 text")]
     NotText(PathBuf),
+    #[error("{0} mixes CRLF and LF line endings; edit it in the external editor")]
+    MixedLineEndings(PathBuf),
     #[error("{0} was changed on disk since it was opened")]
     Changed(PathBuf),
     #[error("cannot save {path}: {message}")]
@@ -101,16 +103,25 @@ pub fn open(path: &Path) -> Result<TextFile, TextError> {
             size: metadata.len(),
         });
     }
-    let bytes = atomic::read_regular(&target).map_err(read)?;
+    let bytes = atomic::read_regular_limited(&target, MAX_SIZE).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::FileTooLarge {
+            TextError::TooLarge {
+                path: path.to_owned(),
+                size: MAX_SIZE + 1,
+            }
+        } else {
+            read(error)
+        }
+    })?;
     if bytes.contains(&0) {
         return Err(TextError::NotText(path.to_owned()));
     }
     let raw = String::from_utf8(bytes).map_err(|_| TextError::NotText(path.to_owned()))?;
     let crlf = raw.matches("\r\n").count();
-    let line_ending = if crlf > 0 && crlf * 2 >= raw.matches('\n').count() {
-        LineEnding::CrLf
-    } else {
-        LineEnding::Lf
+    let line_ending = match (crlf, raw.matches('\n').count()) {
+        (0, _) => LineEnding::Lf,
+        (crlf, lines) if crlf == lines => LineEnding::CrLf,
+        _ => return Err(TextError::MixedLineEndings(path.to_owned())),
     };
     let text = match line_ending {
         LineEnding::CrLf => raw.replace("\r\n", "\n"),
@@ -147,9 +158,14 @@ pub fn save(file: &TextFile, text: &str) -> Result<TextFile, TextError> {
                 message,
             })?;
             Some(
-                atomic::read_regular(&file.target).map_err(|source| TextError::Read {
-                    path: file.path.clone(),
-                    source,
+                atomic::read_regular_limited(&file.target, MAX_SIZE).map_err(|source| {
+                    if source.kind() == std::io::ErrorKind::FileTooLarge {
+                        return TextError::Changed(file.path.clone());
+                    }
+                    TextError::Read {
+                        path: file.path.clone(),
+                        source,
+                    }
                 })?,
             )
         }
@@ -167,6 +183,12 @@ pub fn save(file: &TextFile, text: &str) -> Result<TextFile, TextError> {
     };
     if !unchanged {
         return Err(TextError::Changed(file.path.clone()));
+    }
+    if text.len() as u64 > MAX_SIZE {
+        return Err(TextError::TooLarge {
+            path: file.path.clone(),
+            size: text.len() as u64,
+        });
     }
     let raw = match file.line_ending {
         LineEnding::CrLf => text.replace("\r\n", "\n").replace('\n', "\r\n"),
@@ -190,6 +212,38 @@ pub fn save(file: &TextFile, text: &str) -> Result<TextFile, TextError> {
         read_only: false,
         digest: Sha256::digest(raw.as_bytes()).into(),
         existed: true,
+    })
+}
+
+/// Writes `text` to a new file next to `file`, named after it with `.mine` (or
+/// `.mine-2` and so on), never replacing anything. Used when a save conflicts, so the
+/// user's version is kept without overwriting the newer file.
+pub fn save_copy(file: &TextFile, text: &str) -> Result<PathBuf, TextError> {
+    let name = file
+        .target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let raw = match file.line_ending {
+        LineEnding::CrLf => text.replace("\r\n", "\n").replace('\n', "\r\n"),
+        LineEnding::Lf => text.to_owned(),
+    };
+    for attempt in 1..100 {
+        let suffix = if attempt == 1 {
+            ".mine".to_owned()
+        } else {
+            format!(".mine-{attempt}")
+        };
+        let copy = file.target.with_file_name(format!("{name}{suffix}"));
+        match atomic::write_atomically(&copy, raw.as_bytes(), None, None) {
+            Ok(()) => return Ok(copy),
+            Err(WriteError::Changed) => continue,
+            Err(WriteError::Io(source)) => return Err(TextError::Write { path: copy, source }),
+        }
+    }
+    Err(TextError::Write {
+        path: file.target.clone(),
+        source: std::io::Error::from(std::io::ErrorKind::AlreadyExists),
     })
 }
 
@@ -281,5 +335,61 @@ mod tests {
             Err(TextError::NotWritable { .. })
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\n");
+    }
+
+    #[test]
+    fn mixed_endings_hard_links_and_removed_links_are_not_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mixed = dir.path().join("mixed.md");
+        std::fs::write(&mixed, "a\r\nb\n").unwrap();
+        assert!(matches!(open(&mixed), Err(TextError::MixedLineEndings(_))));
+
+        let shared = dir.path().join("shared.md");
+        std::fs::write(&shared, "x\n").unwrap();
+        std::fs::hard_link(&shared, dir.path().join("other-name.md")).unwrap();
+        let file = open(&shared).unwrap();
+        assert!(file.read_only);
+        assert!(matches!(
+            save(&file, "y\n"),
+            Err(TextError::NotWritable { .. })
+        ));
+
+        let target = dir.path().join("target.md");
+        let link = dir.path().join("CLAUDE.md");
+        std::fs::write(&target, "t\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = open(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        assert!(matches!(save(&file, "mine\n"), Err(TextError::Changed(_))));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "t\n");
+    }
+
+    #[test]
+    fn a_conflicting_version_can_be_kept_as_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "one\r\n").unwrap();
+        let file = open(&path).unwrap();
+        std::fs::write(&path, "theirs\r\n").unwrap();
+        assert!(matches!(save(&file, "mine\n"), Err(TextError::Changed(_))));
+        let copy = save_copy(&file, "mine\n").unwrap();
+        assert_eq!(copy, dir.path().join("notes.md.mine"));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "mine\r\n");
+        let second = save_copy(&file, "again\n").unwrap();
+        assert_eq!(second, dir.path().join("notes.md.mine-2"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\r\n");
+    }
+
+    #[test]
+    fn oversized_text_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.md");
+        std::fs::write(&path, "a").unwrap();
+        let file = open(&path).unwrap();
+        let huge = "a".repeat(MAX_SIZE as usize + 1);
+        assert!(matches!(
+            save(&file, &huge),
+            Err(TextError::TooLarge { .. })
+        ));
     }
 }

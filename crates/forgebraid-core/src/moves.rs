@@ -1023,21 +1023,6 @@ pub fn apply(
         return Err(MoveError::Version(plan.version));
     }
     let mut blockers = plan.blockers.clone();
-    if plan.adopt {
-        if plan.from.symlink_metadata().is_ok() {
-            blockers.push(format!("{} exists again", plan.from.display()));
-        }
-        if !plan.to.is_dir() {
-            blockers.push(format!("{} is not a folder", plan.to.display()));
-        }
-    } else {
-        if plan.to.symlink_metadata().is_ok() {
-            blockers.push(format!("destination {} already exists", plan.to.display()));
-        }
-        if !plan.from.is_dir() {
-            blockers.push(format!("{} no longer exists", plan.from.display()));
-        }
-    }
     let journal_root = resolve_existing_prefix(&references::absolute(journal_root));
     let moved = resolve_existing_prefix(&plan.from);
     let inside_agent_data = plan.steps.iter().any(|step| {
@@ -1055,6 +1040,29 @@ pub fn apply(
     }
     if !plan.adopt && !same_filesystem(&plan.from, &plan.to) {
         blockers.push("destination is on another filesystem".into());
+    }
+    if !blockers.is_empty() {
+        blockers.dedup();
+        return Err(MoveError::Blocked(blockers));
+    }
+    // Everything below looks at the live tree, so it runs under the journal lock: a
+    // move queued behind another one must see what the first one changed.
+    std::fs::create_dir_all(&journal_root).map_err(io(&journal_root))?;
+    let _lock = JournalLock::take(&journal_root)?;
+    if plan.adopt {
+        if plan.from.symlink_metadata().is_ok() {
+            blockers.push(format!("{} exists again", plan.from.display()));
+        }
+        if !plan.to.is_dir() {
+            blockers.push(format!("{} is not a folder", plan.to.display()));
+        }
+    } else {
+        if plan.to.symlink_metadata().is_ok() {
+            blockers.push(format!("destination {} already exists", plan.to.display()));
+        }
+        if !plan.from.is_dir() {
+            blockers.push(format!("{} no longer exists", plan.from.display()));
+        }
     }
     let here = if plan.adopt { &plan.to } else { &plan.from };
     if plan.from_identity.is_some() && identity(here) != plan.from_identity {
@@ -1085,8 +1093,6 @@ pub fn apply(
     }
     check_against_fresh_plan(plan, request)?;
 
-    std::fs::create_dir_all(&journal_root).map_err(io(&journal_root))?;
-    let _lock = JournalLock::take(&journal_root)?;
     let journal = Journal::for_plan(&journal_root, plan);
     match std::fs::create_dir(&journal.dir) {
         Ok(()) => {}

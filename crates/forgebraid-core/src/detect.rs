@@ -131,20 +131,6 @@ const EDITORS: &[Known] = &[
         argv: &["hx"],
         in_terminal: true,
     },
-    Known {
-        id: "micro",
-        name: "micro",
-        program: "micro",
-        argv: &["micro"],
-        in_terminal: true,
-    },
-    Known {
-        id: "nano",
-        name: "nano",
-        program: "nano",
-        argv: &["nano"],
-        in_terminal: true,
-    },
 ];
 
 /// Templates follow the `terminal` rules: placeholders are whole arguments, and the
@@ -202,7 +188,7 @@ const TERMINALS: &[Known] = &[
         id: "ghostty",
         name: "Ghostty",
         program: "ghostty",
-        argv: &["ghostty", "-e"],
+        argv: &["ghostty", "--working-directory=inherit", "-e"],
         in_terminal: false,
     },
     Known {
@@ -331,10 +317,9 @@ pub fn remote_suggestions(catalogue: &Catalogue, config: &Config) -> Vec<RemoteS
                 };
                 let host = host.to_ascii_lowercase();
                 seen.entry((host.clone(), None)).or_default().insert(index);
-                if let Some((owner, _)) = path.split_once('/')
-                    && !owner.is_empty()
-                {
-                    seen.entry((host, Some(owner.to_owned())))
+                let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+                for end in 1..segments.len() {
+                    seen.entry((host.clone(), Some(segments[..end].join("/"))))
                         .or_default()
                         .insert(index);
                 }
@@ -355,10 +340,12 @@ pub fn remote_suggestions(catalogue: &Catalogue, config: &Config) -> Vec<RemoteS
                         path: format!("{owner}/repository"),
                     }) == Ownership::Personal
                 }
-                None => config
-                    .personal_remotes
-                    .iter()
-                    .any(|existing| existing.trim().eq_ignore_ascii_case(&host)),
+                None => config.personal_remotes.iter().any(|existing| {
+                    existing
+                        .trim()
+                        .trim_end_matches('/')
+                        .eq_ignore_ascii_case(&host)
+                }),
             };
             RemoteSuggestion {
                 personal,
@@ -434,5 +421,67 @@ mod tests {
         std::fs::write(dir.path().join("note"), "").unwrap();
         assert_eq!(sockets_in(dir.path()), ["agents", "default"]);
         assert!(sockets_in(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn suggests_every_namespace_level() {
+        use crate::discovery::Project;
+        use crate::git::{CheckoutKind, GitState, Remote};
+        let project = |relative: &str, url: &str| Project {
+            path: Path::new("/r").join(relative),
+            relative: relative.into(),
+            group: None,
+            nested_in: None,
+            markers: vec![],
+            agents: vec![],
+            git: Some(GitState {
+                checkout: CheckoutKind::Repository,
+                status: None,
+                remotes: vec![Remote {
+                    name: "origin".into(),
+                    url: url.into(),
+                    location: crate::remote::RemoteLocation::parse(url),
+                    push_urls: vec![],
+                    push_locations: vec![],
+                }],
+                remotes_known: true,
+                errors: vec![],
+            }),
+            ownership: None,
+        };
+        let catalogue = Catalogue {
+            root: "/r".into(),
+            projects: vec![
+                project("a", "git@gitlab.example.org:team/personal/tool.git"),
+                project("b", "git@gitlab.example.org:team/work/service.git"),
+            ],
+            groups: vec![],
+            unreadable: vec![],
+            skipped_symlinks: vec![],
+        };
+        let config = Config {
+            personal_remotes: vec!["gitlab.example.org/team/personal/".into()],
+            ..Config::default()
+        };
+        let suggestions = remote_suggestions(&catalogue, &config);
+        let patterns: Vec<(&str, usize, bool)> = suggestions
+            .iter()
+            .map(|suggestion| {
+                (
+                    suggestion.pattern.as_str(),
+                    suggestion.projects,
+                    suggestion.personal,
+                )
+            })
+            .collect();
+        assert_eq!(
+            patterns,
+            [
+                ("gitlab.example.org", 2, false),
+                ("gitlab.example.org/team", 2, false),
+                ("gitlab.example.org/team/personal", 1, true),
+                ("gitlab.example.org/team/work", 1, false),
+            ]
+        );
     }
 }
