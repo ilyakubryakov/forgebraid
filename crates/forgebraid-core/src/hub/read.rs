@@ -40,15 +40,19 @@ enum Kind {
     Document,
 }
 
+/// Names are compared without ASCII case: Windows and macOS file systems usually
+/// ignore it, so `.SSH` there is the `.ssh` folder.
 pub fn is_secret(path: &Path) -> bool {
     let in_secret_dir = path.components().any(|component| {
+        let name = platform::os_str_bytes(component.as_os_str());
         SECRET_DIRS
             .iter()
-            .any(|dir| platform::os_str_bytes(component.as_os_str()) == dir.as_bytes())
+            .any(|dir| name.eq_ignore_ascii_case(dir.as_bytes()))
     });
     in_secret_dir
         || path.file_name().is_some_and(|name| {
-            let name = platform::os_str_bytes(name);
+            let name = platform::os_str_bytes(name).to_ascii_lowercase();
+            let name = name.as_slice();
             SECRET_NAMES.iter().any(|secret| name == secret.as_bytes())
                 || SECRET_PREFIXES
                     .iter()
@@ -82,7 +86,9 @@ fn allowed(kind: Kind, path: &Path) -> bool {
 }
 
 fn openable(kind: Kind, path: &Path) -> Option<PathBuf> {
-    if is_secret(path) {
+    // Resolving the path opens it on Windows, so devices, pipes and streams, named
+    // directly or through a link, are refused before that.
+    if is_secret(path) || platform::is_pseudo_path(path) || !platform::resolves_to_files(path) {
         return None;
     }
     let real = crate::platform::canonicalize(path).ok()?;
@@ -363,6 +369,49 @@ mod tests {
         std::fs::write(root.join("data.json"), "{}").unwrap();
         assert!(document_text(&root.join("data.json"), 100).is_none());
         assert_eq!(capped_text(&root.join("data.json"), 100).unwrap(), "{}");
+    }
+
+    #[test]
+    fn secret_names_match_whatever_their_case() {
+        for path in [
+            "/p/.SSH/notes.md",
+            "/p/.Aws/config.md",
+            "/p/CREDENTIALS.JSON",
+            "/p/Server.PEM",
+            "/p/ID_RSA",
+            "/p/.NETRC",
+            "/p/.Env.local",
+        ] {
+            assert!(is_secret(Path::new(path)), "{path}");
+        }
+        assert!(!is_secret(Path::new("/p/Notes.md")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn streams_volumes_and_links_to_pipes_are_refused_before_resolving() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("credentials.json"), "secret").unwrap();
+        std::fs::write(root.join("credentials.json:notes.md"), "secret").unwrap();
+        assert!(document_text(&root.join("credentials.json:notes.md"), 100).is_none());
+        std::fs::write(root.join("plain.md"), "fine").unwrap();
+        std::fs::write(root.join("plain.md:hidden"), "stream").unwrap();
+        assert!(capped_text(&root.join("plain.md:hidden"), 100).is_none());
+        assert_eq!(document_text(&root.join("plain.md"), 100).unwrap(), "fine");
+        assert!(
+            openable(
+                Kind::Data,
+                Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}")
+            )
+            .is_none()
+        );
+        let link = root.join("pipe.md");
+        std::os::windows::fs::symlink_file(r"\\localhost\pipe\forgebraid-test", &link).unwrap();
+        assert!(openable(Kind::Document, &link).is_none());
+        std::fs::create_dir(root.join(".SSH")).unwrap();
+        std::fs::write(root.join(".SSH").join("notes.md"), "secret").unwrap();
+        assert!(document_text(&root.join(".ssh").join("notes.md"), 100).is_none());
     }
 
     #[test]

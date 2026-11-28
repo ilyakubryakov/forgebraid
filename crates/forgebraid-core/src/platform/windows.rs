@@ -4,25 +4,27 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_MOVE_REPLACEMENT,
-    HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DELETE_PENDING,
+    ERROR_SHARING_VIOLATION, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    ReplaceFileW, VOLUME_NAME_DOS,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+    FileDispositionInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, ReplaceFileW,
+    SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -47,11 +49,47 @@ pub const PROC_ROOT: &str = "/proc";
 const LOCK_FILE: &str = ".forgebraid.lock";
 const LOCK_RETRY: Duration = Duration::from_millis(15);
 
-fn wide(path: &Path) -> Vec<u16> {
+/// Paths this long fail in the Win32 calls made here unless they are verbatim (`\\?\`);
+/// the standard library uses the same limit, the one for creating a folder.
+const LEGACY_MAX_PATH: usize = 248;
+
+/// `path` as a NUL-terminated string for a Win32 call, in its verbatim form when it is
+/// too long for the plain one.
+pub(super) fn wide(path: &Path) -> Vec<u16> {
+    let units = path.as_os_str().encode_wide().count();
+    let path = if units >= LEGACY_MAX_PATH {
+        verbatim(path)
+    } else {
+        path.to_owned()
+    };
     path.as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+/// The verbatim form of `path`, made absolute and normalized first, since a verbatim
+/// path is passed to the file system as it is.
+pub(super) fn verbatim(path: &Path) -> PathBuf {
+    let Ok(absolute) = std::path::absolute(path) else {
+        return path.to_owned();
+    };
+    let mut plain = absolute.as_os_str().encode_wide();
+    let mut form = OsString::new();
+    match absolute.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => form.push(r"\\?\"),
+            Prefix::UNC(..) => {
+                form.push(r"\\?\UNC");
+                plain.next();
+            }
+            _ => return absolute,
+        },
+        _ => return absolute,
+    }
+    use std::os::windows::ffi::OsStringExt;
+    form.push(OsString::from_wide(&plain.collect::<Vec<_>>()));
+    PathBuf::from(form)
 }
 
 pub fn os_str_bytes(text: &OsStr) -> &[u8] {
@@ -148,10 +186,15 @@ pub(super) fn open_for_attributes(path: &Path, follow: bool) -> std::io::Result<
         .open(path)
 }
 
-/// The 64-bit volume serial number and the 128-bit file id (unique on ReFS too, unlike
-/// the 64-bit file index), folded into two numbers so plan files keep their shape. On
-/// NTFS the upper half of the id is zero, so the second number is the file index.
-fn identity_of_handle(file: &File) -> Option<FileIdentity> {
+/// The 64-bit volume serial number and the 128-bit file id, unique on ReFS too, unlike
+/// the 64-bit file index. Plan files keep two numbers: an id that fits in 64 bits (every
+/// NTFS id) is kept as it is, and a wider one is replaced by 64 bits of its SHA-256,
+/// which unlike folding the halves together does not map related ids to one value.
+///
+/// FileIdInfo is answered by NTFS and ReFS on every supported Windows; the file index
+/// is used only where it is not, such as FAT, whose index changes when a file is moved
+/// to another folder, so a check there refuses a moved file rather than accept another.
+pub(super) fn identity_of_handle(file: &File) -> Option<FileIdentity> {
     // SAFETY: FILE_ID_INFO is plain data and is passed with its own size.
     let information = unsafe {
         let mut information: FILE_ID_INFO = std::mem::zeroed();
@@ -164,12 +207,10 @@ fn identity_of_handle(file: &File) -> Option<FileIdentity> {
         (ok != 0).then_some(information)
     };
     match information {
-        Some(information) => {
-            let id = information.FileId.Identifier;
-            let low = u64::from_le_bytes(id[..8].try_into().ok()?);
-            let high = u64::from_le_bytes(id[8..].try_into().ok()?);
-            Some((information.VolumeSerialNumber, low ^ high))
-        }
+        Some(information) => Some((
+            information.VolumeSerialNumber,
+            fold_file_id(information.FileId.Identifier),
+        )),
         None => handle_information(file).ok().map(|information| {
             (
                 u64::from(information.dwVolumeSerialNumber),
@@ -178,6 +219,16 @@ fn identity_of_handle(file: &File) -> Option<FileIdentity> {
             )
         }),
     }
+}
+
+fn fold_file_id(id: [u8; 16]) -> u64 {
+    use sha2::{Digest, Sha256};
+    let (low, high) = id.split_at(8);
+    if high.iter().all(|&byte| byte == 0) {
+        return u64::from_le_bytes(low.try_into().expect("eight bytes"));
+    }
+    let hash = Sha256::digest(id);
+    u64::from_le_bytes(hash[..8].try_into().expect("eight bytes"))
 }
 
 /// The identity of `path` itself (volume serial number and file index); a symlink or
@@ -350,9 +401,22 @@ pub fn open_nofollow(path: &Path) -> std::io::Result<File> {
     // Cloud placeholders (OneDrive) and deduplicated files are reparse points too; they
     // are opened again through their filter driver, which supplies the content.
     if reparse_tag(&file)?.is_some_and(|tag| !is_link_tag(tag)) {
-        return OpenOptions::new().read(true).open(path);
+        return reopen_same(&file, path);
     }
     Ok(file)
+}
+
+/// Opens `path` again, links followed, and refuses it unless it is still the file
+/// `first` has open: the name may have been pointed elsewhere between the two opens.
+fn reopen_same(first: &File, path: &Path) -> std::io::Result<File> {
+    let again = OpenOptions::new().read(true).open(path)?;
+    match (identity_of_handle(first), identity_of_handle(&again)) {
+        (Some(before), Some(after)) if before == after => Ok(again),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the file changed while it was opened",
+        )),
+    }
 }
 
 pub(super) fn reparse_tag(file: &File) -> std::io::Result<Option<u32>> {
@@ -399,48 +463,118 @@ pub fn check_replaceable(target: &Path) -> Result<(), String> {
 /// Puts `temporary` in place of `target`. An existing target is replaced with
 /// ReplaceFileW, which keeps its DACL, attributes and streams; a missing one is
 /// created by a rename that fails if something appeared there meanwhile.
+///
+/// The replaced file is moved to a backup name rather than deleted, so a replacement
+/// that fails halfway (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 leaves the old file under the
+/// backup name and the new content under its temporary name) can be put right by name.
 pub fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
     if target.symlink_metadata().is_err() {
         return rename_noreplace(temporary, target);
     }
+    let backup = backup_name(target);
     let target_w = wide(target);
     let temporary_w = wide(temporary);
-    // SAFETY: both strings are NUL-terminated and live for the duration of the call.
+    let backup_w = wide(&backup);
+    // SAFETY: the strings are NUL-terminated and live for the duration of the call.
     let replaced = unsafe {
         ReplaceFileW(
             target_w.as_ptr(),
             temporary_w.as_ptr(),
-            std::ptr::null(),
+            backup_w.as_ptr(),
             0,
             std::ptr::null(),
             std::ptr::null(),
         )
     };
     if replaced != 0 {
+        let _ = std::fs::remove_file(&backup);
         return Ok(());
     }
-    let error = std::io::Error::last_os_error();
-    // This error means the replaced file is already gone and the new content is still
-    // under its temporary name, so the rename finishes the job. A scanner may hold the
-    // new file for a moment; if the rename keeps failing, the temporary file is the
-    // only copy and is kept.
-    if error.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT as i32) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match rename_noreplace(temporary, target) {
-                Ok(()) => return Ok(()),
-                Err(error) if Instant::now() >= deadline => {
-                    return Err(std::io::Error::other(ReplacementKept(format!(
-                        "{} was replaced, but its new content is only in {}: {error}",
-                        target.display(),
-                        temporary.display()
-                    ))));
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+    recover_replacement(temporary, target, &backup, std::io::Error::last_os_error())
+}
+
+fn backup_name(target: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!(
+        ".forgebraid.{}.{nanos}.{}.replaced",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    target.with_file_name(name)
+}
+
+/// Decides from what is left on disk after a failed ReplaceFileW, not from its error
+/// code alone: the target is never left missing while a copy of it exists, and the new
+/// content is never removed while it is the only copy.
+fn recover_replacement(
+    temporary: &Path,
+    target: &Path,
+    backup: &Path,
+    error: std::io::Error,
+) -> std::io::Result<()> {
+    let exists = |path: &Path| path.symlink_metadata().is_ok();
+    if exists(target) {
+        if exists(backup) {
+            return Err(kept(format!(
+                "{} was not replaced ({error}); a copy of its earlier content is in {} and \
+                 the new content is in {}",
+                target.display(),
+                backup.display(),
+                temporary.display()
+            )));
+        }
+        return Err(error);
+    }
+    if exists(backup) && rename_retrying(backup, target).is_ok() {
+        return Err(kept(format!(
+            "{} could not be replaced ({error}) and was put back as it was; the new content \
+             is in {}",
+            target.display(),
+            temporary.display()
+        )));
+    }
+    match rename_retrying(temporary, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(backup);
+            Ok(())
+        }
+        Err(rename_error) => {
+            let mut message = format!(
+                "{} is missing after a failed replace ({error}; {rename_error})",
+                target.display()
+            );
+            if exists(temporary) {
+                message += &format!("; the new content is in {}", temporary.display());
             }
+            if exists(backup) {
+                message += &format!("; the earlier content is in {}", backup.display());
+            }
+            Err(kept(message))
         }
     }
-    Err(error)
+}
+
+fn kept(message: String) -> std::io::Error {
+    std::io::Error::other(ReplacementKept(message))
+}
+
+/// A scanner may hold a file that was just written for a moment.
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match rename_noreplace(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() >= deadline || !from.exists() || to.exists() => {
+                return Err(error);
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -454,8 +588,8 @@ impl std::fmt::Display for ReplacementKept {
 
 impl std::error::Error for ReplacementKept {}
 
-/// Whether a failed [`replace_file`] left the only copy of the content in the temporary
-/// file, which then must not be removed.
+/// Whether a failed [`replace_file`] kept the temporary file, which then must not be
+/// removed: it holds the new content, and the message says where.
 pub fn replacement_kept(error: &std::io::Error) -> bool {
     error
         .get_ref()
@@ -524,13 +658,14 @@ impl std::error::Error for FolderInUse {}
 
 /// An exclusive lock on a folder: a lock file inside it, opened without sharing, so no
 /// second handle (and so no second lock, delete or rename) can exist while it is held.
-/// The file is deleted when the handle closes, a crash included.
+/// A lock file this lock created is deleted when the handle closes, a crash included; a
+/// file that was already there under that name is held but kept.
 pub struct DirLock {
     _file: File,
 }
 
 impl DirLock {
-    /// Waits as long as it takes.
+    /// Waits as long as it takes, like `flock` on the other systems.
     pub fn take(dir: &Path) -> std::io::Result<Self> {
         let mut denied_since = None;
         loop {
@@ -571,8 +706,8 @@ impl DirLock {
     }
 }
 
-/// How long access to an existing lock file may be denied before it counts as an
-/// error rather than a lock file still being deleted.
+/// How long opening the lock file may be denied before it counts as an error rather
+/// than a lock file still being deleted.
 const DELETE_PENDING_WAIT: Duration = Duration::from_secs(2);
 
 enum LockAttempt {
@@ -586,31 +721,70 @@ fn open_lock(dir: &Path) -> std::io::Result<LockAttempt> {
         return Err(std::io::Error::other("not a folder"));
     }
     let path = dir.join(LOCK_FILE);
-    let opened = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
-        .share_mode(0)
-        .attributes(FILE_ATTRIBUTE_HIDDEN)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path);
-    match opened {
-        Ok(file) => Ok(LockAttempt::Taken(file)),
-        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-            Ok(LockAttempt::Busy)
-        }
-        // A lock file whose last handle just closed is still being deleted for a moment.
-        Err(error)
-            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-                && path
-                    .symlink_metadata()
-                    .err()
-                    .is_none_or(|missing| missing.kind() != std::io::ErrorKind::NotFound) =>
-        {
-            Ok(LockAttempt::Denied(error))
-        }
-        Err(error) => Err(error),
+    let path_w = wide(&path);
+    // SAFETY: the path is NUL-terminated; the handle is checked and then owned by a File.
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+            0,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_SHARING_VIOLATION) => Ok(LockAttempt::Busy),
+            // A lock file whose last handle just closed is still being deleted for a
+            // moment, and opening it is denied until it is gone.
+            Some(ERROR_ACCESS_DENIED | ERROR_DELETE_PENDING) => Ok(LockAttempt::Denied(error)),
+            _ => Err(error),
+        };
     }
+    // SAFETY: GetLastError right after a successful OPEN_ALWAYS says whether it existed.
+    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    // SAFETY: the handle is valid and owned by nothing else.
+    let file = unsafe { File::from_raw_handle(handle as _) };
+    if existed {
+        let metadata = file.metadata()?;
+        if reparse_tag(&file)?.is_some() || !metadata.is_file() {
+            return Err(std::io::Error::other(format!(
+                "{} is not a lock file ForgeBraid can use; move it away",
+                path.display()
+            )));
+        }
+        // What a lock leaves behind when the system stopped before its file was deleted
+        // is empty and hidden; anything else under that name is someone's file.
+        let leftover =
+            metadata.len() == 0 && metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
+        if !leftover {
+            return Ok(LockAttempt::Taken(file));
+        }
+    }
+    // A file left behind if this fails is empty and hidden, so a later lock deletes it.
+    let _ = delete_on_close(&file);
+    Ok(LockAttempt::Taken(file))
+}
+
+fn delete_on_close(file: &File) -> std::io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the structure is plain data, passed with its own size; the handle has
+    // DELETE access.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Starting a binary that is still open for writing somewhere.
@@ -717,11 +891,12 @@ impl Job {
         Ok(())
     }
 
-    fn terminate(&self) {
+    fn terminate(&self) -> std::io::Result<()> {
         // SAFETY: the job handle is open until drop.
-        unsafe {
-            TerminateJobObject(self.0, 1);
+        if unsafe { TerminateJobObject(self.0, 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        Ok(())
     }
 }
 
@@ -769,15 +944,21 @@ fn resume_process(pid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// How long the output of a finished command may stay open: a pipe is held open only
+/// by a process that kept a copy of it, and every such process was in the killed job.
+const OUTPUT_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// Runs `command` in a job object with no stdin and its output captured. The process
 /// starts suspended and is put in the job before it runs, so everything it starts is
 /// in the job too; the whole job is killed when it finishes or when `timeout` passes.
 /// `None` means it timed out.
+///
+/// If this process dies between starting the command and putting it in the job, the
+/// command stays suspended outside the job: it never runs, and it ends with its session.
 pub fn run_killable(
     mut command: Command,
     timeout: Duration,
 ) -> std::io::Result<Option<std::process::Output>> {
-    use std::io::Read;
     let job = Job::new()?;
     let mut child = command
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
@@ -790,53 +971,130 @@ pub fn run_killable(
         let _ = child.wait();
         return Err(error);
     }
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let out = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stdout.read_to_end(&mut buffer);
-        buffer
-    });
-    let err = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stderr.read_to_end(&mut buffer);
-        buffer
-    });
+    let out = read_in_background(child.stdout.take().expect("stdout is piped"));
+    let err = read_in_background(child.stderr.take().expect("stderr is piped"));
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= deadline {
-            job.terminate();
+            end_job(&job, &mut child)?;
             let _ = child.wait();
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    job.terminate();
+    end_job(&job, &mut child)?;
+    let closed_by = Instant::now() + OUTPUT_CLOSE_WAIT;
+    let collect = |output: std::sync::mpsc::Receiver<Vec<u8>>| {
+        output
+            .recv_timeout(closed_by.saturating_duration_since(Instant::now()))
+            .map_err(|_| std::io::Error::other("the command's output stayed open after it ended"))
+    };
     Ok(Some(std::process::Output {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout: collect(out)?,
+        stderr: collect(err)?,
     }))
 }
 
+/// Kills everything left in the job; if the job cannot be ended, at least the command.
+fn end_job(job: &Job, child: &mut std::process::Child) -> std::io::Result<()> {
+    job.terminate().map_err(|error| {
+        let _ = child.kill();
+        std::io::Error::new(
+            error.kind(),
+            format!("the processes started by the command could not be ended: {error}"),
+        )
+    })
+}
+
+fn read_in_background(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = pipe.read_to_end(&mut buffer);
+        let _ = sender.send(buffer);
+    });
+    receiver
+}
+
 /// Device namespace paths (`\\.\`, `\\?\` other than a drive or a volume, pipe and
-/// mailslot shares) and DOS device names, which open devices rather than files.
+/// mailslot shares), a volume itself (`\\?\Volume{...}` with no file in it), DOS device
+/// names and alternate data streams (`name:stream`), none of which is a plain file.
 pub fn is_pseudo_path(path: &Path) -> bool {
-    path.components().any(|component| match component {
+    let mut volume = false;
+    let mut named = false;
+    let pseudo = path.components().any(|component| match component {
         Component::Prefix(prefix) => match prefix.kind() {
             Prefix::DeviceNS(_) => true,
-            Prefix::Verbatim(name) => !name.to_string_lossy().starts_with("Volume{"),
+            Prefix::Verbatim(name) => {
+                volume = name.to_string_lossy().starts_with("Volume{");
+                !volume
+            }
             Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
                 share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("mailslot")
             }
             _ => false,
         },
-        Component::Normal(name) => is_device_name(name),
+        Component::Normal(name) => {
+            named = true;
+            is_device_name(name) || name.encode_wide().any(|unit| unit == u16::from(b':'))
+        }
         _ => false,
-    })
+    });
+    pseudo || (volume && !named)
+}
+
+/// Links followed while resolving a path before it counts as a loop.
+const MAX_LINK_HOPS: usize = 40;
+
+/// Whether `path`, and the target of every symlink and junction met on the way to it,
+/// is free of the names [`is_pseudo_path`] refuses. Resolving a path with
+/// `std::fs::canonicalize` opens it, and opening a pipe already reaches its server, so
+/// this is checked from the names alone, opening only what is known to be no device.
+pub fn resolves_to_files(path: &Path) -> bool {
+    let Ok(mut rest) = std::path::absolute(path) else {
+        return false;
+    };
+    let mut hops = 0;
+    'resolve: loop {
+        if is_pseudo_path(&rest) {
+            return false;
+        }
+        let components: Vec<Component> = rest.components().collect();
+        let mut current = PathBuf::new();
+        for (index, component) in components.iter().enumerate() {
+            current.push(component);
+            if !matches!(component, Component::Normal(_)) {
+                continue;
+            }
+            let Ok(metadata) = current.symlink_metadata() else {
+                return true;
+            };
+            if !metadata.is_symlink() {
+                continue;
+            }
+            hops += 1;
+            let Ok(target) = std::fs::read_link(&current) else {
+                return false;
+            };
+            if hops > MAX_LINK_HOPS {
+                return false;
+            }
+            let mut next = current.parent().unwrap_or(&current).join(target);
+            next.extend(&components[index + 1..]);
+            match std::path::absolute(&next) {
+                Ok(next) => rest = next,
+                Err(_) => return false,
+            }
+            continue 'resolve;
+        }
+        return true;
+    }
 }
 
 /// Refuses a reparse point or a device and reports the path the handle really refers
@@ -933,14 +1191,46 @@ mod tests {
         assert!(check_replaceable(&c).is_err());
     }
 
+    /// Whether a `ping` started by the job test runs, told apart by its address.
+    fn job_test_ping_runs() -> bool {
+        let (processes, _) = super::super::user_processes().unwrap();
+        processes.iter().any(|process| {
+            let mut args = process.cmdline.split(|&byte| byte == 0);
+            args.next().is_some_and(|program| {
+                String::from_utf8_lossy(program)
+                    .to_lowercase()
+                    .contains("ping")
+            }) && args.any(|arg| arg == b"127.0.0.77")
+        })
+    }
+
     #[test]
     fn a_killed_job_takes_its_children_along() {
         let mut command = Command::new("cmd.exe");
-        command.args(["/c", "ping -n 30 127.0.0.1 >nul"]);
+        command.args(["/c", "ping -n 30 127.0.0.77 >nul"]);
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let watcher = {
+            let running = running.clone();
+            std::thread::spawn(move || {
+                let mut seen = false;
+                while running.load(std::sync::atomic::Ordering::Relaxed) && !seen {
+                    seen = job_test_ping_runs();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                seen
+            })
+        };
         let started = Instant::now();
-        let output = run_killable(command, Duration::from_millis(500)).unwrap();
+        let output = run_killable(command, Duration::from_secs(3)).unwrap();
+        running.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(output.is_none());
         assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(watcher.join().unwrap(), "the descendant ran");
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while job_test_ping_runs() {
+            assert!(Instant::now() < gone_by, "the descendant outlived its job");
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let mut command = Command::new("cmd.exe");
         command.args(["/c", "echo out& echo err 1>&2& exit /b 4"]);
         let output = run_killable(command, Duration::from_secs(20))
@@ -949,6 +1239,162 @@ mod tests {
         assert_eq!(output.status.code(), Some(4));
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "out");
         assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "err");
+    }
+
+    #[test]
+    fn a_failed_replace_is_put_right_from_what_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("notes.md");
+        let temporary = dir.path().join(".forgebraid.new");
+        let backup = backup_name(&target);
+        let failure = || std::io::Error::from_raw_os_error(1177);
+
+        std::fs::write(&temporary, "new").unwrap();
+        std::fs::write(&backup, "old").unwrap();
+        let error = recover_replacement(&temporary, &target, &backup, failure()).unwrap_err();
+        assert!(replacement_kept(&error), "{error}");
+        assert!(error.to_string().contains(".forgebraid.new"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&temporary).unwrap(), "new");
+
+        std::fs::remove_file(&target).unwrap();
+        recover_replacement(&temporary, &target, &backup, failure()).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert!(!temporary.exists() && !backup.exists());
+
+        std::fs::write(&temporary, "newer").unwrap();
+        let error = recover_replacement(&temporary, &target, &backup, failure()).unwrap_err();
+        assert!(!replacement_kept(&error));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+
+        std::fs::remove_file(&target).unwrap();
+        std::fs::remove_file(&temporary).unwrap();
+        let error = recover_replacement(&temporary, &target, &backup, failure()).unwrap_err();
+        assert!(replacement_kept(&error));
+
+        std::fs::write(&target, "kept").unwrap();
+        std::fs::write(&temporary, "new").unwrap();
+        replace_file(&temporary, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_lock_keeps_a_file_it_did_not_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK_FILE);
+        std::fs::write(&lock, "someone's notes").unwrap();
+        let held = DirLock::take(dir.path()).unwrap();
+        assert!(
+            DirLock::try_take(dir.path(), Duration::from_millis(50))
+                .unwrap()
+                .is_none()
+        );
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "someone's notes");
+        std::fs::remove_file(&lock).unwrap();
+
+        std::fs::write(&lock, "").unwrap();
+        let wide = wide(&lock);
+        // SAFETY: the string is NUL-terminated.
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                    wide.as_ptr(),
+                    FILE_ATTRIBUTE_HIDDEN,
+                )
+            },
+            0
+        );
+        drop(DirLock::take(dir.path()).unwrap());
+        assert!(!lock.exists(), "a leftover lock file is cleaned up");
+
+        let elsewhere = dir.path().join("elsewhere.txt");
+        std::fs::write(&elsewhere, "x").unwrap();
+        std::os::windows::fs::symlink_file(&elsewhere, &lock).unwrap();
+        assert!(DirLock::take(dir.path()).is_err());
+        assert!(lock.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "x");
+    }
+
+    #[test]
+    fn long_paths_reach_the_win32_calls_in_verbatim_form() {
+        assert_eq!(
+            verbatim(Path::new(r"C:\a\..\b/c")),
+            Path::new(r"\\?\C:\b\c")
+        );
+        assert_eq!(
+            verbatim(Path::new(r"\\server\share\x")),
+            Path::new(r"\\?\UNC\server\share\x")
+        );
+        assert_eq!(
+            wide(Path::new(r"C:\x")),
+            r"C:\x".encode_utf16().chain([0]).collect::<Vec<_>>()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_owned();
+        while deep.as_os_str().len() < 400 {
+            deep.push("a-folder-name-of-some-length");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let target = deep.join("notes.md");
+        let temporary = deep.join(".forgebraid.new");
+        std::fs::write(&temporary, "first").unwrap();
+        replace_file(&temporary, &target).unwrap();
+        std::fs::write(&temporary, "second").unwrap();
+        replace_file(&temporary, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
+        rename_noreplace(&target, &deep.join("moved.md")).unwrap();
+        let _lock = DirLock::take(&deep).unwrap();
+    }
+
+    #[test]
+    fn wide_file_ids_do_not_fold_onto_each_other() {
+        let id = |low: u64, high: u64| {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&low.to_le_bytes());
+            bytes[8..].copy_from_slice(&high.to_le_bytes());
+            bytes
+        };
+        assert_eq!(fold_file_id(id(42, 0)), 42);
+        assert_ne!(fold_file_id(id(5, 3)), fold_file_id(id(3, 5)));
+        assert_ne!(fold_file_id(id(5, 3)), fold_file_id(id(6, 0)));
+    }
+
+    #[test]
+    fn a_file_swapped_between_two_opens_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AGENTS.md");
+        std::fs::write(&path, "rules").unwrap();
+        let first = File::open(&path).unwrap();
+        assert!(reopen_same(&first, &path).is_ok());
+        std::fs::rename(&path, dir.path().join("moved.md")).unwrap();
+        std::fs::write(&path, "other").unwrap();
+        assert!(reopen_same(&first, &path).is_err());
+    }
+
+    #[test]
+    fn links_to_devices_are_refused_before_anything_opens_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.md");
+        std::fs::write(&real, "x").unwrap();
+        assert!(resolves_to_files(&real));
+        assert!(resolves_to_files(&dir.path().join("missing.md")));
+        let link = dir.path().join("link.md");
+        std::os::windows::fs::symlink_file(&real, &link).unwrap();
+        assert!(resolves_to_files(&link));
+        let device = dir.path().join("device.md");
+        std::os::windows::fs::symlink_file(r"\\localhost\pipe\forgebraid-test", &device).unwrap();
+        assert!(!resolves_to_files(&device));
+        let hop = dir.path().join("hop.md");
+        std::os::windows::fs::symlink_file("device.md", &hop).unwrap();
+        assert!(!resolves_to_files(&hop));
+        let folder = dir.path().join("folder");
+        std::os::windows::fs::symlink_dir(r"\\localhost\pipe", &folder).unwrap();
+        assert!(!resolves_to_files(&folder.join("x.md")));
+        let looping = dir.path().join("loop.md");
+        std::os::windows::fs::symlink_file(&looping, &looping).unwrap();
+        assert!(!resolves_to_files(&looping));
     }
 
     #[test]
@@ -963,6 +1409,10 @@ mod tests {
             r"\\host\mailslot\x",
             r"C:\dir\COM0",
             r"C:\dir\lpt1.txt",
+            r"C:\dir\notes.md:hidden",
+            r"C:\dir\credentials.json:notes.md",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
         ] {
             assert!(is_pseudo_path(Path::new(device)), "{device}");
         }

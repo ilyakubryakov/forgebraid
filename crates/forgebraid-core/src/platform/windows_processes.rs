@@ -9,8 +9,11 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileProcessIdsUsingFileInformation, NtQueryInformationFile,
+    FILE_FULL_DIR_INFORMATION, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileFullDirectoryInformation, FileProcessIdsUsingFileInformation,
+    NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile,
 };
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
@@ -18,15 +21,18 @@ use windows_sys::Wdk::System::Threading::{
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_DEVICE_REQUEST,
-    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, WAIT_TIMEOUT,
+    NTSTATUS, OBJ_CASE_INSENSITIVE, STATUS_BUFFER_OVERFLOW, STATUS_DELETE_PENDING,
+    STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS,
+    STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES, STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     EqualSid, GetLengthSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetLongPathNameW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetLongPathNameW, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -43,7 +49,7 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 
-use super::{Process, Support};
+use super::{FileIdentity, Process, Support};
 
 const WTS_ANY_SESSION: u32 = 0xFFFF_FFFE;
 /// Arguments kept from a command line: enough to recognise an agent and its session,
@@ -491,12 +497,15 @@ fn owners(user: &Sid) -> Option<HashMap<u32, Option<bool>>> {
 enum Owner {
     User,
     Other,
+    Gone,
     Unknown,
 }
 
 fn owner_by_token(pid: u32, user: &Sid) -> Owner {
-    let Ok(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
-        return Owner::Unknown;
+    let process = match open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+        Ok(process) => process,
+        Err(error) if is_gone(error) => return Owner::Gone,
+        Err(_) => return Owner::Unknown,
     };
     match token_user(process.0) {
         Some(sid) if user.equals(sid.as_psid()) => Owner::User,
@@ -533,7 +542,7 @@ fn user_processes_opened(access: u32) -> Option<UserProcesses> {
             _ => match owner_by_token(entry.pid, &user) {
                 Owner::User => Some(true),
                 Owner::Other => Some(false),
-                Owner::Unknown => None,
+                Owner::Gone | Owner::Unknown => None,
             },
         };
         if mine == Some(false) {
@@ -585,8 +594,7 @@ fn simplify(path: PathBuf) -> PathBuf {
 /// The long form of a path that may hold 8.3 short names (`C:\\PROGRA~1`), as a working
 /// folder can; the path itself when it cannot be read.
 fn long_path(path: PathBuf) -> PathBuf {
-    use std::os::windows::ffi::OsStrExt;
-    let short: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let short = super::windows::wide(&path);
     let mut buffer = vec![0u16; 512];
     for _ in 0..3 {
         // SAFETY: the input is NUL-terminated and the buffer holds the length passed.
@@ -597,7 +605,7 @@ fn long_path(path: PathBuf) -> PathBuf {
             return path;
         }
         if length < buffer.len() {
-            return from_wide(&buffer[..length]);
+            return simplify(from_wide(&buffer[..length]));
         }
         buffer.resize(length + 1, 0);
     }
@@ -607,22 +615,36 @@ fn long_path(path: PathBuf) -> PathBuf {
 /// Entries looked at before the open-file check gives up on a folder as too large.
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_PIDS_PER_FILE: usize = 1 << 16;
+/// How long the open-file check may walk one folder. A single file system call that
+/// stalls (a network share, a scanner) cannot be cut short; the walk stops after it.
+const WALK_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// What the open-file check could see.
+/// What the open-file check could see: every process that holds something in the
+/// folder open, whoever it belongs to.
 #[derive(Default)]
 struct OpenFiles {
     holders: HashMap<u32, PathBuf>,
     unreadable: bool,
     unsupported: bool,
     too_many: bool,
+    too_slow: bool,
+}
+
+/// Why the file system gave no list of the processes using a file.
+#[derive(Debug, PartialEq, Eq)]
+enum Unanswered {
+    /// This file system cannot tell, for any of its files.
+    Unsupported,
+    /// The query failed or its answer did not add up.
+    Failed,
 }
 
 /// The processes holding a handle to `file`, inherited and duplicated handles included.
-/// The error is the status of a file system that cannot tell.
-fn processes_using(file: &std::fs::File) -> Result<Vec<u32>, NTSTATUS> {
+fn processes_using(file: &std::fs::File) -> Result<Vec<u32>, Unanswered> {
     let mut buffer: Vec<usize> = vec![0; 64];
     loop {
         let mut status_block = IO_STATUS_BLOCK::default();
+        let capacity = buffer.len() * std::mem::size_of::<usize>();
         // SAFETY: the buffer is writable for the length passed; the answer starts with
         // the count, padded to a pointer-sized word, followed by the process ids.
         let status = unsafe {
@@ -630,7 +652,7 @@ fn processes_using(file: &std::fs::File) -> Result<Vec<u32>, NTSTATUS> {
                 file.as_raw_handle(),
                 &mut status_block,
                 buffer.as_mut_ptr().cast(),
-                (buffer.len() * std::mem::size_of::<usize>()) as u32,
+                capacity as u32,
                 FileProcessIdsUsingFileInformation,
             )
         };
@@ -640,49 +662,202 @@ fn processes_using(file: &std::fs::File) -> Result<Vec<u32>, NTSTATUS> {
             buffer.resize(buffer.len() * 4, 0);
             continue;
         }
-        if !nt_success(status) {
-            return Err(status);
+        if [
+            STATUS_INVALID_PARAMETER,
+            STATUS_NOT_IMPLEMENTED,
+            STATUS_NOT_SUPPORTED,
+            STATUS_INVALID_DEVICE_REQUEST,
+            STATUS_INVALID_INFO_CLASS,
+        ]
+        .contains(&status)
+        {
+            return Err(Unanswered::Unsupported);
         }
-        let count = (buffer[0] as u32 as usize).min(buffer.len() - 1);
-        return Ok(buffer[1..=count].iter().map(|&pid| pid as u32).collect());
+        if !nt_success(status) {
+            return Err(Unanswered::Failed);
+        }
+        return pids_in_reply(&buffer, status_block.Information);
     }
 }
 
-/// Records the processes of `wanted` that hold `path` open.
-fn check_open(path: &Path, wanted: &HashMap<u32, String>, found: &mut OpenFiles) {
-    let opened = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path);
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(_) => {
-            found.unreadable = true;
-            return;
-        }
-    };
-    match processes_using(&file) {
+/// The process ids in a reply of `written` bytes, refused unless the count and every
+/// id it announces were written.
+fn pids_in_reply(buffer: &[usize], written: usize) -> Result<Vec<u32>, Unanswered> {
+    let word = std::mem::size_of::<usize>();
+    if written < word || written > std::mem::size_of_val(buffer) {
+        return Err(Unanswered::Failed);
+    }
+    let count = buffer[0] as u32 as usize;
+    if count > buffer.len() - 1 || word * (1 + count) > written {
+        return Err(Unanswered::Failed);
+    }
+    Ok(buffer[1..=count].iter().map(|&pid| pid as u32).collect())
+}
+
+fn record(file: &std::fs::File, path: &Path, found: &mut OpenFiles) {
+    match processes_using(file) {
         Ok(pids) => {
-            for pid in pids.into_iter().filter(|pid| wanted.contains_key(pid)) {
+            for pid in pids {
                 found.holders.entry(pid).or_insert_with(|| path.to_owned());
             }
         }
-        Err(status)
-            if status == STATUS_INVALID_PARAMETER
-                || status == STATUS_NOT_IMPLEMENTED
-                || status == STATUS_INVALID_DEVICE_REQUEST
-                || status == STATUS_INVALID_INFO_CLASS =>
-        {
-            found.unsupported = true;
-        }
-        Err(_) => found.unreadable = true,
+        Err(Unanswered::Unsupported) => found.unsupported = true,
+        Err(Unanswered::Failed) => found.unreadable = true,
     }
 }
 
-/// Every file and folder under `dir`, links not followed, that a process of `wanted`
-/// holds open.
+/// Opens the entry `name` of the open folder `parent` itself, a link not followed, only
+/// to read its attributes. Opening by name inside a handle keeps the walk in the folder
+/// it listed, even if a folder on its path is swapped for a junction meanwhile.
+fn open_entry(parent: &std::fs::File, name: &[u16]) -> Result<std::fs::File, NTSTATUS> {
+    use std::os::windows::io::FromRawHandle;
+    let bytes = u16::try_from(name.len() * 2).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut handle = std::ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: every pointer refers to a live local for the duration of the call; the
+    // handle is owned by a File once the call succeeds.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            std::ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if !nt_success(status) {
+        return Err(status);
+    }
+    // SAFETY: the call returned a handle that nothing else owns.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// A name that is gone by the time it is opened is no longer in the folder.
+fn vanished(status: NTSTATUS) -> bool {
+    status == STATUS_OBJECT_NAME_NOT_FOUND
+        || status == STATUS_OBJECT_PATH_NOT_FOUND
+        || status == STATUS_DELETE_PENDING
+}
+
+struct Listed {
+    name: Vec<u16>,
+    attributes: u32,
+}
+
+/// The entries of the open folder `dir`, `.` and `..` left out.
+fn list(dir: &std::fs::File) -> Result<Vec<Listed>, NTSTATUS> {
+    let mut buffer: Vec<u64> = vec![0; 8192];
+    let mut entries = Vec::new();
+    let mut restart = true;
+    let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName);
+    loop {
+        let mut status_block = IO_STATUS_BLOCK::default();
+        let capacity = buffer.len() * 8;
+        // SAFETY: the buffer is writable for the length passed; the handle was opened
+        // for synchronous I/O, so the call has finished when it returns.
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                dir.as_raw_handle(),
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null(),
+                &mut status_block,
+                buffer.as_mut_ptr().cast(),
+                capacity as u32,
+                FileFullDirectoryInformation,
+                false,
+                std::ptr::null(),
+                restart,
+            )
+        };
+        restart = false;
+        if status == STATUS_NO_MORE_FILES {
+            return Ok(entries);
+        }
+        if !nt_success(status) {
+            return Err(status);
+        }
+        let written = status_block.Information.min(capacity);
+        let bytes = buffer.as_ptr().cast::<u8>();
+        let mut offset = 0;
+        loop {
+            if offset + name_offset > written {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            // SAFETY: the header lies inside the written part of the buffer.
+            let entry = unsafe {
+                std::ptr::read_unaligned(bytes.add(offset).cast::<FILE_FULL_DIR_INFORMATION>())
+            };
+            let length = entry.FileNameLength as usize;
+            if offset + name_offset + length > written || !length.is_multiple_of(2) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            // SAFETY: the name lies inside the written part of the buffer, as just checked.
+            let name: Vec<u16> =
+                unsafe { std::slice::from_raw_parts(bytes.add(offset + name_offset), length) }
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_le_bytes(*pair))
+                    .collect();
+            let dot = u16::from(b'.');
+            if name != [dot] && name != [dot, dot] {
+                entries.push(Listed {
+                    name,
+                    attributes: entry.FileAttributes,
+                });
+            }
+            if entry.NextEntryOffset == 0 {
+                break;
+            }
+            offset += entry.NextEntryOffset as usize;
+        }
+    }
+}
+
+/// Opens a folder met during the walk for listing, by its path, and refuses it unless
+/// it is not a link and is still the folder seen inside its parent (`identity`). The
+/// folder walked itself (no identity) is opened through links, as the user named it.
+fn open_listed(path: &Path, identity: Option<FileIdentity>) -> Option<std::fs::File> {
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if identity.is_some() {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    let dir = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(flags)
+        .open(path)
+        .ok()?;
+    if let Some(identity) = identity {
+        let link = super::windows::reparse_tag(&dir).ok()?.is_some();
+        if link || super::windows::identity_of_handle(&dir) != Some(identity) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Every file and folder under `dir`, links not followed, that some process holds open.
 ///
 /// The system handle table would list every handle at once, but reading a handle's
 /// path means duplicating it into this process, and a duplicate keeps the file object
@@ -690,44 +865,120 @@ fn check_open(path: &Path, wanted: &HashMap<u32, String>, found: &mut OpenFiles)
 /// (git renaming `config.lock` over `config`) fails while the copy lives. Asking the
 /// file system which processes use each file opens only files inside the folder, with
 /// attribute access that takes part in no sharing check, and never touches another
-/// program's handles.
-fn open_files_inside(dir: &Path, wanted: &HashMap<u32, String>) -> OpenFiles {
+/// program's handles. Each such open lasts one query; a program that replaces that very
+/// file in that instant by a rename refusing an open target gets an error, which Git
+/// for Windows retries.
+fn open_files_inside(dir: &Path, budget: std::time::Duration) -> OpenFiles {
     let mut found = OpenFiles::default();
-    check_open(dir, wanted, &mut found);
-    let mut stack = vec![dir.to_owned()];
+    let deadline = std::time::Instant::now() + budget;
+    let mut pending = vec![(dir.to_owned(), None)];
     let mut seen = 0;
-    while let Some(current) = stack.pop() {
-        if found.unsupported {
-            break;
+    while let Some((path, identity)) = pending.pop() {
+        let Some(folder) = open_listed(&path, identity) else {
+            found.unreadable |= path.symlink_metadata().is_ok();
+            continue;
+        };
+        if identity.is_none() {
+            record(&folder, &path, &mut found);
         }
-        let entries = match std::fs::read_dir(&current) {
+        let entries = match list(&folder) {
             Ok(entries) => entries,
-            Err(error) => {
-                found.unreadable |= error.kind() != std::io::ErrorKind::NotFound;
+            Err(status) => {
+                found.unreadable |= !vanished(status);
                 continue;
             }
         };
         for entry in entries {
-            let Ok(entry) = entry else {
-                found.unreadable = true;
-                continue;
-            };
+            if found.unsupported {
+                return found;
+            }
             seen += 1;
             if seen > MAX_ENTRIES {
                 found.too_many = true;
                 return found;
             }
-            let path = entry.path();
-            check_open(&path, wanted, &mut found);
-            if entry
-                .file_type()
-                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
-            {
-                stack.push(path);
+            if std::time::Instant::now() >= deadline {
+                found.too_slow = true;
+                return found;
+            }
+            let child = path.join(OsString::from_wide(&entry.name));
+            let opened = match open_entry(&folder, &entry.name) {
+                Ok(opened) => opened,
+                Err(status) => {
+                    found.unreadable |= !vanished(status);
+                    continue;
+                }
+            };
+            record(&opened, &child, &mut found);
+            let listed_as_folder = entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                && entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+            let still_a_folder = opened.metadata().is_ok_and(|metadata| metadata.is_dir())
+                && super::windows::reparse_tag(&opened).is_ok_and(|tag| tag.is_none());
+            if listed_as_folder && still_a_folder {
+                match super::windows::identity_of_handle(&opened) {
+                    Some(identity) => pending.push((child, Some(identity))),
+                    None => found.unreadable = true,
+                }
             }
         }
     }
     found
+}
+
+/// Turns the holders found by the walk into processes. The process list was read
+/// before the walk, so a holder missing from it started meanwhile or could not be
+/// placed then: it is looked up again, and one whose owner cannot be told makes the
+/// check partial rather than being left out. `true` when such a holder was met.
+fn attribute_holders(
+    holders: HashMap<u32, PathBuf>,
+    candidates: &mut HashMap<u32, String>,
+    found: &mut Vec<Process>,
+) -> bool {
+    let own = std::process::id();
+    let mut late = Vec::new();
+    for (pid, path) in holders {
+        if pid == own || pid == 0 || pid == 4 || found.iter().any(|process| process.pid == pid) {
+            continue;
+        }
+        match candidates.remove(&pid) {
+            Some(command) => found.push(Process {
+                pid,
+                command,
+                cwd: path,
+            }),
+            None => late.push((pid, path)),
+        }
+    }
+    if late.is_empty() {
+        return false;
+    }
+    let Some(user) = current_user() else {
+        return true;
+    };
+    let owners = owners(&user);
+    let names: HashMap<u32, String> = snapshot()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| (entry.pid, entry.exe))
+        .collect();
+    let mut unknown = false;
+    for (pid, path) in late {
+        let owner = match owners.as_ref().and_then(|owners| owners.get(&pid)) {
+            Some(&Some(true)) => Owner::User,
+            Some(&Some(false)) => Owner::Other,
+            _ => owner_by_token(pid, &user),
+        };
+        match owner {
+            Owner::User => found.push(Process {
+                pid,
+                command: names.get(&pid).cloned().unwrap_or_default(),
+                cwd: path,
+            }),
+            Owner::Other | Owner::Gone => {}
+            Owner::Unknown => unknown = true,
+        }
+    }
+    unknown
 }
 
 /// Processes of the current user, other than this one, whose working folder, program
@@ -767,26 +1018,24 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
             }
         }
     }
-    let open = open_files_inside(dir, &candidates);
-    for (pid, path) in open.holders {
-        found.push(Process {
-            pid,
-            command: candidates.remove(&pid).unwrap_or_default(),
-            cwd: path,
-        });
-    }
+    let open = open_files_inside(dir, WALK_BUDGET);
+    let unknown_holder = attribute_holders(open.holders, &mut candidates, &mut found);
     found.sort_by_key(|process| process.pid);
     let support = if skipped {
         Support::Partial(
             "some of this user's processes run elevated or are protected and could not be \
-             inspected; running ForgeBraid as administrator checks them too",
+             inspected",
         )
+    } else if unknown_holder {
+        Support::Partial("a program that could not be identified holds a file in this folder open")
     } else if open.unsupported {
         Support::Partial(
             "the file system of this folder cannot tell which programs hold its files open",
         )
     } else if open.too_many {
         Support::Partial("the folder holds too many files to check every open one")
+    } else if open.too_slow {
+        Support::Partial("checking the folder for open files took too long")
     } else if unread_folder || open.unreadable {
         Support::Partial(
             "the working folder of some processes or some files of the folder could not be read",
@@ -980,6 +1229,83 @@ mod tests {
             !matches!(support, Support::Unsupported(_)),
             "{support:?} {found:?}"
         );
+    }
+
+    #[test]
+    fn a_reply_is_used_only_as_far_as_it_was_written() {
+        let word = std::mem::size_of::<usize>();
+        let buffer = [2, 40, 41, 0];
+        assert_eq!(pids_in_reply(&buffer, 3 * word), Ok(vec![40, 41]));
+        assert_eq!(pids_in_reply(&buffer, 2 * word), Err(Unanswered::Failed));
+        assert_eq!(pids_in_reply(&buffer, 0), Err(Unanswered::Failed));
+        assert_eq!(pids_in_reply(&buffer, 5 * word), Err(Unanswered::Failed));
+        assert_eq!(pids_in_reply(&[9, 1, 2], 3 * word), Err(Unanswered::Failed));
+        assert_eq!(pids_in_reply(&[0, 0], word), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_holder_missing_from_the_process_list_is_still_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("deeper")).unwrap();
+        let held = std::fs::File::create(dir.path().join("deeper").join("held.txt")).unwrap();
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .current_dir(elsewhere.path())
+            .stdout(held)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let open = open_files_inside(dir.path(), WALK_BUDGET);
+        let mut found = Vec::new();
+        let unknown = attribute_holders(open.holders, &mut HashMap::new(), &mut found);
+        let _ = child.kill();
+        let _ = child.wait();
+        let process = found
+            .iter()
+            .find(|process| process.pid == child.id())
+            .expect("the late holder is listed");
+        assert!(process.command.to_lowercase().contains("ping"), "{found:?}");
+        assert!(process.cwd.ends_with("held.txt"), "{found:?}");
+        assert!(!unknown);
+    }
+
+    #[test]
+    fn a_walk_out_of_time_is_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        let open = open_files_inside(dir.path(), Duration::ZERO);
+        assert!(open.too_slow);
+        let open = open_files_inside(dir.path(), WALK_BUDGET);
+        assert!(!open.too_slow && !open.unreadable && !open.unsupported);
+    }
+
+    #[test]
+    fn the_walk_stays_out_of_junctions_even_when_swapped_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let held = std::fs::File::create(elsewhere.path().join("held.txt")).unwrap();
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .current_dir(elsewhere.path())
+            .stdout(held)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let vendor = dir.path().join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        let seen = super::super::windows::identity_of_handle(
+            &super::super::windows::open_for_attributes(&vendor, false).unwrap(),
+        );
+        assert!(open_listed(&vendor, seen).is_some());
+        std::fs::remove_dir(&vendor).unwrap();
+        super::super::point_junction(&vendor, elsewhere.path()).unwrap();
+        assert!(open_listed(&vendor, seen).is_none());
+        let open = open_files_inside(dir.path(), WALK_BUDGET);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!open.holders.contains_key(&child.id()));
+        assert!(!open.holders.values().any(|path| path.ends_with("held.txt")));
     }
 
     #[test]
