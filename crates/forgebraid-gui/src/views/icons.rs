@@ -1,5 +1,9 @@
+use iced::advanced::graphics::core::svg as core_svg;
+use iced::advanced::{Layout, Widget, layout, renderer, svg::Renderer as _, widget};
 use iced::widget::{Svg, svg};
-use iced::{Color, Theme};
+use iced::{Color, Element, Length, Rectangle, Renderer, Size, Theme, mouse};
+
+use crate::app::Message;
 
 macro_rules! embedded_icons {
     ($($name:ident => $file:literal),+ $(,)?) => {
@@ -10,7 +14,17 @@ macro_rules! embedded_icons {
 
         impl Icon {
             pub(super) fn draw(self, size: u32, color: impl Fn(&Theme) -> Color + 'static) -> Svg<'static> {
-                let handle = match self {
+                svg(self.handle()).width(size).height(size).style(move |theme, _| svg::Style {
+                    color: Some(color(theme)),
+                })
+            }
+
+            pub(super) fn inherited(self, size: u32) -> Element<'static, Message> {
+                Element::new(InheritedIcon { handle: self.handle(), size: size as f32 })
+            }
+
+            fn handle(self) -> svg::Handle {
+                match self {
                     $(Self::$name => {
                         static HANDLE: std::sync::LazyLock<svg::Handle> =
                             std::sync::LazyLock::new(|| svg::Handle::from_memory(
@@ -18,10 +32,7 @@ macro_rules! embedded_icons {
                             ));
                         HANDLE.clone()
                     }),+
-                };
-                svg(handle).width(size).height(size).style(move |theme, _| svg::Style {
-                    color: Some(color(theme)),
-                })
+                }
             }
         }
     };
@@ -81,4 +92,46 @@ embedded_icons! {
     Pending => "loader-circle",
     Confirm => "check",
     Plan => "list-checks",
+}
+
+struct InheritedIcon {
+    handle: svg::Handle,
+    size: f32,
+}
+
+impl Widget<Message, Theme, Renderer> for InheritedIcon {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+
+    fn layout(
+        &mut self,
+        _: &mut widget::Tree,
+        _: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, self.size, self.size)
+    }
+
+    fn draw(
+        &self,
+        _: &widget::Tree,
+        renderer: &mut Renderer,
+        _: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        renderer.draw_svg(
+            core_svg::Svg {
+                handle: self.handle.clone(),
+                color: Some(style.text_color),
+                rotation: iced::Radians(0.0),
+                opacity: 1.0,
+            },
+            layout.bounds(),
+            *viewport,
+        );
+    }
 }

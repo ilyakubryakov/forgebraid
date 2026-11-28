@@ -239,7 +239,7 @@ impl Diff {
                 .or_else(|| old_path.filter(|path| *path != "/dev/null"))
                 .map(diff_path);
             file.name = renamed
-                .map(str::to_owned)
+                .map(display_git_path)
                 .or(path)
                 .unwrap_or_else(|| diff_header_path(header));
         }
@@ -255,41 +255,105 @@ pub fn is_diff_file_header(line: &str) -> bool {
 
 fn diff_header_path(line: &str) -> String {
     if let Some(paths) = line.strip_prefix(DIFF_HEADERS[0]) {
-        // Binary and mode-only diffs can omit ---/+++. Both header paths then name
-        // the same file, even when that name contains spaces or another " b/".
-        let same_path = paths.match_indices(' ').find_map(|(i, _)| {
-            let old = &paths[..i];
-            let new = &paths[i + 1..];
-            (has_diff_prefix(old, "a/")
-                && has_diff_prefix(new, "b/")
-                && diff_path(old) == diff_path(new))
-            .then(|| diff_path(new))
-        });
-        return same_path.unwrap_or_else(|| paths.to_owned());
+        return git_header_paths(paths, " ")
+            .map(|(_, new)| diff_path(new))
+            .unwrap_or_else(|| paths.to_owned());
     }
-    line.strip_prefix(DIFF_HEADERS[1])
-        .or_else(|| line.strip_prefix(DIFF_HEADERS[2]))
-        .unwrap_or(line)
-        .to_owned()
+    display_git_path(
+        line.strip_prefix(DIFF_HEADERS[1])
+            .or_else(|| line.strip_prefix(DIFF_HEADERS[2]))
+            .unwrap_or(line),
+    )
 }
 
-fn has_diff_prefix(path: &str, prefix: &str) -> bool {
-    path.strip_prefix('"').unwrap_or(path).starts_with(prefix)
+fn git_header_paths<'a>(paths: &'a str, separator: &str) -> Option<(&'a str, &'a str)> {
+    if paths.starts_with('"') {
+        let mut escaped = false;
+        let end = paths.char_indices().skip(1).find_map(|(index, ch)| {
+            if std::mem::take(&mut escaped) {
+                return None;
+            }
+            escaped = ch == '\\';
+            (ch == '"').then_some(index + 1)
+        })?;
+        return paths[end..]
+            .strip_prefix(separator)
+            .map(|new| (&paths[..end], new));
+    }
+    let mut pairs = paths.match_indices(separator).filter_map(|(index, _)| {
+        let new = &paths[index + separator.len()..];
+        (new.starts_with("b/") || new.starts_with('"') || &paths[..index] == new)
+            .then_some((&paths[..index], new))
+    });
+    let (first_old, first_new) = pairs.next()?;
+    std::iter::once((first_old, first_new))
+        .chain(pairs)
+        .find(|(old, new)| new.starts_with('"') || old.strip_prefix("a/") == new.strip_prefix("b/"))
+        .or(Some((first_old, first_new)))
+}
+
+fn display_git_path(path: &str) -> String {
+    let decoded = forgebraid_core::git::unquote_path(path);
+    if !decoded.chars().any(char::is_control) {
+        return decoded;
+    }
+    let mut text = String::with_capacity(decoded.len());
+    for ch in decoded.chars() {
+        if ch.is_control() {
+            text.extend(ch.escape_default());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
 }
 
 fn diff_path(path: &str) -> String {
-    let value = path.strip_prefix('"').unwrap_or(path);
-    let Some(name) = value
-        .strip_prefix("a/")
-        .or_else(|| value.strip_prefix("b/"))
-    else {
-        return path.to_owned();
-    };
-    if path.starts_with('"') {
-        format!("\"{name}")
-    } else {
-        name.to_owned()
+    let path = display_git_path(path);
+    path.strip_prefix("a/")
+        .or_else(|| path.strip_prefix("b/"))
+        .map(str::to_owned)
+        .unwrap_or(path)
+}
+
+pub fn display_diff_header(line: &str) -> Option<String> {
+    if let Some(paths) = line.strip_prefix(DIFF_HEADERS[0]) {
+        let (old, new) = git_header_paths(paths, " ")?;
+        return Some(format!(
+            "diff --git {} {}",
+            display_git_path(old),
+            display_git_path(new)
+        ));
     }
+    if let Some(paths) = line
+        .strip_prefix("Binary files ")
+        .and_then(|line| line.strip_suffix(" differ"))
+        && let Some((old, new)) = git_header_paths(paths, " and ")
+    {
+        return Some(format!(
+            "Binary files {} and {} differ",
+            display_git_path(old),
+            display_git_path(new)
+        ));
+    }
+    [
+        "diff --cc ",
+        "diff --combined ",
+        "--- ",
+        "+++ ",
+        "rename from ",
+        "rename to ",
+        "copy from ",
+        "copy to ",
+    ]
+    .into_iter()
+    .find_map(|prefix| {
+        let path = line.strip_prefix(prefix)?;
+        Some(format!(
+            "{prefix}{}",
+            display_git_path(path.trim_end_matches('\t'))
+        ))
+    })
 }
 
 #[derive(Default)]
@@ -308,6 +372,7 @@ pub struct ProjectActivity {
     pub references: Option<Result<Arc<Report>, String>>,
     pub open_error: Option<OpenError>,
     pub opening: bool,
+    pub opening_agent: bool,
     pub pending_open: Option<(u64, OpenRequest, Instant)>,
     pub hub: HubActivity,
 }
@@ -659,13 +724,44 @@ mod tests {
                 "merge conflict.txt",
                 "a/another conflict.txt",
                 "image b/preview.bin",
-                "\"with\\t tab.bin\""
+                "with\\t tab.bin"
             ]
         );
         assert!(diff.text[diff.files[0].range.clone()].ends_with("+new\n"));
         assert!(diff.text[diff.files[1].range.clone()].ends_with("rename to new\n"));
         assert!(diff.text[diff.files[2].range.clone()].ends_with("++merged\n"));
         assert!(diff.text[diff.files[3].range.clone()].ends_with("++other\n"));
+    }
+
+    #[test]
+    fn quoted_diff_paths_are_decoded_in_index_and_patch_headers() {
+        let old = r#""a/\321\202\320\265\321\201\321\202.txt""#;
+        let new = r#""b/\321\204\320\260\320\271\320\273.txt""#;
+        let from = old.replace("a/", "");
+        let to = new.replace("b/", "");
+        let patch = format!(
+            "diff --git {old} {new}\nrename from {from}\nrename to {to}\n--- {old}\n+++ {new}\n@@ -1 +1 @@\n-x\n+y\ndiff --cc {to}\n"
+        );
+        let diff = Diff::new(patch.clone());
+        assert_eq!(diff.text, patch);
+        assert_eq!(diff.files[0].name, "файл.txt");
+        assert_eq!(diff.files[1].name, "файл.txt");
+        let headers: Vec<_> = diff.text.lines().filter_map(display_diff_header).collect();
+        assert_eq!(
+            headers,
+            [
+                "diff --git a/тест.txt b/файл.txt",
+                "rename from тест.txt",
+                "rename to файл.txt",
+                "--- a/тест.txt",
+                "+++ b/файл.txt",
+                "diff --cc файл.txt",
+            ]
+        );
+        assert_eq!(
+            display_diff_header(&format!("Binary files {old} and {new} differ")).as_deref(),
+            Some("Binary files a/тест.txt and b/файл.txt differ")
+        );
     }
 
     #[test]

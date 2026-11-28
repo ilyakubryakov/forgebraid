@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use forgebraid_core::git::GitState;
@@ -9,8 +10,8 @@ use iced::{Element, Fill, Font};
 
 use crate::app::{DIFF_SCROLL, Message, ProjectMessage};
 use crate::project_actions::{
-    Confirmation, ConfirmationAction, Diff, GitAction, ProjectActivity, is_diff_file_header,
-    stage_file, unstage_file,
+    Confirmation, ConfirmationAction, Diff, GitAction, ProjectActivity, display_diff_header,
+    is_diff_file_header, stage_file, unstage_file,
 };
 
 use super::action_button;
@@ -188,16 +189,16 @@ fn diff_view<'a>(
     .into()
 }
 
-pub(super) fn diff_content(diff: &str, height: u32) -> Element<'_, Message> {
-    #[derive(PartialEq, Eq, Clone, Copy)]
-    enum Line {
-        Added,
-        Removed,
-        Hunk,
-        Context,
-    }
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Line {
+    Added,
+    Removed,
+    Hunk,
+    Context,
+}
 
-    let mut runs = Vec::<(Line, &str)>::new();
+fn diff_runs(diff: &str) -> Vec<(Line, Cow<'_, str>)> {
+    let mut runs = Vec::new();
     let mut hunk_columns = 0;
     let mut start = 0;
     let mut end = 0;
@@ -224,18 +225,41 @@ pub(super) fn diff_content(diff: &str, height: u32) -> Element<'_, Message> {
         } else {
             Line::Context
         };
-        if tone != current && start < end {
-            runs.push((current, &diff[start..end]));
+        let display_header = (hunk_columns == 0)
+            .then(|| display_diff_header(line.strip_suffix('\n').unwrap_or(line)))
+            .flatten();
+        if (tone != current || display_header.is_some()) && start < end {
+            runs.push((current, Cow::Borrowed(&diff[start..end])));
             start = end;
         }
         current = tone;
         end += line.len();
+        if let Some(mut header) = display_header {
+            if line.ends_with('\n') {
+                header.push('\n');
+            }
+            runs.push((tone, Cow::Owned(header)));
+            start = end;
+        }
     }
     if start < end {
-        runs.push((current, &diff[start..end]));
+        runs.push((current, Cow::Borrowed(&diff[start..end])));
     }
+    runs
+}
+
+pub(super) fn diff_content(diff: &str, height: u32) -> Element<'_, Message> {
+    let runs = diff_runs(diff);
     let body = column(runs.into_iter().map(|(line, content)| {
-        let content = content.strip_suffix('\n').unwrap_or(content);
+        let content = match content {
+            Cow::Borrowed(text) => Cow::Borrowed(text.strip_suffix('\n').unwrap_or(text)),
+            Cow::Owned(mut text) => {
+                if text.ends_with('\n') {
+                    text.pop();
+                }
+                Cow::Owned(text)
+            }
+        };
         container(
             text(content)
                 .font(Font::MONOSPACE)
@@ -294,6 +318,12 @@ fn changed_files<'a>(
             row![
                 mono(format!("{}{}", file.staged, file.unstaged)).width(28),
                 inline_path(name, tooltip::Position::Bottom),
+                action_button(
+                    path,
+                    Icon::Editor,
+                    "Edit",
+                    enabled.then(|| ProjectMessage::EditFile(path.join(&file.raw_path))),
+                ),
                 file_button(Icon::Stage, "Stage", stage_file(file)),
                 file_button(Icon::Unstage, "Unstage", unstage_file(file)),
             ]
@@ -444,4 +474,43 @@ fn confirmation_view<'a>(
     ]
     .spacing(8)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combined_hunks_read_both_prefix_columns() {
+        let diff = concat!(
+            "diff --cc conflict.txt\n",
+            "@@@ -1,4 -1,4 +1,4 @@@\n",
+            "--old\n",
+            " +from one parent\n",
+            "- absent from one parent\n",
+            "  context + with - markers\n",
+            "diff --git a/next b/next\n",
+            "--- a/next\n",
+            "+++ b/next\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        let runs: Vec<_> = diff_runs(diff)
+            .into_iter()
+            .filter(|(line, _)| *line != Line::Context)
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (Line::Hunk, "@@@ -1,4 -1,4 +1,4 @@@\n".into()),
+                (Line::Removed, "--old\n".into()),
+                (Line::Added, " +from one parent\n".into()),
+                (Line::Removed, "- absent from one parent\n".into()),
+                (Line::Hunk, "@@ -1 +1 @@\n".into()),
+                (Line::Removed, "-old\n".into()),
+                (Line::Added, "+new\n".into()),
+            ]
+        );
+    }
 }

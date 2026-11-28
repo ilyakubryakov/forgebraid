@@ -211,11 +211,20 @@ pub(super) fn keyboard_message(
     status: Status,
     _: window::Id,
 ) -> Option<Message> {
-    let iced::Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) = event else {
+    let iced::Event::Keyboard(KeyEvent::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        ..
+    }) = event
+    else {
         return None;
     };
     if modifiers == Modifiers::COMMAND && key.as_ref() == Key::Character("f") {
         return Some(Message::FocusSearch);
+    }
+    if modifiers == Modifiers::CTRL && key.to_latin(physical_key) == Some('s') {
+        return Some(Message::File(FileMessage::Save));
     }
     if status != Status::Ignored || !modifiers.is_empty() {
         return None;

@@ -28,11 +28,18 @@ pub(super) fn card<'a>(
     activity: &'a ProjectActivity,
     tab: ProjectTab,
     self_source: bool,
+    builtin: bool,
 ) -> Element<'a, Message> {
     let kind = ProjectKind::of(project);
     let status = project.git.as_ref().and_then(|git| git.status.as_ref());
     let header = column![
-        heading(name(project), TITLE),
+        row![
+            heading(name(project), TITLE),
+            hub::shortcut(&project.path, activity),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center)
+        .wrap(),
         row![
             inline_path(
                 project.path.display().to_string(),
@@ -134,7 +141,8 @@ pub(super) fn card<'a>(
         .width(108)
         .into()
     }))
-    .spacing(4);
+    .spacing(4)
+    .wrap();
     let body: Element<'a, Message> = match tab {
         ProjectTab::Overview => column![
             row![
@@ -183,13 +191,15 @@ pub(super) fn card<'a>(
         ]
         .spacing(16)
         .into(),
-        ProjectTab::Agents => column![hub::panel(project, activity), agents(project),]
+        ProjectTab::Agents => column![hub::panel(project, activity, builtin), agents(project),]
             .spacing(16)
             .into(),
         ProjectTab::References => incoming_references(&project.path, activity),
     };
     column![
         container(header).padding([12, 16]).width(Fill),
+        hub::confirmation(&project.path, activity)
+            .map(|prompt| container(prompt).padding([0, 16]).width(Fill)),
         container(tabs).padding([0, 12]).width(Fill),
         separator(),
         scroll_area(
@@ -391,7 +401,7 @@ fn open_actions(path: &Path, activity: &ProjectActivity) -> Element<'static, Mes
 fn action_button(
     path: &Path,
     icon: Icon,
-    label: &'static str,
+    label: impl iced::widget::text::IntoFragment<'static>,
     message: Option<ProjectMessage>,
 ) -> button::Button<'static, Message> {
     action(icon, label)

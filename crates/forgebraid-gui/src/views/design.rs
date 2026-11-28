@@ -19,6 +19,7 @@ use crate::project_actions::display_error;
 pub const SMALL: u32 = 12;
 pub const BODY: u32 = 14;
 pub const SECTION: u32 = 16;
+pub const CHIP_ICON: u32 = 12;
 pub const TITLE: u32 = 24;
 const CONTROL_HEIGHT: u32 = 32;
 const CONTROL_LINE: LineHeight = LineHeight::Absolute(Pixels(16.0));
@@ -175,7 +176,7 @@ pub fn labeled_action<'a>(
 ) -> button::Button<'a, Message> {
     button(
         row![
-            icon.draw(icon_size, move |theme| face.foreground(theme)),
+            icon.inherited(icon_size),
             text(label).size(SMALL).line_height(CONTROL_LINE)
         ]
         .spacing(6)
@@ -196,7 +197,7 @@ pub fn icon_action<'a>(
 ) -> Element<'a, Message> {
     with_hint(
         button(
-            container(icon.draw(BODY, move |theme| face.foreground(theme)))
+            container(icon.inherited(BODY))
                 .center_x(Fill)
                 .center_y(Fill),
         )
@@ -329,6 +330,16 @@ impl Face {
 
 pub fn quiet(theme: &Theme, status: button::Status) -> button::Style {
     Face::Workspace.button(theme, status)
+}
+
+pub fn outlined(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = Face::Workspace.button(theme, status);
+    let pair = theme.extended_palette().background.base;
+    style.border = style
+        .border
+        .width(1)
+        .color(blend(pair.color, pair.text, 0.24));
+    style
 }
 
 pub fn primary(theme: &Theme, status: button::Status) -> button::Style {
@@ -468,7 +479,7 @@ pub fn badge<'a>(
 ) -> Element<'a, Message> {
     container(
         row![
-            icon.draw(SMALL, move |theme| tone.pair(theme).text),
+            icon.draw(CHIP_ICON, move |theme| tone.pair(theme).text),
             heading(label, SMALL).wrapping(Wrapping::None)
         ]
         .spacing(4)

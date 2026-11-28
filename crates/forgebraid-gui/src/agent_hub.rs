@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use crate::project_actions::{self, OpenAction, OpenError, display_error};
 #[derive(Debug, Clone)]
 pub enum OpenRequest {
     Launch(Arc<LaunchPlan>),
+    Start(Option<Agent>),
     EditFile(PathBuf),
 }
 
@@ -53,16 +54,36 @@ impl OpenRequest {
                     .map(|_| ())
                     .map_err(|error| OpenError::Other(display_error(error)))
             }
+            Self::Start(agent) => {
+                let agent = match agent {
+                    Some(agent) => *agent,
+                    None => load(project, config)?.most_used_agent(),
+                };
+                let plan = launch::plan(agent, project, Mode::New, &launch_options(config))
+                    .map_err(display_error)?;
+                launch::spawn(&plan)
+                    .map(|_| ())
+                    .map_err(|error| OpenError::Other(display_error(error)))
+            }
             Self::EditFile(path) => project_actions::open(path, OpenAction::Editor, config),
         }
     }
 
-    pub fn description(&self) -> String {
+    pub fn launches_agent(&self) -> bool {
+        matches!(self, Self::Launch(_) | Self::Start(_))
+    }
+
+    pub fn description(&self, project: &Path) -> String {
         match self {
             Self::Launch(plan) => format!(
                 "Allow {} to run in {}?",
                 plan.agent.name(),
                 plan.dir.display()
+            ),
+            Self::Start(agent) => format!(
+                "Allow {} to run in {}?",
+                agent.map_or("the most-used agent", Agent::name),
+                project.display(),
             ),
             Self::EditFile(path) => format!("Open {} for editing?", path.display()),
         }
@@ -81,6 +102,59 @@ pub struct HubReport {
 }
 
 impl HubReport {
+    pub fn most_used_agent(&self) -> Agent {
+        let interactive: Vec<_> = self
+            .sessions
+            .sessions
+            .iter()
+            .filter(|session| session.interactive)
+            .collect();
+        Agent::ALL
+            .into_iter()
+            .min_by_key(|agent| {
+                let count = interactive
+                    .iter()
+                    .filter(|session| session.agent == *agent)
+                    .count();
+                let last = interactive
+                    .iter()
+                    .position(|session| session.agent == *agent);
+                let configured = self
+                    .instructions
+                    .agents
+                    .iter()
+                    .any(|status| status.agent == *agent && status.configured);
+                let available = self.new_sessions.get(agent).is_some_and(Result::is_ok);
+                (
+                    std::cmp::Reverse(count),
+                    last.unwrap_or(usize::MAX),
+                    !available,
+                    !configured,
+                )
+            })
+            .unwrap_or(Agent::ClaudeCode)
+    }
+
+    pub fn live_count(&self, agent: Agent) -> usize {
+        self.sessions
+            .live
+            .iter()
+            .filter(|process| process.agent == agent)
+            .map(|process| process.pid)
+            .chain(
+                self.sessions
+                    .sessions
+                    .iter()
+                    .filter(|session| session.agent == agent)
+                    .filter_map(|session| session.live.as_ref().map(|live| live.pid)),
+            )
+            .chain(self.unverified.iter().filter_map(|&(index, pid, _)| {
+                (self.sessions.sessions[index].agent == agent).then_some(pid)
+            }))
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
     pub fn has_live_sessions(&self) -> bool {
         !self.sessions.live.is_empty()
             || !self.unverified.is_empty()
@@ -161,7 +235,16 @@ pub fn load(path: &Path, config: &Config) -> Result<Arc<HubReport>, String> {
     sessions.annotate_panes(&live::tmux_panes(config.tmux_socket.as_deref()), &procs);
     let procs = ProcTable::read(&homes.proc_root);
     sessions.retain_running(&procs);
-    let options = LaunchOptions {
+    Ok(Arc::new(build_report(
+        &homes,
+        sessions,
+        procs,
+        &launch_options(config),
+    )))
+}
+
+fn launch_options(config: &Config) -> LaunchOptions {
+    LaunchOptions {
         tmux_socket: config.tmux_socket.clone(),
         shell: config
             .launch_via_shell()
@@ -170,8 +253,7 @@ pub fn load(path: &Path, config: &Config) -> Result<Arc<HubReport>, String> {
             .map(PathBuf::from)
             .filter(|shell| launch::usable_shell(shell)),
         terminal: config.terminal.clone(),
-    };
-    Ok(Arc::new(build_report(&homes, sessions, procs, &options)))
+    }
 }
 
 fn build_report(

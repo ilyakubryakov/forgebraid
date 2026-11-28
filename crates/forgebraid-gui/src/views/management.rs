@@ -235,20 +235,13 @@ fn move_view(dialog: &MoveDialog, could_write: bool) -> Element<'_, Message> {
             let applicable =
                 editing && could_write && dialog.draft.as_ref().is_some_and(MoveDraft::applicable);
             row![
-                action(
-                    if dialog.planning {
-                        Icon::Pending
-                    } else {
-                        Icon::Plan
-                    },
-                    if dialog.planning {
-                        "Planning…"
-                    } else {
-                        "Generate plan"
-                    },
-                    editing.then_some(Manage::Plan)
-                )
-                .style(if plan.is_some() { quiet } else { primary }),
+                if dialog.planning {
+                    status_line(Icon::Pending, "Planning…", BODY)
+                } else {
+                    action(Icon::Plan, "Generate plan", editing.then_some(Manage::Plan))
+                        .style(if plan.is_some() { quiet } else { primary })
+                        .into()
+                },
                 plan.map(|_| action(
                     Icon::Review,
                     "Review and apply…",
@@ -553,19 +546,16 @@ fn journal(dialog: &JournalDialog, could_write: bool) -> Element<'_, Message> {
         Err(error) => error_notice("Could not list move journals", error),
     });
     column![
-        action(
-            if dialog.loading {
-                Icon::Pending
-            } else {
-                Icon::Refresh
-            },
-            if dialog.loading {
-                "Loading journals…"
-            } else {
-                "Refresh journals"
-            },
-            (!lock).then_some(Manage::Journal)
-        ),
+        if dialog.loading {
+            status_line(Icon::Pending, "Loading journals…", BODY)
+        } else {
+            action(
+                Icon::Refresh,
+                "Refresh journals",
+                (!lock).then_some(Manage::Journal),
+            )
+            .into()
+        },
         rollback_status(&dialog.rollback, could_write),
         list,
     ]

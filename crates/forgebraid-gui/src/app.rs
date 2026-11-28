@@ -1,10 +1,14 @@
+mod file_editor;
+mod layout;
+pub use file_editor::{EditorDestination, FileEditor, FileMessage, FilePending};
 mod operations;
+pub use layout::Splitter;
 mod settings;
 mod tree;
 
 pub use settings::{
-    DiscardTarget, EDITOR_INPUT, ListField, Pending, Settings, SettingsMessage, TextField,
-    ToggleField,
+    CommandChoice, CommandKind, DiscardTarget, EDITOR_INPUT, FolderField, Pending, Settings,
+    SettingsMessage, SocketChoice, TextField, ToggleField,
 };
 pub use tree::{SEARCH, TREE_ROW_HEIGHT, TreeAction};
 
@@ -46,6 +50,8 @@ pub const DIFF_SCROLL: &str = "project-diff";
 #[derive(Debug, Clone)]
 pub enum Message {
     Refresh,
+    Splitter(Splitter),
+    File(FileMessage),
     Scanned(Result<Arc<Snapshot>, String>),
     Search(String),
     Kind(ProjectKind),
@@ -62,6 +68,7 @@ pub enum Message {
     Select(PathBuf),
     CopyPath(PathBuf),
     Theme(ThemeChoice),
+    SystemTheme(iced::theme::Mode),
     ThemeLoaded(Result<Theme, String>),
     Project(PathBuf, ProjectMessage),
     GitFinished(PathBuf, Result<GitCompletion, String>),
@@ -69,6 +76,7 @@ pub enum Message {
     OpenFinished(PathBuf, u64, Result<(), project_actions::OpenError>),
     HubLoaded(PathBuf, u64, Result<Arc<HubReport>, String>),
     CheckLiveSessions,
+    RefreshLaunchedAgent(PathBuf, u64),
     Manage(management::Message),
     DismissCreateNotice,
     CloseRequested(window::Id),
@@ -92,6 +100,7 @@ pub enum ProjectMessage {
     CancelGit,
     FindReferences,
     Open(OpenAction),
+    EditFile(PathBuf),
     LoadHub,
     ShowNonInteractive(bool),
     ToggleDrift(usize),
@@ -165,6 +174,10 @@ pub struct App {
     pub filter_options: bool,
     pub tab: ProjectTab,
     pub settings: Option<Settings>,
+    pub file_editor: Option<FileEditor>,
+    file_revision: u64,
+    layout: layout::Layout,
+    pub layout_error: Option<String>,
     config_revision: u64,
     settings_revision: u64,
     settings_validation: Option<iced::task::Handle>,
@@ -188,6 +201,7 @@ pub struct App {
     activity: HashMap<PathBuf, ProjectActivity>,
     empty_activity: ProjectActivity,
     pub theme_choice: ThemeChoice,
+    pub system_theme: iced::theme::Mode,
     pub theme_file: Option<PathBuf>,
     file_theme: Option<Theme>,
     pub theme_error: Option<String>,
@@ -222,6 +236,18 @@ impl App {
                     None
                 }
             });
+        let state_path = if cfg!(test) {
+            None
+        } else {
+            Config::state_dir().map(|path| path.join("gui.json"))
+        };
+        let (layout, layout_error) = match layout::Layout::load(state_path.clone()) {
+            Ok(layout) => (layout, None),
+            Err(error) => (
+                layout::Layout::with_path(state_path),
+                Some(format!("Could not read window preferences: {error}")),
+            ),
+        };
         let mut app = Self {
             args,
             snapshot: None,
@@ -233,6 +259,10 @@ impl App {
             filter_options: false,
             tab: ProjectTab::default(),
             settings: None,
+            file_editor: None,
+            file_revision: 0,
+            layout,
+            layout_error,
             config_revision: 0,
             settings_revision: 0,
             settings_validation: None,
@@ -261,6 +291,7 @@ impl App {
                 ThemeChoice::System
             },
             theme_file,
+            system_theme: Default::default(),
             file_theme,
             theme_error,
         };
@@ -269,7 +300,25 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.file_editor.is_some()
+            && matches!(
+                message,
+                Message::Select(_)
+                    | Message::Tab(_)
+                    | Message::Manage(_)
+                    | Message::Settings(SettingsMessage::Open | SettingsMessage::OpenEditor)
+            )
+        {
+            return self.editor_navigation(message);
+        }
         match message {
+            Message::File(message) => return self.update_file(message),
+            Message::Splitter(action) => {
+                if self.layout.update(action) {
+                    self.save_layout();
+                }
+                return Task::none();
+            }
             Message::CopyPath(path) => return iced::clipboard::write(path.display().to_string()),
             Message::Refresh => {
                 self.create_notice = None;
@@ -297,7 +346,7 @@ impl App {
             }
             Message::Tab(tab) => {
                 self.tab = tab;
-                return reset_details_scroll();
+                return Task::batch([reset_details_scroll(), self.load_visible_hub()]);
             }
             Message::Settings(message) => return self.update_settings(message),
             Message::ClearFilters => self.filters = Filters::default(),
@@ -312,9 +361,13 @@ impl App {
                     if next != self.selected {
                         self.selection_changed();
                         self.selected = next;
-                        return reset_details_scroll();
+                        return Task::batch([reset_details_scroll(), self.load_visible_hub()]);
                     }
                 }
+                return Task::none();
+            }
+            Message::SystemTheme(mode) => {
+                self.system_theme = mode;
                 return Task::none();
             }
             Message::Theme(choice) => {
@@ -344,12 +397,30 @@ impl App {
             Message::OpenFinished(path, revision, result) => {
                 if let Some(activity) = self.activity.get_mut(&path) {
                     activity.opening = false;
+                    let agent = std::mem::take(&mut activity.opening_agent);
                     if revision == self.config_revision {
+                        let refresh_hub = agent && result.is_ok();
                         activity.open_error = result.err();
+                        if refresh_hub {
+                            return Task::future(async move {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                Message::RefreshLaunchedAgent(path, revision)
+                            });
+                        }
                     }
                 }
                 return Task::none();
             }
+            Message::RefreshLaunchedAgent(path, revision) if revision == self.config_revision => {
+                if let Some(activity) = self.activity.get_mut(&path)
+                    && !activity.hub.loading
+                    && let Some(snapshot) = self.snapshot.as_ref()
+                {
+                    return start_hub_load(path, revision, activity, snapshot.config.clone());
+                }
+                return Task::none();
+            }
+            Message::RefreshLaunchedAgent(..) => return Task::none(),
             Message::HubLoaded(path, revision, result) => {
                 if revision == self.config_revision
                     && let Some(activity) = self.activity.get_mut(&path)
@@ -382,7 +453,9 @@ impl App {
                 return Task::none();
             }
             Message::CloseAnyway(id) if self.close_warning == Some(id) && !self.blocks_close() => {
-                if self.confirm_settings_discard(DiscardTarget::Window(id)) {
+                if self.confirm_settings_discard(DiscardTarget::Window(id, true))
+                    || self.confirm_editor_close(id, true)
+                {
                     self.close_warning = None;
                     return Task::none();
                 }
@@ -398,7 +471,8 @@ impl App {
                 };
             }
             Message::WindowOpened => {
-                return Task::future(startup_checked(management::confirm_started));
+                return Task::future(startup_checked(management::confirm_started))
+                    .chain(iced::system::theme().map(Message::SystemTheme));
             }
             Message::StartupChecked(result) => {
                 self.startup_notice = result.unwrap_or_else(|error| Some(display_error(error)));
@@ -415,8 +489,24 @@ impl App {
             reset_list
         } else {
             self.selection_changed();
-            Task::batch([reset_list, reset_details_scroll()])
+            Task::batch([reset_list, reset_details_scroll(), self.load_visible_hub()])
         }
+    }
+
+    pub fn sidebar_width(&self) -> f32 {
+        self.layout.width()
+    }
+
+    pub fn prefers_builtin_editor(&self) -> bool {
+        self.layout.preferences.built_in_editor
+    }
+
+    fn save_layout(&mut self) {
+        self.layout_error = self
+            .layout
+            .save()
+            .err()
+            .map(|error| format!("Could not save window preferences: {error}"));
     }
 
     pub fn projects(&self) -> &[Project] {
@@ -458,7 +548,11 @@ impl App {
     }
 
     pub fn visible_card_project(&self) -> Option<&Project> {
-        if self.management.is_none() && self.close_warning.is_none() && self.settings.is_none() {
+        if self.management.is_none()
+            && self.close_warning.is_none()
+            && self.settings.is_none()
+            && self.file_editor.is_none()
+        {
             self.selected()
         } else {
             None
@@ -476,7 +570,12 @@ impl App {
     }
 
     fn request_close(&mut self, id: window::Id) -> Task<Message> {
-        if self.confirm_settings_discard(DiscardTarget::Window(id)) {
+        if self.layout.update(Splitter::Release) {
+            self.save_layout();
+        }
+        if self.confirm_settings_discard(DiscardTarget::Window(id, false))
+            || self.confirm_editor_close(id, false)
+        {
             self.close_warning = None;
             return Task::none();
         }
@@ -503,6 +602,9 @@ impl App {
         }
         if self.saving_settings() {
             running.push("Saving settings".into());
+        }
+        if self.saving_file() {
+            running.push("Saving text file".into());
         }
         running.sort();
         running
@@ -655,6 +757,7 @@ impl App {
                     self.pinned_path = Some(path);
                 }
                 self.snapshot = Some(snapshot);
+                self.refresh_remote_suggestions();
                 self.placements = catalogue::placements(self.projects());
                 self.groups = catalogue::group_options(&self.placements);
                 self.update_hosts();
@@ -672,8 +775,18 @@ impl App {
         if queued {
             Task::batch([scroll, self.refresh()])
         } else {
-            scroll
+            Task::batch([scroll, self.load_visible_hub()])
         }
+    }
+
+    fn load_visible_hub(&mut self) -> Task<Message> {
+        if self.tab == ProjectTab::Agents
+            && let Some(project) = self.visible_card_project()
+            && self.activity(&project.path).hub.report.is_none()
+        {
+            return self.update_project(project.path.clone(), ProjectMessage::LoadHub);
+        }
+        Task::none()
     }
 
     fn rescan_and_select(&mut self, path: PathBuf) -> Task<Message> {
@@ -691,7 +804,11 @@ impl App {
     }
 
     fn update_project(&mut self, path: PathBuf, message: ProjectMessage) -> Task<Message> {
-        if self.management.is_some() || self.close_warning.is_some() || self.settings.is_some() {
+        if self.management.is_some()
+            || self.close_warning.is_some()
+            || self.settings.is_some()
+            || self.file_editor.is_some()
+        {
             return Task::none();
         }
         let Some((snapshot, selected)) = self.snapshot.clone().zip(self.selected) else {
@@ -807,17 +924,17 @@ impl App {
                     project_actions::open(&target, action, &snapshot.config)
                 });
             }
+            ProjectMessage::EditFile(file)
+                if !activity.opening && activity.pending_open.is_none() =>
+            {
+                return self.update_file(FileMessage::Open(file));
+            }
             ProjectMessage::LoadHub if !activity.hub.loading && activity.pending_open.is_none() => {
-                activity.hub.loading = true;
-                let revision = self.config_revision;
-                let target = path.clone();
-                return Task::perform(
-                    worker::run("load agent hub", move || {
-                        agent_hub::load(&target, &snapshot.config)
-                    }),
-                    move |result| {
-                        Message::HubLoaded(path.clone(), revision, result.and_then(|result| result))
-                    },
+                return start_hub_load(
+                    path,
+                    self.config_revision,
+                    activity,
+                    snapshot.config.clone(),
                 );
             }
             ProjectMessage::ShowNonInteractive(enabled) => {
@@ -834,6 +951,7 @@ impl App {
                     activity.pending_open = Some((id, request, Instant::now()));
                 } else {
                     let target = path.clone();
+                    activity.opening_agent = request.launches_agent();
                     return start_open(path, self.config_revision, activity, move || {
                         request.run(&target, &snapshot.config)
                     });
@@ -849,6 +967,7 @@ impl App {
                     && let Some((_, request, _)) = activity.pending_open.take()
                 {
                     let target = path.clone();
+                    activity.opening_agent = request.launches_agent();
                     return start_open(path, self.config_revision, activity, move || {
                         request.run(&target, &snapshot.config)
                     });
@@ -856,6 +975,7 @@ impl App {
             }
             ProjectMessage::CancelOpen => activity.pending_open = None,
             ProjectMessage::Open(_)
+            | ProjectMessage::EditFile(_)
             | ProjectMessage::LoadHub
             | ProjectMessage::HubOpen(_)
             | ProjectMessage::ConfirmOpen(_) => {}
@@ -976,7 +1096,9 @@ impl App {
         Subscription::batch([
             theme,
             hub,
+            iced::system::theme_changes().map(Message::SystemTheme),
             iced::event::listen_with(tree::keyboard_message),
+            iced::event::listen_with(layout::mouse_message),
             window::close_requests().map(Message::CloseRequested),
             window::open_events().map(|_| Message::WindowOpened),
         ])
@@ -988,6 +1110,20 @@ async fn startup_checked(
 ) -> Message {
     let result = worker::run("confirm startup", confirm).await;
     Message::StartupChecked(result.and_then(|result| result))
+}
+
+fn start_hub_load(
+    path: PathBuf,
+    revision: u64,
+    activity: &mut ProjectActivity,
+    config: Config,
+) -> Task<Message> {
+    activity.hub.loading = true;
+    let target = path.clone();
+    Task::perform(
+        worker::run("load agent hub", move || agent_hub::load(&target, &config)),
+        move |result| Message::HubLoaded(path.clone(), revision, result.and_then(|result| result)),
+    )
 }
 
 fn start_open(
@@ -1221,7 +1357,7 @@ mod tests {
         fs::write(selfbuild::pending_marker(&root), "active\n0\n").unwrap();
         let (mut app, _task) = App::new(test_args(temp.path()), None);
         assert!(app.startup_notice.is_none());
-        assert_eq!(app.update(Message::WindowOpened).units(), 1);
+        assert!(app.update(Message::WindowOpened).units() > 0);
         assert!(app.startup_notice.is_none());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1817,11 +1953,174 @@ mod tests {
         let id = window::Id::unique();
         assert_eq!(app.update(Message::CloseRequested(id)).units(), 0);
         assert!(
-            matches!(app.settings.as_ref().unwrap().discard, Some(DiscardTarget::Window(target)) if id == target)
+            matches!(app.settings.as_ref().unwrap().discard, Some(DiscardTarget::Window(target, false)) if id == target)
         );
         assert_eq!(app.update(Message::Settings(Edit::Discard)).units(), 1);
         assert!(app.settings.is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn close_with_dirty_settings_and_running_git_requires_both_confirmations() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        edit_settings(&mut app, Edit::Open);
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::Editor,
+            "edit".into(),
+        )));
+        let activity = app.activity.entry(dir.path().join("tool")).or_default();
+        activity.git_busy = Some("Pushing");
+        activity.git_needs_close_warning = true;
+        let id = window::Id::unique();
+
+        assert_eq!(app.update(Message::CloseRequested(id)).units(), 0);
+        assert!(matches!(
+            app.settings.as_ref().unwrap().discard,
+            Some(DiscardTarget::Window(_, false))
+        ));
+        assert_eq!(app.update(Message::Settings(Edit::Discard)).units(), 0);
+        assert!(app.settings.is_none());
+        assert_eq!(app.close_warning, Some(id));
+        assert_eq!(app.update(Message::CloseAnyway(id)).units(), 1);
+    }
+
+    #[test]
+    fn close_anyway_after_failed_save_still_protects_the_draft() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        edit_settings(&mut app, Edit::Open);
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::Editor,
+            "edit".into(),
+        )));
+        let save = app.update(Message::Settings(Edit::Save));
+        let id = window::Id::unique();
+        assert_eq!(app.update(Message::CloseRequested(id)).units(), 0);
+        assert!(app.blocks_close());
+        assert_eq!(app.update(Message::CloseAnyway(id)).units(), 0);
+
+        let _ = app.update(Message::Settings(Edit::Saved(
+            app.settings_revision,
+            Err(settings::SaveError::Other("Disk full".into())),
+        )));
+        drop(save);
+        assert!(!app.blocks_close());
+        assert_eq!(app.update(Message::CloseAnyway(id)).units(), 0);
+        assert_eq!(app.close_warning, None);
+        assert!(matches!(
+            app.settings.as_ref().unwrap().discard,
+            Some(DiscardTarget::Window(_, true))
+        ));
+        assert_eq!(app.update(Message::Settings(Edit::Discard)).units(), 1);
+    }
+
+    #[test]
+    fn close_during_revert_does_not_keep_a_stale_discard_prompt() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        edit_settings(&mut app, Edit::Open);
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::Editor,
+            "edit".into(),
+        )));
+        assert_eq!(app.update(Message::Settings(Edit::Revert)).units(), 0);
+        let revert = app.update(Message::Settings(Edit::Discard));
+        let id = window::Id::unique();
+        assert_eq!(app.update(Message::CloseRequested(id)).units(), 0);
+        let loaded = task_output(revert);
+        assert_eq!(app.update(loaded).units(), 1);
+        assert!(app.settings.is_none());
+    }
+
+    #[test]
+    fn file_save_conflict_keeps_edits_until_reload_is_confirmed() {
+        use FileMessage as Edit;
+        use iced::widget::text_editor::{Action, Edit as Change};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AGENTS.md");
+        fs::write(&path, "old\r\n").unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let loaded = task_output(app.update(Message::File(Edit::Open(path.clone()))));
+        let _ = app.update(loaded);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('x')))));
+        assert!(app.file_editor.as_ref().unwrap().dirty);
+
+        fs::write(&path, "external\r\n").unwrap();
+        let saved = task_output(app.update(Message::File(Edit::Save)));
+        let _ = app.update(saved);
+        let editor = app.file_editor.as_ref().unwrap();
+        assert!(editor.changed_on_disk);
+        assert!(editor.conflict_prompt);
+        assert_eq!(editor.content.text(), "xold\n");
+        assert_eq!(app.update(Message::File(Edit::Save)).units(), 0);
+        let _ = app.update(Message::File(Edit::KeepEditing));
+        assert!(app.file_editor.as_ref().unwrap().dirty);
+        assert_eq!(app.update(Message::File(Edit::Revert)).units(), 0);
+        let loaded = task_output(app.update(Message::File(Edit::Discard)));
+        let _ = app.update(loaded);
+        let editor = app.file_editor.as_ref().unwrap();
+        assert_eq!(editor.content.text(), "external\n");
+        assert!(!editor.changed_on_disk);
+
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('x')))));
+        let saved = task_output(app.update(Message::File(Edit::Save)));
+        let _ = app.update(saved);
+        assert!(!app.file_editor.as_ref().unwrap().dirty);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "xexternal\r\n");
+    }
+
+    #[test]
+    fn file_reload_to_binary_falls_back_after_discarding_the_draft() {
+        use FileMessage as Edit;
+        use iced::widget::text_editor::{Action, Edit as Change};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "initial").unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let loaded = task_output(app.update(Message::File(Edit::Open(path.clone()))));
+        let _ = app.update(loaded);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('x')))));
+
+        fs::write(&path, b"binary\0").unwrap();
+        assert_eq!(app.update(Message::File(Edit::Revert)).units(), 0);
+        let loaded = task_output(app.update(Message::File(Edit::Discard)));
+        let external = app.update(loaded);
+        assert!(external.units() > 0);
+        let editor = app.file_editor.as_ref().unwrap();
+        assert!(!editor.dirty);
+        assert!(editor.file.is_none());
+        assert!(editor.external_notice.is_some());
+    }
+
+    #[test]
+    fn raw_settings_editor_can_create_the_config_directory() {
+        use FileMessage as Edit;
+        use iced::widget::text_editor::{Action, Edit as Change};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings").join("config.toml");
+        let mut args = test_args(dir.path());
+        args.default_config = Some(path.clone());
+        let (mut app, _) = App::new(args, None);
+        edit_settings(&mut app, SettingsMessage::Open);
+        let loaded = task_output(app.update(Message::Settings(SettingsMessage::EditConfig)));
+        let _ = app.update(loaded);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Paste(
+            Arc::new("launch_via_shell = false\n".to_owned()),
+        )))));
+        let saved = task_output(app.update(Message::File(Edit::Save)));
+        let _ = app.update(saved);
+        assert_eq!(Config::load(&path).unwrap().launch_via_shell, Some(false));
+        assert!(!app.file_editor.as_ref().unwrap().dirty);
     }
 
     #[test]
@@ -1911,7 +2210,12 @@ mod tests {
             assert!(app.settings.as_ref().unwrap().can_save());
         }
 
-        edit_settings(&mut app, Edit::Revert);
+        assert_eq!(app.update(Message::Settings(Edit::Revert)).units(), 0);
+        assert!(matches!(
+            app.settings.as_ref().unwrap().discard,
+            Some(DiscardTarget::Revert)
+        ));
+        edit_settings(&mut app, Edit::Discard);
         let draft = app.settings.as_ref().unwrap();
         assert_eq!(draft.config.tmux_socket.as_deref(), Some("coding"));
         assert!(!draft.can_save());
@@ -1956,12 +2260,11 @@ mod tests {
             TextField::Editor,
             "edit 'two words' {path}".into(),
         )));
-        let _ = app.update(Message::Settings(Edit::Add(ListField::PersonalRemotes)));
-        let _ = app.update(Message::Settings(Edit::Item(
-            ListField::PersonalRemotes,
-            0,
+        let _ = app.update(Message::Settings(Edit::ShowPattern));
+        let _ = app.update(Message::Settings(Edit::PatternInput(
             "github.com/alice".into(),
         )));
+        let _ = app.update(Message::Settings(Edit::SubmitPattern));
         edit_settings(&mut app, Edit::Save);
         assert!(app.settings.is_none());
         assert!(app.scanning);
@@ -2028,12 +2331,11 @@ mod tests {
             ProjectMessage::FindReferences,
         ));
         edit_settings(&mut app, Edit::Open);
-        let _ = app.update(Message::Settings(Edit::Add(ListField::PersonalRemotes)));
-        let _ = app.update(Message::Settings(Edit::Item(
-            ListField::PersonalRemotes,
-            0,
+        let _ = app.update(Message::Settings(Edit::ShowPattern));
+        let _ = app.update(Message::Settings(Edit::PatternInput(
             "example.org/alice".into(),
         )));
+        let _ = app.update(Message::Settings(Edit::SubmitPattern));
         edit_settings(&mut app, Edit::Save);
 
         assert_eq!(ProjectKind::of(&app.projects()[0]), ProjectKind::Personal);
@@ -2086,7 +2388,7 @@ mod tests {
             draft.config.reference_roots.as_deref(),
             Some([custom].as_slice())
         );
-        let _ = app.update(Message::Settings(Edit::Add(ListField::ReferenceRoots)));
+        let _ = app.update(Message::Settings(Edit::RemoveReference(0)));
         let draft = app.settings.as_ref().unwrap();
         assert!(draft.problems_for("reference_roots").next().is_some());
         assert!(!draft.can_save());
@@ -2116,7 +2418,11 @@ mod tests {
         assert!(!app.activity(&project).opening);
         let focus = edit_settings(&mut app, SettingsMessage::OpenEditor);
         assert!(app.settings.as_ref().unwrap().editable());
-        assert_eq!(focus, 2);
+        assert_eq!(focus, 1);
+        assert_eq!(
+            app.settings.as_ref().unwrap().open_choices,
+            Some(CommandKind::Editor)
+        );
         let _ = app.update(Message::Settings(SettingsMessage::Text(
             TextField::Editor,
             "edit".into(),

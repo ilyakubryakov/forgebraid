@@ -1,4 +1,5 @@
 mod design;
+mod file_editor;
 mod icons;
 mod management;
 mod project;
@@ -8,10 +9,14 @@ use forgebraid_core::agents::Agent;
 use forgebraid_core::tree::{Node, NodeKind};
 use iced::alignment::Vertical;
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, pick_list, row, rule, space, text, tooltip};
+use iced::widget::{
+    button, column, container, mouse_area, pick_list, row, rule, space, svg, text, tooltip,
+};
 use iced::{Element, Fill, Padding, Shrink};
 
-use crate::app::{App, LIST_SCROLL, Message, SEARCH, SettingsMessage, TREE_ROW_HEIGHT, TreeAction};
+use crate::app::{
+    App, LIST_SCROLL, Message, SEARCH, SettingsMessage, Splitter, TREE_ROW_HEIGHT, TreeAction,
+};
 use crate::catalogue::{GitFilter, ProjectKind};
 use crate::management::Message as Manage;
 use crate::theme::ThemeChoice;
@@ -61,8 +66,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
         separator(),
         row![
             sidebar(app),
-            rule::vertical(1).style(rule::weak),
-            workspace(app)
+            splitter(),
+            if let Some(editor) = &app.file_editor {
+                file_editor::view(editor, file_editor::dark(app.theme(), app.system_theme))
+            } else {
+                workspace(app)
+            }
         ]
         .height(Fill),
     ]
@@ -73,6 +82,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
 fn toolbar(app: &App) -> Element<'_, Message> {
     container(
         row![
+            svg(svg::Handle::from_memory(
+                include_bytes!("../../../packaging/icons/forgebraid.svg").as_slice()
+            ))
+            .width(20)
+            .height(20),
             heading("ForgeBraid", SECTION),
             space::horizontal(),
             header_action(Icon::New, "New project")
@@ -87,15 +101,13 @@ fn toolbar(app: &App) -> Element<'_, Message> {
             header_action(Icon::Build, "Builds").on_press(Message::Manage(Manage::Builds)),
             header_action(Icon::Settings, "Settings")
                 .on_press(Message::Settings(SettingsMessage::Open)),
-            header_action(
-                Icon::Refresh,
-                if app.scanning {
-                    "Scanning…"
-                } else {
-                    "Refresh"
-                }
-            )
-            .on_press_maybe(app.can_refresh().then_some(Message::Refresh)),
+            if app.scanning {
+                status_line_on(Face::Panel, Icon::Pending, "Scanning…", SMALL)
+            } else {
+                header_action(Icon::Refresh, "Refresh")
+                    .on_press(Message::Refresh)
+                    .into()
+            },
         ]
         .align_y(Vertical::Center)
         .spacing(8),
@@ -103,6 +115,18 @@ fn toolbar(app: &App) -> Element<'_, Message> {
     .padding([8, 16])
     .width(Fill)
     .style(surface)
+    .into()
+}
+
+fn splitter() -> Element<'static, Message> {
+    mouse_area(
+        container(rule::vertical(1).style(rule::weak))
+            .center_x(7)
+            .height(Fill),
+    )
+    .interaction(iced::mouse::Interaction::ResizingHorizontally)
+    .on_press(Message::Splitter(Splitter::Press))
+    .on_double_click(Message::Splitter(Splitter::Reset))
     .into()
 }
 
@@ -142,7 +166,6 @@ fn sidebar(app: &App) -> Element<'_, Message> {
                 app.filters.kind == ProjectKind::Work,
                 Message::Kind(ProjectKind::Work)
             ),
-            space::horizontal(),
             chip(
                 Icon::Filters,
                 "Filters",
@@ -212,7 +235,7 @@ fn sidebar(app: &App) -> Element<'_, Message> {
     ])
     .style(surface)
     .height(Fill)
-    .width(296)
+    .width(app.sidebar_width())
     .into()
 }
 
@@ -293,7 +316,7 @@ fn chip<'a>(
     active: bool,
     message: Message,
 ) -> button::Button<'a, Message> {
-    labeled_action(icon, label, BODY, Face::Panel.selected(active))
+    labeled_action(icon, label, CHIP_ICON, Face::Panel.selected(active))
         .padding([0, 5])
         .height(TREE_ROW_HEIGHT)
         .on_press(message)
@@ -437,6 +460,9 @@ fn workspace(app: &App) -> Element<'_, Message> {
                 .spacing(8)
                 .into()
             }),
+            app.layout_error
+                .as_ref()
+                .map(|error| error_notice("Window preferences", error)),
             unreadable(app),
         ]
         .into_iter()
@@ -451,6 +477,7 @@ fn workspace(app: &App) -> Element<'_, Message> {
             app.activity(&selected.path),
             app.tab,
             app.self_source() == Some(selected.path.as_path()),
+            app.prefers_builtin_editor(),
         ),
         _ => container(status_line(
             if app.scanning {

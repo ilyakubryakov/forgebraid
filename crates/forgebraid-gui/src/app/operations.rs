@@ -12,6 +12,7 @@ pub const OPERATION_SCROLL: &str = "operation";
 impl App {
     pub fn blocks_close(&self) -> bool {
         self.saving_settings()
+            || self.saving_file()
             || match self.management.as_ref() {
                 Some(Screen::Move(dialog)) => dialog.applying || dialog.rollback.busy,
                 Some(Screen::Journal(dialog)) => dialog.rollback.busy,

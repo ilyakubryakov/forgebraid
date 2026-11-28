@@ -25,12 +25,13 @@ the workspace scrolls.
 - **Interface icons.** Use embedded monochrome Lucide SVGs for actions, tabs, tree nodes
   and indicators. Use 14 px in buttons and tree rows, 16 px in headers and tabs, and 12 px
   in chips. Align icons to the adjacent text line. Tint each icon at draw time using the
-  foreground of its surface or status role. Give icon-only controls a tooltip and keep
-  visible labels on rare and destructive actions. Vendor only used icons and keep the
+  foreground of its surface or status role. Button icons inherit the label color in every
+  state. Use static text and icons for status, progress and empty states. Give icon-only
+  controls a tooltip and keep visible labels on rare and destructive actions. Vendor only used icons and keep the
   upstream notices with the assets.
 - **App icon.** The two strands cross while retaining their endpoints. Use the supplied tile
-  for the app and desktop entry. The SVG is the source for the 64×64 8-bit RGBA window
-  raster. When updating the source, check legibility at 16 px and regenerate the raster
+  for the app and desktop entry. Show the SVG at 20 px before the ForgeBraid title in
+  the main toolbar. The SVG is the source for the 64×64 8-bit RGBA window raster. When updating the source, check legibility at 16 px and regenerate the raster
   with `magick -background none packaging/icons/forgebraid.svg -alpha on -depth 8 RGBA:packaging/icons/forgebraid.rgba`.
 
 Install the desktop entry under `${XDG_DATA_HOME:-$HOME/.local/share}/applications/` and

@@ -1,3 +1,7 @@
+mod choices;
+use choices::SettingsChoices;
+pub use choices::{CommandChoice, CommandKind, FolderField, SocketChoice};
+
 use super::*;
 
 use forgebraid_core::args;
@@ -12,7 +16,6 @@ pub enum TextField {
     Terminal,
     TmuxSocket,
     SourceDir,
-    UpstreamRemote,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -22,16 +25,11 @@ pub enum ToggleField {
     DefaultReferenceRoots,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum ListField {
-    PersonalRemotes,
-    ReferenceRoots,
-}
-
 #[derive(Debug, Clone)]
 pub enum SettingsMessage {
     Open,
     OpenEditor,
+    EditConfig,
     Cancel,
     Revert,
     ReloadKeepEdits,
@@ -39,13 +37,29 @@ pub enum SettingsMessage {
     Discard,
     Save,
     Loaded(u64, bool, Result<Box<Settings>, String>),
-    Validated(u64, Result<Vec<Problem>, String>),
+    Validated(u64, Result<Validation, String>),
     Saved(u64, Result<Arc<Config>, SaveError>),
     Text(TextField, String),
+    OpenChoices(CommandKind),
+    ChooseCommand(CommandKind, CommandChoice),
+    Socket(SocketChoice),
+    Upstream(Option<String>),
+    Personal(String, bool),
+    ChooseFolder(FolderField),
+    FolderChosen(u64, FolderField, Option<PathBuf>),
     Toggle(ToggleField, bool),
-    Add(ListField),
-    Remove(ListField, usize),
-    Item(ListField, usize, String),
+    ShowPattern,
+    PatternInput(String),
+    SubmitPattern,
+    CancelPattern,
+    RemovePattern(usize),
+    RemoveReference(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct Validation {
+    problems: Vec<Problem>,
+    upstreams: Option<(PathBuf, Vec<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +78,9 @@ pub enum Pending {
 #[derive(Debug, Clone, Copy)]
 pub enum DiscardTarget {
     Settings,
-    Window(window::Id),
+    Revert,
+    EditConfig,
+    Window(window::Id, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +89,18 @@ pub struct Settings {
     pub config: Config,
     pub editor: String,
     pub terminal: String,
+    pub choices: SettingsChoices,
+    pub open_choices: Option<CommandKind>,
+    pub editor_choice: CommandChoice,
+    pub terminal_choice: CommandChoice,
+    pub upstreams: Vec<String>,
+    pub upstreams_loading: bool,
+    upstream_source: Option<PathBuf>,
+    pub folder_picker: Option<u64>,
+    pub builtin: bool,
+    pub new_pattern: Option<String>,
+    pub pattern_error: Option<String>,
+    original_builtin: bool,
     problems: Vec<Problem>,
     pub validation_error: Option<String>,
     pub changed_on_disk: bool,
@@ -93,6 +121,18 @@ impl Settings {
             path,
             editor: command_text(&config.editor),
             terminal: command_text(&config.terminal),
+            choices: SettingsChoices::default(),
+            open_choices: None,
+            editor_choice: CommandChoice::Environment,
+            terminal_choice: CommandChoice::Known("kitty"),
+            upstreams: Vec::new(),
+            upstreams_loading: false,
+            upstream_source: None,
+            folder_picker: None,
+            builtin: false,
+            new_pattern: None,
+            pattern_error: None,
+            original_builtin: false,
             problems: Vec::new(),
             config,
             error,
@@ -108,7 +148,7 @@ impl Settings {
         }
     }
 
-    fn load(args: &Args) -> Self {
+    fn load(args: &Args, builtin: bool) -> Self {
         let path = config_path(args);
         let (original, error) = match load_config(args) {
             Ok(config) if path.is_some() => (Some(config), None),
@@ -118,16 +158,43 @@ impl Settings {
             ),
             Err(error) => (None, Some(display_error(error))),
         };
-        Self::draft(path, original, error)
+        let mut draft = Self::draft(path, original, error);
+        draft.choices = SettingsChoices::load();
+        draft.builtin = builtin;
+        draft.original_builtin = builtin;
+        draft.editor_choice =
+            draft
+                .choices
+                .current(CommandKind::Editor, draft.config.editor.as_ref(), builtin);
+        if !builtin && draft.editor_terminal_override() {
+            draft.editor_choice = CommandChoice::Custom;
+        }
+        draft.terminal_choice =
+            draft
+                .choices
+                .current(CommandKind::Terminal, draft.config.terminal.as_ref(), false);
+        if let Some(source) = choices::source_path(&draft.config) {
+            draft.upstreams = choices::source_remotes(&source);
+            draft.upstream_source = Some(source);
+        }
+        draft
     }
 
     pub fn editable(&self) -> bool {
-        self.original.is_some() && self.pending == Pending::Idle && self.discard.is_none()
+        self.original.is_some()
+            && self.pending == Pending::Idle
+            && self.discard.is_none()
+            && self.folder_picker.is_none()
     }
 
-    fn dirty(&self) -> bool {
+    pub fn dirty(&self) -> bool {
         self.original.as_ref().is_some_and(|original| {
-            original != &self.config
+            self.builtin != self.original_builtin
+                || self
+                    .new_pattern
+                    .as_ref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                || original != &self.config
                 || self.editor != command_text(&original.editor)
                 || self.terminal != command_text(&original.terminal)
         })
@@ -136,7 +203,7 @@ impl Settings {
     pub fn can_save(&self) -> bool {
         self.editable()
             && self.original.as_ref().is_some_and(|original| {
-                original != &self.config
+                (original != &self.config || self.builtin != self.original_builtin)
                     && (!self
                         .config
                         .reference_roots
@@ -144,6 +211,10 @@ impl Settings {
                         .is_some_and(Vec::is_empty)
                         || self.config.reference_roots == original.reference_roots)
             })
+            && self
+                .new_pattern
+                .as_ref()
+                .is_none_or(|value| value.trim().is_empty())
             && self.editor_error.is_none()
             && self.terminal_error.is_none()
             && !self
@@ -217,6 +288,25 @@ impl Settings {
                 previous.terminal.clone(),
             ));
         }
+        self.new_pattern.clone_from(&previous.new_pattern);
+        self.pattern_error.clone_from(&previous.pattern_error);
+        if previous.builtin != previous.original_builtin {
+            self.builtin = previous.builtin;
+        }
+        self.editor_choice = self.choices.current(
+            CommandKind::Editor,
+            self.config.editor.as_ref(),
+            self.builtin,
+        );
+        if !self.builtin && (self.editor_error.is_some() || self.editor_terminal_override()) {
+            self.editor_choice = CommandChoice::Custom;
+        }
+        self.terminal_choice =
+            self.choices
+                .current(CommandKind::Terminal, self.config.terminal.as_ref(), false);
+        if self.terminal_error.is_some() {
+            self.terminal_choice = CommandChoice::Custom;
+        }
         self.custom_reference_roots
             .clone_from(&previous.custom_reference_roots);
     }
@@ -228,20 +318,43 @@ impl Settings {
                 match field {
                     TextField::ProjectsRoot => self.config.projects_root = value.map(PathBuf::from),
                     TextField::SourceDir => self.config.source_dir = value.map(PathBuf::from),
-                    TextField::UpstreamRemote => self.config.upstream_remote = value,
                     TextField::TmuxSocket => self.config.tmux_socket = value,
-                    TextField::Editor => update_argv(
-                        text,
-                        &mut self.editor,
-                        &mut self.config.editor,
-                        &mut self.editor_error,
-                    ),
+                    TextField::Editor => {
+                        update_argv(
+                            text,
+                            &mut self.editor,
+                            &mut self.config.editor,
+                            &mut self.editor_error,
+                        );
+                        if self.editor_error.is_none()
+                            && self
+                                .config
+                                .editor
+                                .as_ref()
+                                .and_then(|argv| argv.first())
+                                .is_some_and(|program| program == "{path}")
+                        {
+                            self.editor_error =
+                                Some("The first word must be the editor program.".into());
+                        }
+                    }
                     TextField::Terminal => update_argv(
                         text,
                         &mut self.terminal,
                         &mut self.config.terminal,
                         &mut self.terminal_error,
                     ),
+                }
+            }
+            SettingsMessage::ChooseCommand(kind, choice) => self.choose_command(kind, choice),
+            SettingsMessage::Socket(choice) => self.config.tmux_socket = choice.0,
+            SettingsMessage::Upstream(remote) => self.config.upstream_remote = remote,
+            SettingsMessage::Personal(pattern, enabled) => {
+                self.config
+                    .personal_remotes
+                    .retain(|value| !choices::same_pattern(value, &pattern));
+                if enabled {
+                    self.config.personal_remotes.push(pattern);
                 }
             }
             SettingsMessage::Toggle(field, enabled) => match field {
@@ -272,42 +385,105 @@ impl Settings {
                     }
                 }
             },
-            SettingsMessage::Add(ListField::PersonalRemotes) => {
-                self.config.personal_remotes.push(String::new());
+            SettingsMessage::ShowPattern => {
+                self.new_pattern.get_or_insert_with(String::new);
             }
-            SettingsMessage::Add(ListField::ReferenceRoots) => {
-                if let Some(roots) = &mut self.config.reference_roots {
-                    roots.push(PathBuf::new());
+            SettingsMessage::PatternInput(value) => {
+                if let Some(pattern) = &mut self.new_pattern {
+                    *pattern = value;
+                    self.pattern_error = None;
                 }
             }
-            SettingsMessage::Remove(ListField::PersonalRemotes, index) => {
-                remove(&mut self.config.personal_remotes, index);
+            SettingsMessage::CancelPattern => {
+                self.new_pattern = None;
+                self.pattern_error = None;
             }
-            SettingsMessage::Remove(ListField::ReferenceRoots, index) => {
+            SettingsMessage::SubmitPattern => {
+                if let Some(pattern) = self.new_pattern.as_deref().map(str::trim) {
+                    let valid = !pattern.is_empty()
+                        && !pattern.contains([':', '@', '\\'])
+                        && !pattern.chars().any(char::is_whitespace)
+                        && pattern.split_once('/').is_none_or(|(host, owner)| {
+                            !host.is_empty() && !owner.is_empty() && !owner.contains('/')
+                        });
+                    if valid {
+                        if !self.has_pattern(pattern) {
+                            self.config.personal_remotes.push(pattern.to_owned());
+                        }
+                        self.new_pattern = None;
+                        self.pattern_error = None;
+                    } else {
+                        self.pattern_error =
+                            Some("Enter a host or host/owner, such as github.com/alice.".into());
+                    }
+                }
+            }
+            SettingsMessage::RemovePattern(index) => {
+                remove(&mut self.config.personal_remotes, index)
+            }
+            SettingsMessage::RemoveReference(index) => {
                 if let Some(roots) = &mut self.config.reference_roots {
                     remove(roots, index);
                 }
             }
-            SettingsMessage::Item(ListField::PersonalRemotes, index, item) => {
-                if let Some(value) = self.config.personal_remotes.get_mut(index) {
-                    *value = item;
-                }
-            }
-            SettingsMessage::Item(ListField::ReferenceRoots, index, item) => {
-                if let Some(value) = self
-                    .config
-                    .reference_roots
-                    .as_mut()
-                    .and_then(|roots| roots.get_mut(index))
-                {
-                    *value = if item.trim().is_empty() {
-                        PathBuf::new()
-                    } else {
-                        item.into()
-                    };
-                }
-            }
             _ => {}
+        }
+    }
+
+    fn editor_terminal_override(&self) -> bool {
+        let expected = match self.editor_choice {
+            CommandChoice::Known(id) => self
+                .choices
+                .commands(CommandKind::Editor)
+                .iter()
+                .find(|known| known.id == id)
+                .is_some_and(|known| known.in_terminal),
+            CommandChoice::Environment => true,
+            _ => return false,
+        };
+        self.config
+            .editor_in_terminal
+            .unwrap_or(self.config.editor.is_none())
+            != expected
+    }
+
+    fn choose_command(&mut self, kind: CommandKind, choice: CommandChoice) {
+        let (argv, in_terminal) =
+            match choice {
+                CommandChoice::Known(id) => {
+                    let Some(known) = self.choices.commands(kind).iter().find(|known| {
+                        known.id == id && (known.installed.is_some() || id == "kitty")
+                    }) else {
+                        return;
+                    };
+                    (known.argv.clone(), known.in_terminal)
+                }
+                CommandChoice::Environment if kind == CommandKind::Editor => (None, true),
+                CommandChoice::BuiltIn if kind == CommandKind::Editor => (None, false),
+                CommandChoice::Custom => (None, false),
+                _ => return,
+            };
+        self.open_choices = None;
+        match kind {
+            CommandKind::Editor => {
+                self.builtin = choice == CommandChoice::BuiltIn;
+                self.editor_choice = choice;
+                if !matches!(choice, CommandChoice::BuiltIn | CommandChoice::Custom) {
+                    self.config.editor = argv;
+                    self.editor = command_text(&self.config.editor);
+                    self.editor_error = None;
+                    self.config.editor_in_terminal =
+                        (in_terminal != self.config.editor.is_none()).then_some(in_terminal);
+                }
+            }
+            CommandKind::Terminal => {
+                self.terminal_choice = choice;
+                if choice != CommandChoice::Custom {
+                    self.config.terminal = argv;
+                    self.terminal = command_text(&self.config.terminal);
+                    self.terminal_error = None;
+                }
+            }
         }
     }
 }
@@ -369,8 +545,15 @@ impl App {
                     if draft.pending == Pending::Loading {
                         draft.focus_editor = true;
                     } else if draft.editable() {
-                        return iced::widget::operation::focus(EDITOR_INPUT);
+                        return Self::focus_editor_choice(draft);
                     }
+                }
+            }
+            SettingsMessage::EditConfig => {
+                if !self.saving_settings()
+                    && !self.confirm_settings_discard(DiscardTarget::EditConfig)
+                {
+                    return self.edit_config();
                 }
             }
             SettingsMessage::Cancel => {
@@ -389,12 +572,33 @@ impl App {
                 let Some(target) = self.settings.as_ref().and_then(|draft| draft.discard) else {
                     return Task::none();
                 };
-                self.leave_settings();
-                if let DiscardTarget::Window(id) = target {
-                    return self.request_close(id);
+                match target {
+                    DiscardTarget::Revert => {
+                        if let Some(draft) = &mut self.settings {
+                            draft.discard = None;
+                        }
+                        return self.load_settings(false);
+                    }
+                    DiscardTarget::EditConfig => return self.edit_config(),
+                    DiscardTarget::Settings => self.leave_settings(),
+                    DiscardTarget::Window(id, confirmed) => {
+                        self.leave_settings();
+                        return if confirmed {
+                            window::close(id)
+                        } else {
+                            self.request_close(id)
+                        };
+                    }
                 }
             }
-            SettingsMessage::Revert => return self.load_settings(false),
+            SettingsMessage::Revert => {
+                if self.settings.as_ref().is_some_and(|draft| {
+                    draft.pending == Pending::Idle && draft.folder_picker.is_none()
+                }) && !self.confirm_settings_discard(DiscardTarget::Revert)
+                {
+                    return self.load_settings(false);
+                }
+            }
             SettingsMessage::ReloadKeepEdits => return self.load_settings(true),
             SettingsMessage::Save => return self.save_settings(),
             SettingsMessage::Loaded(revision, keep_edits, result)
@@ -404,8 +608,18 @@ impl App {
             }
             SettingsMessage::Validated(revision, result) if revision == self.settings_revision => {
                 if let Some(draft) = &mut self.settings {
+                    draft.upstreams_loading = false;
                     match result {
-                        Ok(problems) => draft.problems = problems,
+                        Ok(Validation {
+                            problems,
+                            upstreams,
+                        }) => {
+                            draft.problems = problems;
+                            if let Some((source, names)) = upstreams {
+                                draft.upstream_source = Some(source);
+                                draft.upstreams = names;
+                            }
+                        }
                         Err(error) => draft.validation_error = Some(error),
                     }
                 }
@@ -413,11 +627,35 @@ impl App {
             SettingsMessage::Saved(revision, result) if revision == self.settings_revision => {
                 return self.finish_settings_save(result);
             }
+            SettingsMessage::OpenChoices(kind) => {
+                if let Some(draft) = self.settings.as_mut().filter(|draft| draft.editable()) {
+                    draft.open_choices = (draft.open_choices != Some(kind)).then_some(kind);
+                }
+            }
+            SettingsMessage::ChooseFolder(field) => return self.choose_folder(field),
+            SettingsMessage::FolderChosen(revision, field, folder) => {
+                if let Some(draft) = &mut self.settings
+                    && draft.folder_picker == Some(revision)
+                {
+                    draft.folder_picker = None;
+                    if let Some(folder) = folder {
+                        draft.set_folder(field, folder);
+                    }
+                    return self.validate_settings();
+                }
+            }
             message @ (SettingsMessage::Text(..)
+            | SettingsMessage::ChooseCommand(..)
+            | SettingsMessage::Socket(..)
+            | SettingsMessage::Upstream(..)
+            | SettingsMessage::Personal(..)
             | SettingsMessage::Toggle(..)
-            | SettingsMessage::Add(..)
-            | SettingsMessage::Remove(..)
-            | SettingsMessage::Item(..)) => {
+            | SettingsMessage::ShowPattern
+            | SettingsMessage::PatternInput(_)
+            | SettingsMessage::SubmitPattern
+            | SettingsMessage::CancelPattern
+            | SettingsMessage::RemovePattern(_)
+            | SettingsMessage::RemoveReference(_)) => {
                 if let Some(draft) = &mut self.settings
                     && draft.editable()
                 {
@@ -442,12 +680,52 @@ impl App {
             return false;
         };
         if draft.pending != Pending::Saving && draft.dirty() {
-            if draft.discard.is_none() || matches!(target, DiscardTarget::Window(_)) {
+            if draft.discard.is_none() || matches!(target, DiscardTarget::Window(..)) {
                 draft.discard = Some(target);
             }
             return true;
         }
         false
+    }
+
+    fn edit_config(&mut self) -> Task<Message> {
+        let Some(path) = self.settings.as_ref().and_then(|draft| draft.path.clone()) else {
+            return Task::none();
+        };
+        self.leave_settings();
+        self.open_file(path, true)
+    }
+
+    fn choose_folder(&mut self, field: FolderField) -> Task<Message> {
+        let Some(draft) = self.settings.as_ref().filter(|draft| draft.editable()) else {
+            return Task::none();
+        };
+        let folder = match field {
+            FolderField::Projects => self
+                .args
+                .root
+                .clone()
+                .or_else(|| draft.config.resolved_projects_root()),
+            FolderField::Source => Some(draft.config.resolved_source_dir(management::built_from())),
+            FolderField::Reference => draft.config.resolved_projects_root(),
+        };
+        let revision = self.next_settings_revision();
+        if let Some(draft) = &mut self.settings {
+            draft.folder_picker = Some(revision);
+        }
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new().set_title(field.title());
+                if let Some(folder) = folder {
+                    dialog = dialog.set_directory(folder);
+                }
+                dialog
+                    .pick_folder()
+                    .await
+                    .map(|folder| folder.path().to_owned())
+            },
+            move |folder| Message::Settings(SettingsMessage::FolderChosen(revision, field, folder)),
+        )
     }
 
     fn leave_settings(&mut self) {
@@ -476,8 +754,11 @@ impl App {
         draft.pending = Pending::Loading;
         let revision = self.next_settings_revision();
         let args = self.args.clone();
+        let builtin = self.prefers_builtin_editor();
         Task::perform(
-            worker::run("load settings", move || Box::new(Settings::load(&args))),
+            worker::run("load settings", move || {
+                Box::new(Settings::load(&args, builtin))
+            }),
             move |result| Message::Settings(SettingsMessage::Loaded(revision, keep_edits, result)),
         )
     }
@@ -504,22 +785,52 @@ impl App {
         if keep_edits {
             loaded.reapply(previous);
         }
-        loaded.discard = previous.discard;
+        let discard = previous.discard;
+        loaded.discard = discard.filter(|_| loaded.dirty());
+        if loaded.discard.is_none()
+            && let Some(DiscardTarget::Window(id, confirmed)) = discard
+        {
+            self.leave_settings();
+            return if confirmed {
+                window::close(id)
+            } else {
+                self.request_close(id)
+            };
+        }
         let validate = loaded.original.is_some();
-        let focus = previous.focus_editor && loaded.editable();
+        let focus = if previous.focus_editor && loaded.editable() {
+            Self::focus_editor_choice(&mut loaded)
+        } else {
+            Task::none()
+        };
         self.settings = Some(*loaded);
+        self.refresh_remote_suggestions();
         Task::batch([
             if validate {
                 self.validate_settings()
             } else {
                 Task::none()
             },
-            if focus {
-                iced::widget::operation::focus(EDITOR_INPUT)
-            } else {
-                Task::none()
-            },
+            focus,
         ])
+    }
+
+    pub(super) fn refresh_remote_suggestions(&mut self) {
+        if let Some(draft) = &mut self.settings
+            && let Some(snapshot) = &self.snapshot
+        {
+            draft.choices.remotes =
+                forgebraid_core::detect::remote_suggestions(&snapshot.catalogue, &draft.config);
+        }
+    }
+
+    fn focus_editor_choice(draft: &mut Settings) -> Task<Message> {
+        if draft.editor_choice == CommandChoice::Custom {
+            iced::widget::operation::focus(EDITOR_INPUT)
+        } else {
+            draft.open_choices = Some(CommandKind::Editor);
+            Task::none()
+        }
     }
 
     fn validate_settings(&mut self) -> Task<Message> {
@@ -529,11 +840,27 @@ impl App {
         draft.problems.clear();
         draft.validation_error = None;
         let config = draft.config.clone();
+        let source = choices::source_path(&config);
+        let refresh_source = if source != draft.upstream_source {
+            draft.upstreams.clear();
+            draft.upstream_source = None;
+            source
+        } else {
+            None
+        };
+        draft.upstreams_loading = refresh_source.is_some();
         let revision = self.next_settings_revision();
         let (task, handle) = Task::perform(
             async move {
                 tokio::time::sleep(Duration::from_millis(180)).await;
-                worker::run("validate settings", move || config.problems()).await
+                worker::run("validate settings", move || Validation {
+                    problems: config.problems(),
+                    upstreams: refresh_source.map(|source| {
+                        let names = choices::source_remotes(&source);
+                        (source, names)
+                    }),
+                })
+                .await
             },
             move |result| Message::Settings(SettingsMessage::Validated(revision, result)),
         )
@@ -553,6 +880,11 @@ impl App {
             return Task::none();
         };
         let config = settings.config.clone();
+        if config == original {
+            self.finish_editor_preference();
+            self.leave_settings();
+            return Task::none();
+        }
         settings.pending = Pending::Saving;
         settings.error = None;
         let revision = self.next_settings_revision();
@@ -593,7 +925,21 @@ impl App {
             }
         };
 
+        self.finish_editor_preference();
         self.leave_settings();
+        self.apply_config(config)
+    }
+
+    fn finish_editor_preference(&mut self) {
+        if let Some(settings) = &self.settings
+            && self.prefers_builtin_editor() != settings.builtin
+        {
+            self.layout.preferences.built_in_editor = settings.builtin;
+            self.save_layout();
+        }
+    }
+
+    pub(super) fn apply_config(&mut self, config: Config) -> Task<Message> {
         self.selection_changed();
         self.config_revision += 1;
         for activity in self.activity.values_mut() {

@@ -1,12 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use iced::alignment::Vertical;
-use iced::widget::{checkbox, column, container, pick_list, row, space, tooltip};
+use iced::widget::{checkbox, column, combo_box, container, pick_list, row, space, tooltip};
 use iced::{Element, Fill, Font};
 
 use crate::app::{
-    App, DiscardTarget, EDITOR_INPUT, ListField, Message, Pending, Settings,
-    SettingsMessage as Edit, TextField, ToggleField,
+    App, CommandChoice, CommandKind, DiscardTarget, EDITOR_INPUT, FolderField, Message, Pending,
+    Settings, SettingsMessage as Edit, SocketChoice, TextField, ToggleField,
 };
 use crate::theme::ThemeChoice;
 
@@ -14,7 +14,7 @@ use super::design::*;
 
 pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
     if let Some(target) = draft.discard {
-        let close_window = matches!(target, DiscardTarget::Window(_));
+        let close_window = matches!(target, DiscardTarget::Window(..));
         return container(
             column![
                 row![
@@ -24,10 +24,15 @@ pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
                 .spacing(8)
                 .align_y(Vertical::Center),
                 caption(
-                    if close_window {
-                        "Your settings edits will be lost when the window closes."
-                    } else {
-                        "Your settings edits will be lost when you leave Settings."
+                    match target {
+                        DiscardTarget::Window(..) =>
+                            "Your settings edits will be lost when the window closes.",
+                        DiscardTarget::Revert =>
+                            "Reload the saved settings and discard your edits.",
+                        DiscardTarget::EditConfig =>
+                            "Your unsaved form edits will be discarded before opening config.toml.",
+                        DiscardTarget::Settings =>
+                            "Your settings edits will be lost when you leave Settings.",
                     },
                     BODY,
                 ),
@@ -61,7 +66,7 @@ pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
         .as_deref()
         .map_or_else(|| "No config path".into(), path_text);
     let edit = draft.editable();
-    let idle = draft.pending == Pending::Idle;
+    let idle = draft.pending == Pending::Idle && draft.folder_picker.is_none();
     let reference_roots = config.reference_roots.as_ref();
     let project_hint = app.root_override().map(|path| {
         inline_path(
@@ -79,46 +84,128 @@ pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
     .style(picker_style)
     .padding([8, 8]);
     let body = column![
-        group("Appearance", row![heading("Theme", BODY), theme]
-            .spacing(12).align_y(Vertical::Center).into()),
-        group("Editor and terminal", column![
-            field(draft, "Editor command", "editor", "Use $VISUAL or $EDITOR", &draft.editor, TextField::Editor),
-            caption("Use {path} as a whole argument to place the path. Otherwise ForgeBraid appends it.", SMALL),
-            checkbox(config.editor_in_terminal.unwrap_or(config.editor.is_none()))
+        group(
+            "Appearance",
+            row![heading("Theme", BODY), theme]
+                .spacing(12)
+                .align_y(Vertical::Center)
+                .into()
+        ),
+        group(
+            "Editor and terminal",
+            column![
+                command_picker(draft, CommandKind::Editor),
+                (draft.editor_choice == CommandChoice::Custom).then(|| field(
+                    draft,
+                    "Advanced / custom command",
+                    "editor",
+                    "Editor command with optional {path}",
+                    &draft.editor,
+                    TextField::Editor,
+                )),
+                (draft.editor_choice != CommandChoice::Custom).then(|| issues(draft, "editor")),
+                checkbox(
+                    draft.editor_choice != CommandChoice::BuiltIn
+                        && config.editor_in_terminal.unwrap_or(config.editor.is_none())
+                )
                 .label("Open editor in terminal")
                 .text_size(BODY)
-                .on_toggle_maybe(edit.then_some(|enabled| Message::Settings(Edit::Toggle(ToggleField::EditorInTerminal, enabled)))),
-            issues(draft, "editor_in_terminal"),
-            field(draft, "Terminal command", "terminal", "kitty", &draft.terminal, TextField::Terminal),
-            caption("Use {dir}, {title} and {class} as whole arguments. ForgeBraid appends the command to run.", SMALL),
-            field(draft, "Tmux socket", "tmux_socket", "Default socket", config.tmux_socket.as_deref().unwrap_or(""), TextField::TmuxSocket),
-            checkbox(config.launch_via_shell())
-                .label("Launch agents through an interactive shell")
-                .text_size(BODY)
-                .on_toggle_maybe(edit.then_some(|enabled| Message::Settings(Edit::Toggle(ToggleField::LaunchViaShell, enabled)))),
-        ].spacing(8).into()),
-        group("Catalogue", column![
-            path_field(draft, "Projects folder", "projects_root", "Default projects folder", config.projects_root.as_deref(), TextField::ProjectsRoot),
-            project_hint,
-            list(draft, "Personal remotes", "personal_remotes", "Host or host/owner, e.g. github.com/alice", ListField::PersonalRemotes, config.personal_remotes.iter().cloned()),
-        ].spacing(12).into()),
-        group("Reference search", column![
-            checkbox(reference_roots.is_none())
-                .label("Use default reference locations")
-                .text_size(BODY)
-                .on_toggle_maybe(edit.then_some(|enabled| Message::Settings(Edit::Toggle(ToggleField::DefaultReferenceRoots, enabled)))),
-            reference_roots.map(|roots| list(draft, "Reference locations", "reference_roots", "Path to a folder or file", ListField::ReferenceRoots, roots.iter().map(PathBuf::as_path).map(path_text))),
-        ].spacing(8).into()),
-        group("ForgeBraid builds", column![
-            path_field(draft, "Source folder", "source_dir", "Source used for this build", config.source_dir.as_deref(), TextField::SourceDir),
-            field(draft, "Upstream remote", "upstream_remote", "Default upstream", config.upstream_remote.as_deref().unwrap_or(""), TextField::UpstreamRemote),
-        ].spacing(12).into()),
-    ].spacing(16);
+                .on_toggle_maybe(
+                    (edit && draft.editor_choice == CommandChoice::Custom).then_some(|enabled| {
+                        Message::Settings(Edit::Toggle(ToggleField::EditorInTerminal, enabled))
+                    })
+                ),
+                draft.builtin.then(|| caption(
+                    "External editor for folders and fallback: ".to_owned()
+                        + &if draft.editor.is_empty() {
+                            "$VISUAL/$EDITOR".into()
+                        } else {
+                            draft.editor.clone()
+                        },
+                    SMALL
+                )),
+                command_picker(draft, CommandKind::Terminal),
+                (draft.terminal_choice == CommandChoice::Custom).then(|| field(
+                    draft,
+                    "Advanced / custom command",
+                    "terminal",
+                    "Terminal command with optional {dir}, {title}, {class}",
+                    &draft.terminal,
+                    TextField::Terminal,
+                )),
+                (draft.terminal_choice != CommandChoice::Custom).then(|| issues(draft, "terminal")),
+                socket_picker(draft),
+                checkbox(config.launch_via_shell())
+                    .label("Launch agents through an interactive shell")
+                    .text_size(BODY)
+                    .on_toggle_maybe(edit.then_some(|enabled| Message::Settings(Edit::Toggle(
+                        ToggleField::LaunchViaShell,
+                        enabled
+                    )))),
+            ]
+            .spacing(8)
+            .into()
+        ),
+        group(
+            "Catalogue",
+            column![
+                path_field(
+                    draft,
+                    "Projects folder",
+                    "projects_root",
+                    "Default projects folder",
+                    config.projects_root.as_deref(),
+                    TextField::ProjectsRoot,
+                    FolderField::Projects
+                ),
+                project_hint,
+                personal_remotes(draft),
+            ]
+            .spacing(12)
+            .into()
+        ),
+        group(
+            "Reference search",
+            column![
+                checkbox(reference_roots.is_none())
+                    .label("Use default reference locations")
+                    .text_size(BODY)
+                    .on_toggle_maybe(edit.then_some(|enabled| Message::Settings(Edit::Toggle(
+                        ToggleField::DefaultReferenceRoots,
+                        enabled
+                    )))),
+                reference_roots.map(|roots| reference_locations(draft, roots)),
+            ]
+            .spacing(8)
+            .into()
+        ),
+        group(
+            "ForgeBraid builds",
+            column![
+                path_field(
+                    draft,
+                    "Source folder",
+                    "source_dir",
+                    "Source used for this build",
+                    config.source_dir.as_deref(),
+                    TextField::SourceDir,
+                    FolderField::Source
+                ),
+                upstream_picker(draft),
+            ]
+            .spacing(12)
+            .into()
+        ),
+    ]
+    .spacing(16);
     column![
         container(
             row![
                 heading("Settings", TITLE),
                 space::horizontal(),
+                header_action(Icon::Editor, "Edit config.toml").on_press_maybe(
+                    (idle && draft.path.is_some()).then_some(Message::Settings(Edit::EditConfig))
+                ),
                 header_action(Icon::Rollback, "Revert")
                     .on_press_maybe(idle.then_some(Message::Settings(Edit::Revert))),
                 header_action(Icon::Back, "Cancel").on_press_maybe(
@@ -146,6 +233,11 @@ pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
                         Pending::Saving =>
                             Some(status_line(Icon::Pending, "Saving settings…", BODY)),
                     },
+                    draft.folder_picker.is_some().then(|| status_line(
+                        Icon::Pending,
+                        "Choosing a folder…",
+                        BODY
+                    )),
                     draft
                         .error
                         .as_ref()
@@ -195,16 +287,26 @@ fn path_field<'a>(
     key: &'static str,
     placeholder: &'static str,
     value: Option<&Path>,
-    field_kind: TextField,
+    field: TextField,
+    folder: FolderField,
 ) -> Element<'a, Message> {
-    field(
-        draft,
-        label,
-        key,
-        placeholder,
-        &value.map(path_text).unwrap_or_default(),
-        field_kind,
-    )
+    let path = value.map(path_text).unwrap_or_default();
+    column![
+        heading(label, BODY),
+        row![
+            text_field(draft, placeholder, &path, field),
+            action(Icon::FolderOpen, "Browse…").on_press_maybe(
+                draft
+                    .editable()
+                    .then_some(Message::Settings(Edit::ChooseFolder(folder)))
+            ),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+        issues(draft, key),
+    ]
+    .spacing(4)
+    .into()
 }
 
 fn field<'a>(
@@ -215,6 +317,21 @@ fn field<'a>(
     value: &str,
     field: TextField,
 ) -> Element<'a, Message> {
+    column![
+        heading(label, BODY),
+        text_field(draft, placeholder, value, field),
+        issues(draft, key)
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn text_field<'a>(
+    draft: &Settings,
+    placeholder: &str,
+    value: &str,
+    field: TextField,
+) -> iced::widget::TextInput<'a, Message> {
     let mut entry = input(placeholder, value).font(Font::MONOSPACE);
     if matches!(field, TextField::Editor) {
         entry = entry.id(EDITOR_INPUT);
@@ -222,49 +339,351 @@ fn field<'a>(
     if draft.editable() {
         entry = entry.on_input(move |value| Message::Settings(Edit::Text(field, value)));
     }
-    column![heading(label, BODY), entry, issues(draft, key)]
-        .spacing(4)
-        .into()
+    entry
 }
 
-fn list<'a>(
-    draft: &'a Settings,
-    label: &'static str,
-    key: &'static str,
-    placeholder: &'static str,
-    field: ListField,
-    items: impl Iterator<Item = String>,
-) -> Element<'a, Message> {
-    let edit = draft.editable();
-    let rows = column(items.enumerate().map(|(index, value)| {
-        let mut entry = input(placeholder, &value).font(Font::MONOSPACE);
-        if edit {
-            entry = entry.on_input(move |value| Message::Settings(Edit::Item(field, index, value)));
-        }
-        row![
-            entry,
-            action(Icon::Remove, "Remove")
-                .on_press_maybe(edit.then_some(Message::Settings(Edit::Remove(field, index)))),
-        ]
-        .spacing(8)
-        .align_y(Vertical::Center)
-        .into()
-    }))
-    .spacing(4);
+fn command_picker(draft: &Settings, kind: CommandKind) -> Element<'_, Message> {
+    let (label, selected, icon) = match kind {
+        CommandKind::Editor => ("Editor", draft.editor_choice, Icon::Editor),
+        CommandKind::Terminal => ("Terminal", draft.terminal_choice, Icon::Terminal),
+    };
+    let installed = draft.choices.commands(kind);
+    let special = [
+        (CommandChoice::BuiltIn, "Built-in editor"),
+        (CommandChoice::Environment, "$VISUAL/$EDITOR"),
+    ];
+    let options = special
+        .into_iter()
+        .filter(|_| kind == CommandKind::Editor)
+        .map(|(choice, label)| (choice, label.to_owned(), true))
+        .chain(installed.iter().map(|choice| {
+            let label = match (choice.id, choice.installed.is_some()) {
+                ("kitty", true) => "kitty (default)".into(),
+                ("kitty", false) => "kitty (default, not found)".into(),
+                (_, true) => choice.name.to_owned(),
+                (_, false) => format!("{} (not found)", choice.name),
+            };
+            (
+                CommandChoice::Known(choice.id),
+                label,
+                choice.installed.is_some() || choice.id == "kitty",
+            )
+        }))
+        .chain([(CommandChoice::Custom, "Custom…".into(), true)])
+        .collect::<Vec<_>>();
+    let selected_name = options
+        .iter()
+        .find(|(choice, _, _)| *choice == selected)
+        .map(|(_, label, _)| label.clone())
+        .unwrap_or_default();
     column![
-        row![
-            heading(label, BODY),
-            space::horizontal(),
-            action(Icon::Stage, "Add")
-                .on_press_maybe(edit.then_some(Message::Settings(Edit::Add(field)))),
-        ]
-        .align_y(Vertical::Center),
-        caption(placeholder, SMALL),
-        rows,
-        issues(draft, key),
+        heading(label, BODY),
+        action(Icon::Expanded, selected_name)
+            .width(Fill)
+            .style(choice_button_style)
+            .on_press_maybe(
+                draft
+                    .editable()
+                    .then_some(Message::Settings(Edit::OpenChoices(kind)))
+            ),
+        (draft.open_choices == Some(kind)).then(|| {
+            container(
+                scroll_area(column(options.into_iter().map(
+                    |(choice, label, available)| {
+                        labeled_action(
+                            if selected == choice {
+                                Icon::Confirm
+                            } else {
+                                icon
+                            },
+                            label,
+                            BODY,
+                            Face::Panel.selected(selected == choice),
+                        )
+                        .width(Fill)
+                        .on_press_maybe(
+                            (draft.editable() && available)
+                                .then_some(Message::Settings(Edit::ChooseCommand(kind, choice))),
+                        )
+                        .into()
+                    },
+                )))
+                .height(200),
+            )
+            .width(Fill)
+            .style(surface)
+        }),
     ]
     .spacing(4)
     .into()
+}
+
+fn choice_button_style(
+    theme: &iced::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    let mut style = Face::Panel.button(theme, status);
+    let palette = theme.extended_palette();
+    style.border = style.border.width(1).color(palette.background.strong.color);
+    style
+}
+
+fn socket_picker(draft: &Settings) -> Element<'_, Message> {
+    let selected = SocketChoice(draft.config.tmux_socket.clone());
+    let socket: Element<'_, Message> = if draft.editable() {
+        combo_box(
+            &draft.choices.sockets,
+            "Choose or enter a socket name",
+            Some(&selected),
+            |choice| Message::Settings(Edit::Socket(choice)),
+        )
+        .on_input(|value| Message::Settings(Edit::Text(TextField::TmuxSocket, value)))
+        .padding(8)
+        .size(BODY)
+        .width(Fill)
+        .into()
+    } else {
+        input("Default", &selected.to_string()).into()
+    };
+    column![
+        heading("Tmux socket", BODY),
+        socket,
+        issues(draft, "tmux_socket")
+    ]
+    .spacing(4)
+    .into()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Upstream {
+    Default,
+    Remote(String),
+    Missing(String),
+}
+
+impl std::fmt::Display for Upstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default => f.write_str("Default"),
+            Self::Remote(name) => f.write_str(name),
+            Self::Missing(name) => write!(f, "{name} (not found)"),
+        }
+    }
+}
+
+fn upstream_picker(draft: &Settings) -> Element<'_, Message> {
+    let selected = draft
+        .config
+        .upstream_remote
+        .as_ref()
+        .map_or(Upstream::Default, |name| {
+            if draft.upstreams.contains(name) {
+                Upstream::Remote(name.clone())
+            } else {
+                Upstream::Missing(name.clone())
+            }
+        });
+    let mut options = vec![Upstream::Default];
+    options.extend(draft.upstreams.iter().cloned().map(Upstream::Remote));
+    if !options.contains(&selected) {
+        options.push(selected.clone());
+    }
+    let picker: Element<'_, Message> = if draft.editable() && !draft.upstreams_loading {
+        pick_list(options, Some(selected), |remote| {
+            Message::Settings(Edit::Upstream(match remote {
+                Upstream::Default => None,
+                Upstream::Remote(name) | Upstream::Missing(name) => Some(name),
+            }))
+        })
+        .width(Fill)
+        .padding(8)
+        .text_size(BODY)
+        .text_line_height(PICKER_LINE)
+        .style(picker_style)
+        .into()
+    } else {
+        input("Default", &selected.to_string()).into()
+    };
+    column![
+        heading("Upstream remote", BODY),
+        picker,
+        if draft.upstreams_loading {
+            Some(status_line(Icon::Pending, "Reading source remotes…", SMALL))
+        } else {
+            draft
+                .upstreams
+                .is_empty()
+                .then(|| caption("No remotes found in the source repository.", SMALL).into())
+        },
+        issues(draft, "upstream_remote"),
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn reference_locations<'a>(
+    draft: &'a Settings,
+    roots: &'a [std::path::PathBuf],
+) -> Element<'a, Message> {
+    let edit = draft.editable();
+    column![
+        row![
+            heading("Reference locations", BODY),
+            space::horizontal(),
+            action(Icon::FolderOpen, "Add folder…").on_press_maybe(edit.then_some(
+                Message::Settings(Edit::ChooseFolder(FolderField::Reference))
+            )),
+        ]
+        .align_y(Vertical::Center),
+        column(roots.iter().enumerate().map(|(index, path)| {
+            row![
+                inline_path(path_text(path), tooltip::Position::Bottom),
+                space::horizontal(),
+                action(Icon::Remove, "Remove").on_press_maybe(
+                    edit.then_some(Message::Settings(Edit::RemoveReference(index)))
+                ),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center)
+            .into()
+        })),
+        issues(draft, "reference_roots"),
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn personal_remotes(draft: &Settings) -> Element<'_, Message> {
+    let edit = draft.editable();
+    let suggestions = &draft.choices.remotes;
+    let mut owners = std::collections::HashMap::<&str, Vec<_>>::new();
+    for suggestion in suggestions
+        .iter()
+        .filter(|suggestion| suggestion.owner.is_some())
+    {
+        owners.entry(&suggestion.host).or_default().push(suggestion);
+    }
+    let checklist =
+        column(
+            suggestions
+                .iter()
+                .filter(|suggestion| suggestion.owner.is_none())
+                .map(|host| {
+                    let all_personal = draft.has_pattern(&host.pattern);
+                    let host_toggle = personal_toggle(
+                        &host.pattern,
+                        format!("{} · {} projects · entire host", host.host, host.projects),
+                        all_personal,
+                        edit,
+                    );
+                    let owner_toggles =
+                        column(owners.remove(host.host.as_str()).into_iter().flatten().map(
+                            |owner| {
+                                personal_toggle(
+                                    &owner.pattern,
+                                    format!(
+                                        "{} · {} projects",
+                                        owner.owner.as_deref().unwrap_or_default(),
+                                        owner.projects
+                                    ),
+                                    all_personal || draft.has_pattern(&owner.pattern),
+                                    edit && !all_personal,
+                                )
+                            },
+                        ))
+                        .spacing(4);
+                    column![
+                        host_toggle,
+                        container(owner_toggles).padding(iced::Padding::ZERO.left(24))
+                    ]
+                    .spacing(4)
+                    .into()
+                }),
+        )
+        .spacing(10);
+    let existing = column(
+        draft
+            .config
+            .personal_remotes
+            .iter()
+            .enumerate()
+            .filter(|(_, pattern)| !draft.suggests_pattern(pattern))
+            .map(|(index, value)| {
+                row![
+                    mono(value.as_str()).width(Fill),
+                    action(Icon::Remove, "Remove").on_press_maybe(
+                        edit.then_some(Message::Settings(Edit::RemovePattern(index)))
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center)
+                .into()
+            }),
+    )
+    .spacing(4);
+    let new_pattern = draft.new_pattern.as_ref().map(|value| {
+        let mut field = input("Host or host/owner", value).font(Font::MONOSPACE);
+        if edit {
+            field = field
+                .on_input(|value| Message::Settings(Edit::PatternInput(value)))
+                .on_submit(Message::Settings(Edit::SubmitPattern));
+        }
+        column![
+            row![
+                field,
+                action(Icon::Stage, "Add")
+                    .style(primary)
+                    .on_press_maybe(edit.then_some(Message::Settings(Edit::SubmitPattern))),
+                action(Icon::Close, "Cancel")
+                    .on_press_maybe(edit.then_some(Message::Settings(Edit::CancelPattern))),
+            ]
+            .align_y(Vertical::Center)
+            .spacing(8),
+            draft
+                .pattern_error
+                .as_ref()
+                .map(|error| caption(error.as_str(), SMALL)),
+        ]
+        .spacing(4)
+    });
+    column![
+        row![
+            heading("Personal remotes", BODY),
+            space::horizontal(),
+            action(Icon::Stage, "Add pattern…").on_press_maybe(
+                (edit && draft.new_pattern.is_none())
+                    .then_some(Message::Settings(Edit::ShowPattern))
+            ),
+        ]
+        .align_y(Vertical::Center),
+        suggestions
+            .is_empty()
+            .then(|| caption("No hosted remotes found in the catalogue.", SMALL)),
+        new_pattern,
+        checklist,
+        existing,
+        issues(draft, "personal_remotes"),
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn personal_toggle(
+    pattern: &str,
+    label: String,
+    checked: bool,
+    enabled: bool,
+) -> Element<'static, Message> {
+    let pattern = pattern.to_owned();
+    checkbox(checked)
+        .label(label)
+        .text_size(BODY)
+        .on_toggle_maybe(
+            enabled.then_some(move |checked| {
+                Message::Settings(Edit::Personal(pattern.clone(), checked))
+            }),
+        )
+        .into()
 }
 
 fn issues<'a>(draft: &'a Settings, key: &'static str) -> Element<'a, Message> {

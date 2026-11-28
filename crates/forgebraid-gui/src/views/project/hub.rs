@@ -7,7 +7,7 @@ use forgebraid_core::hub::Attribution;
 use forgebraid_core::hub::instructions::{Relation, Scope, Via};
 use forgebraid_core::hub::launch::LaunchPlan;
 use forgebraid_core::hub::memory::{Location, MemoryReport, Problem};
-use iced::widget::{button, checkbox, column, row, tooltip};
+use iced::widget::{checkbox, column, container, pick_list, row, tooltip};
 use iced::{Element, Fill};
 
 use crate::agent_hub::{HubReport, OpenRequest};
@@ -20,50 +20,25 @@ use crate::views::design::*;
 pub(super) fn panel<'a>(
     project: &'a Project,
     activity: &'a ProjectActivity,
+    builtin: bool,
 ) -> Element<'a, Message> {
     let path = &project.path;
     let hub = &activity.hub;
     let enabled = !activity.opening && activity.pending_open.is_none() && !hub.loading;
-    let load = action_button(
-        path,
-        if hub.loading {
-            Icon::Pending
-        } else if hub.report.is_some() {
-            Icon::Refresh
-        } else {
-            Icon::Agent
-        },
-        if hub.loading {
-            "Loading agent hub…"
-        } else if hub.report.is_some() {
-            "Refresh agent hub"
-        } else {
-            "Load agent hub"
-        },
-        (!hub.loading && activity.pending_open.is_none()).then_some(ProjectMessage::LoadHub),
-    );
-    let confirmation = activity.pending_open.as_ref().map(|(id, request, _)| {
-        column![
-            notice("Work project", request.description()),
-            row![
-                action_button(
-                    path,
-                    Icon::Confirm,
-                    "Confirm",
-                    Some(ProjectMessage::ConfirmOpen(*id))
-                )
-                .style(primary),
-                action_button(
-                    path,
-                    Icon::Close,
-                    "Cancel",
-                    Some(ProjectMessage::CancelOpen)
-                ),
-            ]
-            .spacing(8),
-        ]
-        .spacing(8)
-    });
+    let load: Element<'_, Message> = if hub.loading {
+        status_line(Icon::Pending, "Loading agent hub…", BODY)
+    } else {
+        action_button(
+            path,
+            Icon::Refresh,
+            "Refresh agent hub",
+            activity
+                .pending_open
+                .is_none()
+                .then_some(ProjectMessage::LoadHub),
+        )
+        .into()
+    };
     let body = hub.report.as_ref().map(|result| match result {
         Ok(report) => {
             let target = path.clone();
@@ -72,11 +47,17 @@ pub(super) fn panel<'a>(
                 .on_toggle(move |enabled| {
                     Message::Project(target.clone(), ProjectMessage::ShowNonInteractive(enabled))
                 });
-            let agents =
-                column(Agent::ALL.into_iter().map(|agent| {
-                    agent_panel(path, agent, report, enabled, hub.show_non_interactive)
-                }))
-                .spacing(12);
+            let agents = column(Agent::ALL.into_iter().map(|agent| {
+                agent_panel(
+                    path,
+                    agent,
+                    report,
+                    enabled,
+                    hub.show_non_interactive,
+                    builtin,
+                )
+            }))
+            .spacing(12);
             column![
                 sessions_toggle,
                 (!report.sessions.ambiguous_with.is_empty()).then(|| notice(
@@ -91,19 +72,14 @@ pub(super) fn panel<'a>(
                 )),
                 agents,
                 drift(path, report, hub.expanded_drift),
-                memory(path, &report.memory, enabled),
+                memory(path, &report.memory, enabled, builtin),
             ]
             .spacing(12)
             .into()
         }
         Err(error) => error_notice("Could not load agent hub", error),
     });
-    section(
-        "Agent hub",
-        column![load.style(primary), confirmation, body]
-            .spacing(8)
-            .into(),
-    )
+    section("Agent hub", column![load, body].spacing(8).into())
 }
 
 fn agent_panel<'a>(
@@ -112,6 +88,7 @@ fn agent_panel<'a>(
     report: &'a HubReport,
     enabled: bool,
     include_non_interactive: bool,
+    builtin: bool,
 ) -> Element<'a, Message> {
     let status = report
         .instructions
@@ -151,7 +128,7 @@ fn agent_panel<'a>(
                             .to_string(),
                         tooltip::Position::Bottom,
                     ),
-                    edit_button(&contained, &file.path, enabled),
+                    edit_button(&contained, &file.path, enabled, builtin),
                 ]
                 .spacing(8)
                 .align_y(iced::Center)
@@ -264,13 +241,14 @@ fn agent_panel<'a>(
             ]
             .spacing(4)
             .width(Fill),
-            launch_button(
+            (session.live.is_none() && !session.live_unverified).then(|| launch_button(
                 path,
                 Icon::Resume,
                 "Resume",
                 report.resume_plan(index),
-                enabled
-            ),
+                enabled,
+                outlined,
+            )),
         ]
         .spacing(8)
         .width(Fill)
@@ -282,35 +260,85 @@ fn agent_panel<'a>(
     } else {
         session_rows.into()
     };
-    column![
-        row![
-            heading(agent.name(), SECTION).width(Fill),
-            launch_button(
-                path,
-                Icon::Terminal,
-                "New session",
-                report
-                    .new_sessions
-                    .get(&agent)
-                    .map(|plan| plan.as_ref().map_err(String::as_str)),
-                enabled
-            ),
+    let live_count = report.live_count(agent);
+    let last = report
+        .sessions
+        .sessions
+        .iter()
+        .position(|session| session.agent == agent && session.interactive);
+    let launch_area = container(
+        column![
+            heading(agent.name(), SECTION),
+            row![
+                launch_button(
+                    path,
+                    Icon::Terminal,
+                    format!("Start {}", agent.name()),
+                    report
+                        .new_sessions
+                        .get(&agent)
+                        .map(|plan| plan.as_ref().map_err(String::as_str)),
+                    enabled,
+                    primary,
+                ),
+                launch_button(
+                    path,
+                    Icon::Resume,
+                    "Continue last",
+                    last.and_then(|index| report.resume_plan(index)),
+                    enabled,
+                    outlined,
+                ),
+                badge(
+                    Icon::Verify,
+                    if status.is_some_and(|status| status.configured) {
+                        "Configured"
+                    } else {
+                        "No configuration detected"
+                    },
+                    if status.is_some_and(|status| status.configured) {
+                        Tone::Success
+                    } else {
+                        Tone::Neutral
+                    },
+                ),
+                badge(
+                    Icon::Conflict,
+                    status
+                        .and_then(|status| status.trust_level.as_deref())
+                        .map(|level| format!("Trust: {level}"))
+                        .unwrap_or_else(|| match status.and_then(|status| status.trusted) {
+                            Some(true) => "Trusted".into(),
+                            Some(false) => "Trust required".into(),
+                            None => "Trust unknown".into(),
+                        }),
+                    if status.and_then(|status| status.trusted) == Some(false) {
+                        Tone::Warning
+                    } else {
+                        Tone::Neutral
+                    },
+                ),
+                badge(
+                    Icon::Terminal,
+                    format!("{live_count} live"),
+                    if live_count > 0 {
+                        Tone::Success
+                    } else {
+                        Tone::Neutral
+                    }
+                ),
+            ]
+            .align_y(iced::Center)
+            .spacing(8)
+            .wrap(),
         ]
-        .spacing(8)
-        .align_y(iced::Center),
-        status.and_then(|status| status
-            .trust_level
-            .as_deref()
-            .map(|level| caption(format!("Trust: {level}"), SMALL))
-            .or_else(|| status.trusted.map(|trusted| caption(
-                if trusted { "Trusted" } else { "Trust required" },
-                SMALL
-            )))),
-        if status.is_some_and(|status| status.configured) {
-            badge(Icon::Verify, "Configured", Tone::Success)
-        } else {
-            empty("No configuration detected", SMALL)
-        },
+        .spacing(8),
+    )
+    .style(surface)
+    .padding(8)
+    .width(Fill);
+    column![
+        launch_area,
         heading("Instruction files", SMALL),
         (!report
             .instructions
@@ -332,8 +360,8 @@ fn agent_panel<'a>(
 
 fn live_status(status: Option<&str>, attached: Option<bool>) -> String {
     let attachment = match attached {
-        Some(true) => "Attached",
-        Some(false) => "Detached",
+        Some(true) => "Live · Attached",
+        Some(false) => "Live · Detached",
         None => "Live",
     };
     status.filter(|status| !status.is_empty()).map_or_else(
@@ -345,15 +373,16 @@ fn live_status(status: Option<&str>, attached: Option<bool>) -> String {
 fn launch_button(
     path: &Path,
     icon: Icon,
-    label: &'static str,
+    label: impl iced::widget::text::IntoFragment<'static>,
     plan: Option<Result<&Arc<LaunchPlan>, &str>>,
     enabled: bool,
+    style: fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style,
 ) -> Element<'static, Message> {
     let request = plan
         .and_then(Result::ok)
         .filter(|_| enabled)
         .map(|plan| ProjectMessage::HubOpen(OpenRequest::Launch(Arc::clone(plan))));
-    let button = action_button(path, icon, label, request);
+    let button = action_button(path, icon, label, request).style(style);
     let preview = match plan {
         Some(Ok(plan)) => display_error(
             plan.argv
@@ -368,12 +397,121 @@ fn launch_button(
     with_hint(button, mono_text(preview), tooltip::Position::Bottom)
 }
 
-fn edit_button(path: &Path, file: &Path, enabled: bool) -> button::Button<'static, Message> {
-    action_button(
-        path,
-        Icon::Editor,
-        "Open in editor",
-        enabled.then(|| ProjectMessage::HubOpen(OpenRequest::EditFile(file.to_owned()))),
+fn edit_button(
+    path: &Path,
+    file: &Path,
+    enabled: bool,
+    builtin: bool,
+) -> Element<'static, Message> {
+    row![
+        action_button(
+            path,
+            Icon::Editor,
+            if builtin { "Open in editor" } else { "Edit" },
+            enabled.then(|| ProjectMessage::EditFile(file.to_owned())),
+        ),
+        (!builtin).then(|| action_button(
+            path,
+            Icon::Terminal,
+            "Open in editor",
+            enabled.then(|| ProjectMessage::HubOpen(OpenRequest::EditFile(file.to_owned()))),
+        )),
+    ]
+    .spacing(4)
+    .into()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AgentOption(Agent);
+
+impl std::fmt::Display for AgentOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.name())
+    }
+}
+
+pub(super) fn shortcut(path: &Path, activity: &ProjectActivity) -> Element<'static, Message> {
+    let report = activity
+        .hub
+        .report
+        .as_ref()
+        .and_then(|result| result.as_ref().ok());
+    let favorite = report.map(|report| report.most_used_agent());
+    let enabled = !activity.opening && activity.pending_open.is_none();
+    let options: Vec<_> = Agent::ALL
+        .into_iter()
+        .filter(|agent| Some(*agent) != favorite)
+        .map(AgentOption)
+        .collect();
+    let target = path.to_owned();
+    let primary_button = if let Some((report, agent)) = report.zip(favorite) {
+        launch_button(
+            path,
+            Icon::Terminal,
+            format!("Start {}", agent.name()),
+            report
+                .new_sessions
+                .get(&agent)
+                .map(|plan| plan.as_ref().map_err(String::as_str)),
+            enabled,
+            primary,
+        )
+    } else {
+        action_button(
+            path,
+            Icon::Terminal,
+            "Start most-used agent",
+            enabled.then_some(ProjectMessage::HubOpen(OpenRequest::Start(None))),
+        )
+        .style(primary)
+        .into()
+    };
+    row![
+        primary_button,
+        enabled.then(|| pick_list(options, None::<AgentOption>, move |option| {
+            Message::Project(
+                target.clone(),
+                ProjectMessage::HubOpen(OpenRequest::Start(Some(option.0))),
+            )
+        })
+        .placeholder("Other agents")
+        .padding([8, 8])
+        .text_size(SMALL)
+        .text_line_height(PICKER_LINE)
+        .style(picker_style)),
+    ]
+    .align_y(iced::Center)
+    .spacing(2)
+    .into()
+}
+
+pub(super) fn confirmation<'a>(
+    path: &Path,
+    activity: &'a ProjectActivity,
+) -> Option<Element<'a, Message>> {
+    let (id, request, _) = activity.pending_open.as_ref()?;
+    Some(
+        column![
+            notice("Work project", request.description(path)),
+            row![
+                action_button(
+                    path,
+                    Icon::Confirm,
+                    "Confirm",
+                    Some(ProjectMessage::ConfirmOpen(*id))
+                )
+                .style(primary),
+                action_button(
+                    path,
+                    Icon::Close,
+                    "Cancel",
+                    Some(ProjectMessage::CancelOpen)
+                ),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8)
+        .into(),
     )
 }
 
@@ -454,7 +592,12 @@ fn drift<'a>(path: &Path, report: &'a HubReport, expanded: Option<usize>) -> Ele
         .into()
 }
 
-fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'a, Message> {
+fn memory<'a>(
+    path: &Path,
+    report: &'a MemoryReport,
+    enabled: bool,
+    builtin: bool,
+) -> Element<'a, Message> {
     let location = match &report.location {
         Location::Default => None,
         Location::Unknown { reason } => Some(notice("Memory location may be overridden", reason)),
@@ -503,7 +646,7 @@ fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'
             ]
             .width(Fill)
             .spacing(4),
-            edit_button(path, &file.path, enabled),
+            edit_button(path, &file.path, enabled, builtin),
         ]
         .spacing(8)
         .width(Fill)
@@ -542,7 +685,7 @@ fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'
         .then(|| {
             row![
                 heading("MEMORY.md", SMALL),
-                edit_button(path, &report.dir.join("MEMORY.md"), enabled)
+                edit_button(path, &report.dir.join("MEMORY.md"), enabled, builtin)
             ]
             .spacing(8)
             .align_y(iced::Center)
