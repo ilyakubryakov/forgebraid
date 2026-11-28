@@ -29,7 +29,8 @@ This repository is public and is read by every user and contributor. Keep it gen
   `docs/local/` are gitignored. Codex uses `AGENTS.override.md` instead of this file, so an
   override must tell the agent to read this file first.
 - Never commit personal paths, host names, user or organisation names, tokens, or facts
-  about one particular machine. Tests and fixtures use made-up names.
+  about one particular machine. Tests and fixtures use made-up names. The only names in
+  git are the author credits in `LICENSE` and `Cargo.toml`.
 
 ## Safety
 

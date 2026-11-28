@@ -2,6 +2,8 @@
 name = "forgebraid-gui"
 version = "1.0.0-rc.2"
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
 
 [[bin]]
 name = "forgebraid"

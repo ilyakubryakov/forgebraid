@@ -14,7 +14,7 @@ second agent has reviewed it, and the CLI exposes it. GUI parts are checked by a
 | 6 | Safe move: plan, apply, verify, rollback, adopt a manual move | done; three review cycles |
 | 7 | New project | done |
 | 8 | The app as its own project: rebuild, restart, rollback | done |
-| 9 | Release: docs, packaging, licence (chosen at publication) | 1.0.0-rc.1: README, CHANGELOG, desktop entry; licence and final tag by the owner |
+| 9 | Release: docs, packaging, licence | MIT licence; README, CHANGELOG, desktop entry; release pipeline and final tag next |
 
 ## 1. Discovery
 

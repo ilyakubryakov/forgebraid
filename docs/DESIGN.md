@@ -108,8 +108,8 @@ for window manager rules.
    licence options complicate an open source app that users rebuild.
 2. Agent terminals are **external**: kitty with tmux on Linux first, later Windows Terminal
    and iTerm2. No embedded terminal.
-3. **Open source**, published on GitHub. Licence: permissive (MIT or Apache-2.0, to choose at
-   publication).
+3. **Open source**, published on GitHub under the **MIT** licence (chosen by the owner,
+   2026-11-28). Release builds are unsigned for now; signing is a later decision.
 4. **Moves across machines** are in the first release.
 5. **Personal and work remotes** as above.
 6. **Antigravity** is supported from the first release, together with Claude Code and Codex.

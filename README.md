@@ -130,4 +130,5 @@ The repository is generic and public. Personal agent instructions live outside g
 
 ## Licence
 
-Permissive (MIT or Apache-2.0); chosen at publication.
+MIT, see [LICENSE](LICENSE). Third-party assets and their licences:
+[THIRD_PARTY.md](THIRD_PARTY.md).
