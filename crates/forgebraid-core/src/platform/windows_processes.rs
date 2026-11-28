@@ -1,5 +1,6 @@
 //! Windows: the process list (Toolhelp), owners (WTS and tokens), start times, command
-//! lines and working folders (the PEB), and open file handles (the system handle table).
+//! lines and working folders (the PEB), and the processes holding files open (asked of
+//! the file system file by file).
 
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
@@ -7,54 +8,44 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
-use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileProcessIdsUsingFileInformation, NtQueryInformationFile,
+};
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
     ProcessWow64Information,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, FILETIME, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, WAIT_TIMEOUT,
+    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_DEVICE_REQUEST,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     EqualSid, GetLengthSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_TYPE_DISK,
-    GetFileType, GetFinalPathNameByHandleW, GetLongPathNameW, VOLUME_NAME_DOS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetLongPathNameW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFO_EXW, WTSEnumerateProcessesExW, WTSFreeMemoryExW,
     WTSTypeProcessInfoLevel1,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 
 use super::{Process, Support};
 
-const SYSTEM_EXTENDED_HANDLE_INFORMATION: i32 = 64;
 const WTS_ANY_SESSION: u32 = 0xFFFF_FFFE;
-const HANDLE_TABLE_CAP: usize = 1 << 30;
-/// How long one handle may take to answer before it counts as hung, as a handle to a
-/// synchronous pipe with a pending read does.
-const HANDLE_STALL: Duration = Duration::from_secs(2);
-const MAX_STALLS: usize = 3;
-/// Hung workers left behind by earlier scans that have not finished yet; past this
-/// limit open handles are not scanned at all, so a long-running app cannot pile them up.
-const MAX_ABANDONED: usize = 4;
-static ABANDONED: AtomicUsize = AtomicUsize::new(0);
 /// Arguments kept from a command line: enough to recognise an agent and its session,
 /// never the whole line, which can carry secrets.
 pub const ARGS_KEPT: usize = 32;
@@ -613,323 +604,150 @@ fn long_path(path: PathBuf) -> PathBuf {
     path
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct HandleEntry {
-    object: usize,
-    pid: usize,
-    handle: usize,
-    access: u32,
-    back_trace: u16,
-    type_index: u16,
-    attributes: u32,
-    reserved: u32,
+/// Entries looked at before the open-file check gives up on a folder as too large.
+const MAX_ENTRIES: usize = 1_000_000;
+const MAX_PIDS_PER_FILE: usize = 1 << 16;
+
+/// What the open-file check could see.
+#[derive(Default)]
+struct OpenFiles {
+    holders: HashMap<u32, PathBuf>,
+    unreadable: bool,
+    unsupported: bool,
+    too_many: bool,
 }
 
-/// Every handle in the system with its owner and object type.
-fn handle_table() -> Option<Vec<HandleEntry>> {
-    let mut buffer: Vec<u64> = vec![0; 1 << 17];
+/// The processes holding a handle to `file`, inherited and duplicated handles included.
+/// The error is the status of a file system that cannot tell.
+fn processes_using(file: &std::fs::File) -> Result<Vec<u32>, NTSTATUS> {
+    let mut buffer: Vec<usize> = vec![0; 64];
     loop {
-        let bytes = buffer.len() * 8;
-        let mut needed = 0;
-        // SAFETY: the buffer holds `bytes` bytes.
+        let mut status_block = IO_STATUS_BLOCK::default();
+        // SAFETY: the buffer is writable for the length passed; the answer starts with
+        // the count, padded to a pointer-sized word, followed by the process ids.
         let status = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_EXTENDED_HANDLE_INFORMATION,
+            NtQueryInformationFile(
+                file.as_raw_handle(),
+                &mut status_block,
                 buffer.as_mut_ptr().cast(),
-                bytes as u32,
-                &mut needed,
+                (buffer.len() * std::mem::size_of::<usize>()) as u32,
+                FileProcessIdsUsingFileInformation,
             )
         };
-        if status == STATUS_INFO_LENGTH_MISMATCH {
-            let wanted = (needed as usize).max(bytes * 2) + (1 << 16);
-            if wanted > HANDLE_TABLE_CAP {
-                return None;
-            }
-            buffer = vec![0; wanted.div_ceil(8)];
+        if (status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_OVERFLOW)
+            && buffer.len() < MAX_PIDS_PER_FILE
+        {
+            buffer.resize(buffer.len() * 4, 0);
             continue;
         }
         if !nt_success(status) {
-            return None;
+            return Err(status);
         }
-        let header = 2 * std::mem::size_of::<usize>();
-        // SAFETY: the buffer starts with the handle count, a pointer-sized word.
-        let count = unsafe { *buffer.as_ptr().cast::<usize>() };
-        let size = std::mem::size_of::<HandleEntry>();
-        if header + count.checked_mul(size)? > bytes {
-            return None;
+        let count = (buffer[0] as u32 as usize).min(buffer.len() - 1);
+        return Ok(buffer[1..=count].iter().map(|&pid| pid as u32).collect());
+    }
+}
+
+/// Records the processes of `wanted` that hold `path` open.
+fn check_open(path: &Path, wanted: &HashMap<u32, String>, found: &mut OpenFiles) {
+    let opened = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            found.unreadable = true;
+            return;
         }
-        // SAFETY: the call wrote `count` entries after the two-word header.
-        let entries = unsafe {
-            std::slice::from_raw_parts(
-                buffer
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(header)
-                    .cast::<HandleEntry>(),
-                count,
-            )
-        };
-        return Some(entries.to_vec());
-    }
-}
-
-/// What a handle of another process refers to.
-enum Answer {
-    Path(PathBuf),
-    NotAFile,
-    Unreadable,
-}
-
-fn final_path(handle: HANDLE, flags: u32) -> Option<PathBuf> {
-    let mut buffer = vec![0u16; 512];
-    loop {
-        // SAFETY: the buffer is writable for the length passed.
-        let length = unsafe {
-            GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, flags)
-        } as usize;
-        if length == 0 {
-            return None;
-        }
-        if length < buffer.len() {
-            return Some(from_wide(&buffer[..length]));
-        }
-        buffer.resize(length + 1, 0);
-    }
-}
-
-fn inspect_handle(process: &Owned, handle: usize) -> Answer {
-    let mut copy = std::ptr::null_mut();
-    // SAFETY: the copy lands in this process and is closed by `Owned`.
-    let duplicated = unsafe {
-        DuplicateHandle(
-            process.0,
-            handle as HANDLE,
-            GetCurrentProcess(),
-            &mut copy,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    } != 0;
-    if !duplicated {
-        let error = last_error();
-        return if error == ERROR_INVALID_HANDLE || error == ERROR_NOT_SUPPORTED {
-            Answer::NotAFile
-        } else {
-            Answer::Unreadable
-        };
-    }
-    let copy = Owned(copy);
-    // SAFETY: the copy is a valid handle.
-    if unsafe { GetFileType(copy.0) } != FILE_TYPE_DISK {
-        return Answer::NotAFile;
-    }
-    // Normalizing can fail where the opened name still reads, such as on some network
-    // shares or under a folder the user may not traverse.
-    match final_path(copy.0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
-        .or_else(|| final_path(copy.0, FILE_NAME_OPENED | VOLUME_NAME_DOS))
-    {
-        Some(path) => Answer::Path(simplify(path)),
-        None => Answer::Unreadable,
-    }
-}
-
-/// How fully the open handles could be read.
-#[derive(Default)]
-struct HandleScan {
-    hits: HashMap<u32, PathBuf>,
-    unreadable: bool,
-    stalled: bool,
-}
-
-/// One handle to look at, holding only the process it belongs to.
-struct Job {
-    index: usize,
-    handle: usize,
-    process: Arc<Owned>,
-}
-
-const RUNNING: u8 = 0;
-const LEFT_BEHIND: u8 = 1;
-const FINISHED: u8 = 2;
-
-/// A worker thread's state, shared with the scan that started it.
-struct Worker {
-    state: AtomicU8,
-    current: AtomicUsize,
-}
-
-impl Worker {
-    /// Called by the scan when the worker hangs: it is counted in [`ABANDONED`] until
-    /// it finishes.
-    fn leave_behind(&self) {
-        ABANDONED.fetch_add(1, Ordering::SeqCst);
-        if self
-            .state
-            .compare_exchange(RUNNING, LEFT_BEHIND, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            ABANDONED.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    fn finish(&self) {
-        if self.state.swap(FINISHED, Ordering::SeqCst) == LEFT_BEHIND {
-            ABANDONED.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-}
-
-/// Looks through the file handles of `processes` for one inside `inside`. A handle that
-/// hangs (a synchronous pipe or lock wait with I/O pending can block every query on it)
-/// is left to its worker thread and the scan goes on in a new one; the scan is then
-/// partial. A worker left behind keeps only the one process handle it is working on.
-fn scan_handles(
-    processes: Vec<(u32, Arc<Owned>)>,
-    file_type: u16,
-    table: &[HandleEntry],
-    inside: Arc<Inside>,
-) -> HandleScan {
-    let mut scan = HandleScan::default();
-    if ABANDONED.load(Ordering::SeqCst) >= MAX_ABANDONED {
-        scan.stalled = true;
-        return scan;
-    }
-    let by_pid: HashMap<usize, Arc<Owned>> = processes
-        .into_iter()
-        .map(|(pid, process)| (pid as usize, process))
-        .collect();
-    let (job_sender, job_receiver) = mpsc::channel::<Job>();
-    let mut pids = Vec::new();
-    for entry in table.iter().filter(|entry| entry.type_index == file_type) {
-        if let Some(process) = by_pid.get(&entry.pid) {
-            let _ = job_sender.send(Job {
-                index: pids.len(),
-                handle: entry.handle,
-                process: Arc::clone(process),
-            });
-            pids.push(entry.pid as u32);
-        }
-    }
-    drop(job_sender);
-    drop(by_pid);
-    let jobs = Arc::new(Mutex::new(job_receiver));
-    let (sender, receiver) = mpsc::channel::<(usize, Answer)>();
-    let spawn = || {
-        let worker = Arc::new(Worker {
-            state: AtomicU8::new(RUNNING),
-            current: AtomicUsize::new(usize::MAX),
-        });
-        let jobs = Arc::clone(&jobs);
-        let sender = sender.clone();
-        let inside = Arc::clone(&inside);
-        let own = Arc::clone(&worker);
-        std::thread::spawn(move || {
-            loop {
-                let next = jobs.lock().map(|jobs| jobs.recv());
-                let Ok(Ok(job)) = next else {
-                    break;
-                };
-                own.current.store(job.index, Ordering::SeqCst);
-                let answer = match inspect_handle(&job.process, job.handle) {
-                    Answer::Path(path) if inside.contains(&path) => Answer::Path(path),
-                    Answer::Path(_) => Answer::NotAFile,
-                    other => other,
-                };
-                drop(job);
-                if sender
-                    .send((own.current.load(Ordering::SeqCst), answer))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            own.finish();
-        });
-        worker
     };
-    let mut done = vec![false; pids.len()];
-    let mut remaining = pids.len();
-    let mut stalls = 0;
-    let mut worker = (remaining > 0).then(spawn);
-    while remaining > 0 {
-        match receiver.recv_timeout(HANDLE_STALL) {
-            Ok((index, answer)) => {
-                let late = std::mem::replace(&mut done[index], true);
-                if !late {
-                    remaining -= 1;
-                }
-                match answer {
-                    Answer::Path(path) => {
-                        scan.hits.entry(pids[index]).or_insert(path);
-                    }
-                    Answer::NotAFile => {}
-                    Answer::Unreadable => scan.unreadable = true,
-                }
+    match processes_using(&file) {
+        Ok(pids) => {
+            for pid in pids.into_iter().filter(|pid| wanted.contains_key(pid)) {
+                found.holders.entry(pid).or_insert_with(|| path.to_owned());
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                scan.stalled = true;
-                stalls += 1;
-                if let Some(hung) = worker.take() {
-                    hung.leave_behind();
-                    let index = hung.current.load(Ordering::SeqCst);
-                    if let Some(flag) = done.get_mut(index)
-                        && !std::mem::replace(flag, true)
-                    {
-                        remaining -= 1;
-                    }
-                }
-                if stalls >= MAX_STALLS || ABANDONED.load(Ordering::SeqCst) >= MAX_ABANDONED {
-                    break;
-                }
-                if remaining > 0 {
-                    worker = Some(spawn());
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        Err(status)
+            if status == STATUS_INVALID_PARAMETER
+                || status == STATUS_NOT_IMPLEMENTED
+                || status == STATUS_INVALID_DEVICE_REQUEST
+                || status == STATUS_INVALID_INFO_CLASS =>
+        {
+            found.unsupported = true;
+        }
+        Err(_) => found.unreadable = true,
     }
-    // Jobs never taken would keep their process handles alive in a worker left behind.
-    if let Ok(jobs) = jobs.lock() {
-        while jobs.try_recv().is_ok() {}
-    }
-    scan
 }
 
-/// The object type index the system gives file objects, read off a handle this process
-/// holds.
-fn file_type_index(table: &[HandleEntry], own: &std::fs::File) -> Option<u16> {
-    let pid = std::process::id() as usize;
-    let handle = own.as_raw_handle() as usize;
-    table
-        .iter()
-        .find(|entry| entry.pid == pid && entry.handle == handle)
-        .map(|entry| entry.type_index)
+/// Every file and folder under `dir`, links not followed, that a process of `wanted`
+/// holds open.
+///
+/// The system handle table would list every handle at once, but reading a handle's
+/// path means duplicating it into this process, and a duplicate keeps the file object
+/// open: another program that closes its handle and then renames or deletes the file
+/// (git renaming `config.lock` over `config`) fails while the copy lives. Asking the
+/// file system which processes use each file opens only files inside the folder, with
+/// attribute access that takes part in no sharing check, and never touches another
+/// program's handles.
+fn open_files_inside(dir: &Path, wanted: &HashMap<u32, String>) -> OpenFiles {
+    let mut found = OpenFiles::default();
+    check_open(dir, wanted, &mut found);
+    let mut stack = vec![dir.to_owned()];
+    let mut seen = 0;
+    while let Some(current) = stack.pop() {
+        if found.unsupported {
+            break;
+        }
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(error) => {
+                found.unreadable |= error.kind() != std::io::ErrorKind::NotFound;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                found.unreadable = true;
+                continue;
+            };
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                found.too_many = true;
+                return found;
+            }
+            let path = entry.path();
+            check_open(&path, wanted, &mut found);
+            if entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+            {
+                stack.push(path);
+            }
+        }
+    }
+    found
 }
 
 /// Processes of the current user, other than this one, whose working folder, program
 /// file or an open file or folder handle is inside `dir`, sorted by pid. Other users'
 /// processes are left out, as on the other systems.
 pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
-    let access = PROCESS_QUERY_LIMITED_INFORMATION
-        | PROCESS_VM_READ
-        | PROCESS_DUP_HANDLE
-        | PROCESS_SYNCHRONIZE;
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | PROCESS_SYNCHRONIZE;
     let Some(UserProcesses { opened, skipped }) = user_processes_opened(access) else {
         return (
             Vec::new(),
             Support::Unsupported("the process list could not be read"),
         );
     };
-    let inside = Arc::new(Inside {
+    let inside = Inside {
         dir: dir.to_owned(),
         canonical: super::canonicalize(dir).ok(),
-    });
+    };
     let mut found = Vec::new();
     let mut unread_folder = false;
-    let mut candidates = Vec::new();
-    let mut names = HashMap::new();
+    let mut candidates = HashMap::new();
     for (entry, process) in opened {
         let cwd = current_directory(&process).map(long_path);
         if cwd.is_none() && alive(&process) {
@@ -945,32 +763,17 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
                 cwd: path,
             }),
             None => {
-                names.insert(entry.pid, entry.exe);
-                candidates.push((entry.pid, Arc::new(process)));
+                candidates.insert(entry.pid, entry.exe);
             }
         }
     }
-    let probe = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(".");
-    let table = handle_table();
-    let file_type = match (&probe, &table) {
-        (Ok(probe), Some(table)) => file_type_index(table, probe),
-        _ => None,
-    };
-    let scan = match (file_type, &table) {
-        (Some(file_type), Some(table)) => Some(scan_handles(candidates, file_type, table, inside)),
-        _ => None,
-    };
-    if let Some(scan) = &scan {
-        for (pid, path) in &scan.hits {
-            found.push(Process {
-                pid: *pid,
-                command: names.get(pid).cloned().unwrap_or_default(),
-                cwd: path.clone(),
-            });
-        }
+    let open = open_files_inside(dir, &candidates);
+    for (pid, path) in open.holders {
+        found.push(Process {
+            pid,
+            command: candidates.remove(&pid).unwrap_or_default(),
+            cwd: path,
+        });
     }
     found.sort_by_key(|process| process.pid);
     let support = if skipped {
@@ -978,12 +781,16 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
             "some of this user's processes run elevated or are protected and could not be \
              inspected; running ForgeBraid as administrator checks them too",
         )
-    } else if scan.is_none() {
-        Support::Partial("the open files of processes could not be listed on this system")
-    } else if scan.as_ref().is_some_and(|scan| scan.stalled) {
-        Support::Partial("some open handles did not answer in time and were not checked")
-    } else if unread_folder || scan.as_ref().is_some_and(|scan| scan.unreadable) {
-        Support::Partial("the working folder or an open file of some processes could not be read")
+    } else if open.unsupported {
+        Support::Partial(
+            "the file system of this folder cannot tell which programs hold its files open",
+        )
+    } else if open.too_many {
+        Support::Partial("the folder holds too many files to check every open one")
+    } else if unread_folder || open.unreadable {
+        Support::Partial(
+            "the working folder of some processes or some files of the folder could not be read",
+        )
     } else {
         Support::Full
     };
@@ -1063,6 +870,7 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
 
     fn split(line: &str) -> Vec<String> {
         let units: Vec<u16> = std::ffi::OsStr::new(line).encode_wide().collect();
@@ -1166,8 +974,8 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(found.iter().all(|process| process.pid != child.id()));
-        // Full or Partial depends on the machine (elevated or protected processes, a
-        // handle that hangs); the check must have run either way.
+        // Full or Partial depends on the machine (elevated or protected processes, an
+        // unreadable file); the check must have run either way.
         assert!(
             !matches!(support, Support::Unsupported(_)),
             "{support:?} {found:?}"

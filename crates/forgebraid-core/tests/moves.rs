@@ -68,8 +68,8 @@ fn world() -> World {
     let base = forgebraid_core::canonicalize(temp.path()).unwrap();
     let home = base.join("home");
     let root = home.join("Projects");
-    let from = root.join("personal/tool");
-    let to = root.join("work/new group/tool");
+    let from = root.join(support::native("personal/tool"));
+    let to = root.join(support::native("work/new group/tool"));
 
     std::fs::create_dir_all(&from).unwrap();
     git_out(&from, &["init", "-q"]);
@@ -77,13 +77,13 @@ fn world() -> World {
     git_out(&from, &["config", "user.email", "test@example.invalid"]);
     write(&from.join("README.md"), "tool\n");
     write(
-        &from.join("docs/self.md"),
+        &from.join(support::native("docs/self.md")),
         &format!(
             "own path {}/src\nsee ../../other/notes.md\n",
             from.display()
         ),
     );
-    write(&root.join("personal/other/notes.md"), "");
+    write(&root.join(support::native("personal/other/notes.md")), "");
     git_out(&from, &["add", "."]);
     git_out(&from, &["commit", "-q", "-m", "init"]);
     git_out(
@@ -100,28 +100,28 @@ fn world() -> World {
     write(&from.join("dirty.txt"), "uncommitted\n");
 
     write(
-        &root.join("personal/other/notes.md"),
+        &root.join(support::native("personal/other/notes.md")),
         &format!(
             "abs {from}/README.md\nhome ~/Projects/personal/tool\nrel [r](../tool/README.md)\nmaybe personal/tool\n",
             from = from.display()
         ),
     );
     write(
-        &home.join(".config/app/app.conf"),
+        &home.join(support::native(".config/app/app.conf")),
         &format!(
             "dir=$HOME/Projects/personal/tool\nurl=file://{}\n",
             from.display()
         ),
     );
     write(
-        &home.join(".config/app/sessions.jsonl"),
+        &home.join(support::native(".config/app/sessions.jsonl")),
         &format!("{{\"cwd\":\"{}\"}}\n", from.display()),
     );
     let claude = home
-        .join(".claude/projects")
+        .join(support::native(".claude/projects"))
         .join(forgebraid_core::hub::claude::slug(&from));
     write(
-        &claude.join("memory/MEMORY.md"),
+        &claude.join(support::native("memory/MEMORY.md")),
         "- [Fact](fact.md) - hook\n",
     );
     write(
@@ -129,7 +129,7 @@ fn world() -> World {
         &format!("{{\"cwd\":\"{}\"}}\n", from.display()),
     );
     std::fs::create_dir_all(root.join("links")).unwrap();
-    support::symlink("../personal/tool", root.join("links/tool")).unwrap();
+    support::symlink("../personal/tool", root.join(support::native("links/tool"))).unwrap();
 
     World {
         journal: base.join("journal"),
@@ -198,10 +198,6 @@ fn assert_same(before: &BTreeMap<PathBuf, Vec<u8>>, after: &BTreeMap<PathBuf, Ve
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn plan_apply_verify_and_rollback() {
     let world = world();
     let before = snapshot(&world.base);
@@ -253,29 +249,42 @@ fn plan_apply_verify_and_rollback() {
     let journal = moves::apply(&plan, &world.request(), &world.journal).unwrap();
 
     assert!(!world.from.exists());
-    let notes = std::fs::read_to_string(world.root.join("personal/other/notes.md")).unwrap();
+    let notes =
+        std::fs::read_to_string(world.root.join(support::native("personal/other/notes.md")))
+            .unwrap();
     assert!(notes.contains(&format!("abs {}/README.md", world.to.display())));
     assert!(notes.contains("home ~/Projects/work/new group/tool"));
     assert!(notes.contains("rel [r](../../work/new group/tool/README.md)"));
     assert!(notes.contains("maybe personal/tool"));
-    let own = std::fs::read_to_string(world.to.join("docs/self.md")).unwrap();
+    let own = std::fs::read_to_string(world.to.join(support::native("docs/self.md"))).unwrap();
     assert!(own.contains(&format!("own path {}/src", world.to.display())));
     assert!(
         own.contains("see ../../../../personal/other/notes.md"),
         "{own}"
     );
-    let conf = std::fs::read_to_string(world.home.join(".config/app/app.conf")).unwrap();
+    let conf =
+        std::fs::read_to_string(world.home.join(support::native(".config/app/app.conf"))).unwrap();
     assert!(conf.contains("dir=$HOME/Projects/work/new group/tool"));
-    let history = std::fs::read_to_string(world.home.join(".config/app/sessions.jsonl")).unwrap();
+    let history = std::fs::read_to_string(
+        world
+            .home
+            .join(support::native(".config/app/sessions.jsonl")),
+    )
+    .unwrap();
     assert!(
         history.contains(&world.from.display().to_string()),
         "history is not edited"
     );
-    let link = std::fs::read_link(world.root.join("links/tool")).unwrap();
+    let link = std::fs::read_link(world.root.join(support::native("links/tool"))).unwrap();
     assert_eq!(link, Path::new("../work/new group/tool"));
-    assert!(world.root.join("links/tool/README.md").exists());
+    assert!(
+        world
+            .root
+            .join(support::native("links/tool/README.md"))
+            .exists()
+    );
 
-    let worktree = world.root.join("worktrees/tool-feature");
+    let worktree = world.root.join(support::native("worktrees/tool-feature"));
     assert_eq!(
         git::status(&worktree).unwrap().branch.as_deref(),
         Some("feature")
@@ -286,9 +295,13 @@ fn plan_apply_verify_and_rollback() {
         "uncommitted work survives the move"
     );
 
-    let claude_projects = world.home.join(".claude/projects");
+    let claude_projects = world.home.join(support::native(".claude/projects"));
     let new_claude = claude_projects.join(forgebraid_core::hub::claude::slug(&world.to));
-    assert!(new_claude.join("memory/MEMORY.md").is_file());
+    assert!(
+        new_claude
+            .join(support::native("memory/MEMORY.md"))
+            .is_file()
+    );
     assert!(
         !claude_projects
             .join(forgebraid_core::hub::claude::slug(&world.from))
@@ -326,7 +339,7 @@ fn plan_apply_verify_and_rollback() {
 fn apply_refuses_files_changed_after_planning() {
     let world = world();
     let plan = moves::plan(&world.request()).unwrap();
-    let notes = world.root.join("personal/other/notes.md");
+    let notes = world.root.join(support::native("personal/other/notes.md"));
     let mut text = std::fs::read_to_string(&notes).unwrap();
     text.push_str("edited later\n");
     std::fs::write(&notes, text).unwrap();
@@ -341,7 +354,7 @@ fn rollback_stops_at_a_newer_edit_and_resumes() {
     let before = snapshot(&world.base);
     let plan = moves::plan(&world.request()).unwrap();
     let journal = moves::apply(&plan, &world.request(), &world.journal).unwrap();
-    let notes = world.root.join("personal/other/notes.md");
+    let notes = world.root.join(support::native("personal/other/notes.md"));
     let after = std::fs::read_to_string(&notes).unwrap();
     std::fs::write(&notes, format!("{after}newer\n")).unwrap();
 
@@ -406,15 +419,11 @@ fn hand_added_steps_are_refused() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn adopt_a_folder_that_was_moved_by_hand() {
     let world = world();
     std::fs::create_dir_all(world.to.parent().unwrap()).unwrap();
     std::fs::rename(&world.from, &world.to).unwrap();
-    let worktree = world.root.join("worktrees/tool-feature");
+    let worktree = world.root.join(support::native("worktrees/tool-feature"));
     assert!(
         git::status(&worktree).is_err(),
         "fixture: the worktree is broken"
@@ -433,24 +442,26 @@ fn adopt_a_folder_that_was_moved_by_hand() {
     );
     let journal = moves::apply(&plan, &request, &world.journal).unwrap();
 
-    let notes = std::fs::read_to_string(world.root.join("personal/other/notes.md")).unwrap();
+    let notes =
+        std::fs::read_to_string(world.root.join(support::native("personal/other/notes.md")))
+            .unwrap();
     assert!(notes.contains(&format!("abs {}/README.md", world.to.display())));
-    let own = std::fs::read_to_string(world.to.join("docs/self.md")).unwrap();
+    let own = std::fs::read_to_string(world.to.join(support::native("docs/self.md"))).unwrap();
     assert!(own.contains(&format!("own path {}/src", world.to.display())));
     assert_eq!(
         git::status(&worktree).unwrap().branch.as_deref(),
         Some("feature")
     );
     assert_eq!(
-        std::fs::read_link(world.root.join("links/tool")).unwrap(),
+        std::fs::read_link(world.root.join(support::native("links/tool"))).unwrap(),
         Path::new("../work/new group/tool")
     );
     assert!(
         world
             .home
-            .join(".claude/projects")
+            .join(support::native(".claude/projects"))
             .join(forgebraid_core::hub::claude::slug(&world.to))
-            .join("memory/MEMORY.md")
+            .join(support::native("memory/MEMORY.md"))
             .is_file()
     );
     let verification = moves::verify(&plan, &request);
@@ -466,7 +477,9 @@ fn adopt_a_folder_that_was_moved_by_hand() {
         world.to.exists(),
         "adopt never moves the project folder back"
     );
-    let notes = std::fs::read_to_string(world.root.join("personal/other/notes.md")).unwrap();
+    let notes =
+        std::fs::read_to_string(world.root.join(support::native("personal/other/notes.md")))
+            .unwrap();
     assert!(notes.contains(&format!("abs {}/README.md", world.from.display())));
 }
 
@@ -505,7 +518,11 @@ fn history_behind_a_symlink_is_not_edited() {
     let world = world();
     let shared = world.base.join("shared.data");
     std::fs::write(&shared, format!("{}\n", world.from.display())).unwrap();
-    support::symlink(&shared, world.home.join(".config/app/extra.jsonl")).unwrap();
+    support::symlink(
+        &shared,
+        world.home.join(support::native(".config/app/extra.jsonl")),
+    )
+    .unwrap();
     let plan = moves::plan(&world.request()).unwrap();
     assert!(
         !plan.steps.iter().any(
@@ -515,16 +532,12 @@ fn history_behind_a_symlink_is_not_edited() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn verify_notices_an_edited_file_removed_after_the_move() {
     let world = world();
     let request = world.request();
     let plan = moves::plan(&request).unwrap();
     moves::apply(&plan, &request, &world.journal).unwrap();
-    std::fs::remove_file(world.home.join(".config/app/app.conf")).unwrap();
+    std::fs::remove_file(world.home.join(support::native(".config/app/app.conf"))).unwrap();
     let verification = moves::verify(&plan, &request);
     assert!(
         verification
@@ -535,10 +548,6 @@ fn verify_notices_an_edited_file_removed_after_the_move() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn a_repository_created_around_the_destination_after_planning_blocks_apply() {
     let world = world();
     let request = world.request();
@@ -554,7 +563,7 @@ fn a_repository_created_around_the_destination_after_planning_blocks_apply() {
 fn claude_folder(world: &World, path: &Path) -> PathBuf {
     world
         .home
-        .join(".claude/projects")
+        .join(support::native(".claude/projects"))
         .join(forgebraid_core::hub::claude::slug(path))
 }
 
@@ -566,7 +575,7 @@ fn a_claude_folder_shared_with_another_project_is_left_for_a_manual_merge() {
         &folder.join("other.jsonl"),
         &format!(
             "{}\n",
-            serde_json::json!({"cwd": world.root.join("personal/tool_x")})
+            serde_json::json!({"cwd": world.root.join(support::native("personal/tool_x"))})
         ),
     );
     let plan = moves::plan(&world.request()).unwrap();
@@ -616,14 +625,18 @@ fn a_folder_replaced_after_an_adopt_plan_blocks_apply() {
 fn codex_trust_lock_files_and_sync_become_manual_checks() {
     let world = world();
     write(
-        &world.home.join(".config/.codex/config.toml"),
+        &world
+            .home
+            .join(support::native(".config/.codex/config.toml")),
         &format!(
             "[projects.'{}']\ntrust_level = \"trusted\"\n",
             world.from.display()
         ),
     );
     write(
-        &world.root.join("personal/other/flake.lock"),
+        &world
+            .root
+            .join(support::native("personal/other/flake.lock")),
         &format!("{{\"path\":\"{}\"}}\n", world.from.display()),
     );
     std::fs::create_dir_all(world.root.join(".stfolder")).unwrap();
@@ -657,7 +670,7 @@ fn codex_trust_lock_files_and_sync_become_manual_checks() {
 #[test]
 fn a_codex_config_behind_a_symlink_is_still_a_manual_check() {
     let world = world();
-    let dotfiles = world.base.join("dotfiles/codex.toml");
+    let dotfiles = world.base.join(support::native("dotfiles/codex.toml"));
     write(
         &dotfiles,
         &format!(
@@ -665,8 +678,14 @@ fn a_codex_config_behind_a_symlink_is_still_a_manual_check() {
             world.from.display()
         ),
     );
-    std::fs::create_dir_all(world.home.join(".config/.codex")).unwrap();
-    support::symlink(&dotfiles, world.home.join(".config/.codex/config.toml")).unwrap();
+    std::fs::create_dir_all(world.home.join(support::native(".config/.codex"))).unwrap();
+    support::symlink(
+        &dotfiles,
+        world
+            .home
+            .join(support::native(".config/.codex/config.toml")),
+    )
+    .unwrap();
     let plan = moves::plan(&world.request()).unwrap();
     assert!(
         plan.manual

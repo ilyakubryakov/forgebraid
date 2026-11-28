@@ -1704,7 +1704,7 @@ pub fn verify(plan: &Plan, request: &PlanRequest) -> Verification {
                         } => file_after
                             .strip_prefix(&snapshot.path_after)
                             .ok()
-                            .map(|rest| rest.to_string_lossy().into_owned()),
+                            .map(git_path),
                         _ => None,
                     })
                     .collect();
@@ -1998,6 +1998,16 @@ fn module_config_files(modules: &Path) -> Vec<PathBuf> {
     }
     found.sort();
     found
+}
+
+/// A path inside a repository as git prints it, with `/` between its parts on every
+/// system.
+fn git_path(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn changed_set(repository: &Path) -> Vec<String> {
