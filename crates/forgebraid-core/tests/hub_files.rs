@@ -246,6 +246,7 @@ fn memory_location_override_is_reported() {
     ));
 }
 
+#[cfg(not(windows))]
 fn fake_shell(fake: &Fake, name: &str) -> std::path::PathBuf {
     let path = fake.root().join("bin").join(name);
     write(&path, "#!/bin/false\n");
@@ -257,6 +258,7 @@ fn fake_shell(fake: &Fake, name: &str) -> std::path::PathBuf {
     path
 }
 
+#[cfg(not(windows))]
 fn kitty() -> Option<Vec<String>> {
     Some(
         [
