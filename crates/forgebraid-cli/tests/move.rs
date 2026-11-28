@@ -330,8 +330,13 @@ fn journal_dirs(journal: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+// The file goes in on standard input: given a name with a backslash, sha256sum escapes
+// the line it prints.
 fn sha256(path: &Path) -> String {
-    let output = Command::new("sha256sum").arg(path).output().unwrap();
+    let output = Command::new("sha256sum")
+        .stdin(std::fs::File::open(path).unwrap())
+        .output()
+        .unwrap();
     String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
         .next()
@@ -339,30 +344,31 @@ fn sha256(path: &Path) -> String {
         .to_owned()
 }
 
+/// A path as git writes it into its files and listings: with `/` on every system.
+fn git_form(path: &Path) -> String {
+    path.to_str().unwrap().replace('\\', "/")
+}
+
 fn simple_project(world: &World) -> (PathBuf, PathBuf) {
-    let from = world.root.join("personal/tool");
-    let to = world.root.join("work/tool");
+    let from = world.root.join(support::native("personal/tool"));
+    let to = world.root.join(support::native("work/tool"));
     world.repo(&from);
     write(&from.join("dirty.txt"), "uncommitted\n");
     write(
-        &world.config_dir.join("app/app.conf"),
+        &world.config_dir.join(support::native("app/app.conf")),
         format!(
             "dir={}/src\nhome=~/Projects/personal/tool\n",
             from.display()
         ),
     );
     write(
-        &world.root.join("personal/notes.md"),
+        &world.root.join(support::native("personal/notes.md")),
         "[tool](tool/README.md)\n",
     );
     (from, to)
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn full_cycle_with_json_plan_and_rollback_by_id() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -381,8 +387,8 @@ fn full_cycle_with_json_plan_and_rollback_by_id() {
     assert_eq!(
         edited,
         [
-            world.config_dir.join("app/app.conf"),
-            world.root.join("personal/notes.md")
+            world.config_dir.join(support::native("app/app.conf")),
+            world.root.join(support::native("personal/notes.md"))
         ]
     );
     let written: Value = serde_json::from_str(&read(&plan_path)).unwrap();
@@ -394,11 +400,11 @@ fn full_cycle_with_json_plan_and_rollback_by_id() {
     assert!(!from.exists());
     assert_eq!(read(&to.join("dirty.txt")), "uncommitted\n");
     assert_eq!(
-        read(&world.config_dir.join("app/app.conf")),
+        read(&world.config_dir.join(support::native("app/app.conf"))),
         format!("dir={}/src\nhome=~/Projects/work/tool\n", to.display())
     );
     assert_eq!(
-        read(&world.root.join("personal/notes.md")),
+        read(&world.root.join(support::native("personal/notes.md"))),
         "[tool](../work/tool/README.md)\n"
     );
 
@@ -423,11 +429,17 @@ fn default_journal_lives_in_xdg_state_and_rollback_by_id_finds_it() {
     let id = plan["id"].as_str().unwrap();
     let plan_path = world
         .state
-        .join("forgebraid/journal/plans")
+        .join(support::native("forgebraid/journal/plans"))
         .join(format!("{id}.json"));
     assert!(plan_path.is_file(), "default plan location");
     ok(&world.fbraid(&[&"apply", &plan_path]));
-    assert!(world.state.join("forgebraid/journal").join(id).is_dir());
+    assert!(
+        world
+            .state
+            .join(support::native("forgebraid/journal"))
+            .join(id)
+            .is_dir()
+    );
     ok(&world.fbraid(&[&"rollback", &id]));
     assert_same(&before, &snapshot(&world.base));
 }
@@ -514,7 +526,7 @@ fn apply_after_the_destination_appeared_is_refused() {
 #[test]
 fn plan_for_a_missing_path_fails_without_writing_a_plan() {
     let world = World::new();
-    let out = world.base.join("plans/missing.json");
+    let out = world.base.join(support::native("plans/missing.json"));
     let output = world.fbraid(&[
         &"plan",
         &world.root.join("nope"),
@@ -541,17 +553,17 @@ fn plan_into_itself_is_blocked() {
 #[test]
 fn project_with_nested_repository_and_submodule() {
     let world = World::new();
-    let upstream = world.base.join("upstream/lib");
+    let upstream = world.base.join(support::native("upstream/lib"));
     world.repo(&upstream);
-    let from = world.root.join("personal/super");
-    let to = world.root.join("work/deep/super");
+    let from = world.root.join(support::native("personal/super"));
+    let to = world.root.join(support::native("work/deep/super"));
     world.repo(&from);
     world.git(
         &from,
         &["submodule", "add", "-q", upstream.to_str().unwrap(), "sub"],
     );
     world.git(&from, &["commit", "-q", "-m", "submodule"]);
-    let nested = from.join("vendor/nested");
+    let nested = from.join(support::native("vendor/nested"));
     world.repo(&nested);
     write(&nested.join("wip.txt"), "wip\n");
     let heads: Vec<String> = [&from, &from.join("sub"), &nested]
@@ -565,14 +577,21 @@ fn project_with_nested_repository_and_submodule() {
     let snapshots = plan["git_before"].as_array().unwrap();
     assert_eq!(snapshots.len(), 3, "{plan:#}");
 
-    let moved: Vec<String> = [&to, &to.join("sub"), &to.join("vendor/nested")]
-        .iter()
-        .map(|dir| world.git(dir, &["rev-parse", "HEAD"]))
-        .collect();
+    let moved: Vec<String> = [
+        &to,
+        &to.join("sub"),
+        &to.join(support::native("vendor/nested")),
+    ]
+    .iter()
+    .map(|dir| world.git(dir, &["rev-parse", "HEAD"]))
+    .collect();
     assert_eq!(heads, moved);
     assert_eq!(world.git(&to, &["status", "--porcelain"]), status);
     assert_eq!(
-        world.git(&to.join("vendor/nested"), &["status", "--porcelain"]),
+        world.git(
+            &to.join(support::native("vendor/nested")),
+            &["status", "--porcelain"]
+        ),
         "?? wip.txt\n"
     );
     world.git(&to, &["submodule", "status"]);
@@ -584,16 +603,12 @@ fn project_with_nested_repository_and_submodule() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn moving_a_linked_worktree_itself() {
     let world = World::new();
-    let main = world.root.join("personal/main");
+    let main = world.root.join(support::native("personal/main"));
     world.repo(&main);
-    let from = world.root.join("trees/feature");
-    let to = world.root.join("trees-moved/feature");
+    let from = world.root.join(support::native("trees/feature"));
+    let to = world.root.join(support::native("trees-moved/feature"));
     world.git(
         &main,
         &[
@@ -611,11 +626,11 @@ fn moving_a_linked_worktree_itself() {
     assert!(step_kinds(&plan).contains(&"repair_worktrees".to_owned()));
     let list = world.git(&main, &["worktree", "list", "--porcelain"]);
     assert!(
-        list.contains(&format!("worktree {}", to.display())),
+        list.contains(&format!("worktree {}", git_form(&to))),
         "{list}"
     );
     assert!(
-        !list.contains(&format!("worktree {}\n", from.display())),
+        !list.contains(&format!("worktree {}\n", git_form(&from))),
         "{list}"
     );
     assert_eq!(world.git(&to, &["branch", "--show-current"]), "feature\n");
@@ -623,7 +638,7 @@ fn moving_a_linked_worktree_itself() {
     ok(&world.rollback(plan["id"].as_str().unwrap()));
     let list = world.git(&main, &["worktree", "list", "--porcelain"]);
     assert!(
-        list.contains(&format!("worktree {}", from.display())),
+        list.contains(&format!("worktree {}", git_form(&from))),
         "{list}"
     );
     assert_eq!(world.git(&from, &["branch", "--show-current"]), "feature\n");
@@ -631,16 +646,12 @@ fn moving_a_linked_worktree_itself() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn moving_a_main_repository_whose_worktree_is_outside_every_root() {
     let world = World::new();
-    let from = world.root.join("personal/main");
-    let to = world.root.join("work/main");
+    let from = world.root.join(support::native("personal/main"));
+    let to = world.root.join(support::native("work/main"));
     world.repo(&from);
-    let outside = world.base.join("elsewhere/feature");
+    let outside = world.base.join(support::native("elsewhere/feature"));
     world.git(
         &from,
         &[
@@ -659,7 +670,7 @@ fn moving_a_main_repository_whose_worktree_is_outside_every_root() {
         world.git(&outside, &["branch", "--show-current"]),
         "feature\n"
     );
-    assert!(read(&outside.join(".git")).contains(to.to_str().unwrap()));
+    assert!(read(&outside.join(".git")).contains(&git_form(&to)));
 
     ok(&world.rollback(plan["id"].as_str().unwrap()));
     assert_eq!(
@@ -670,16 +681,16 @@ fn moving_a_main_repository_whose_worktree_is_outside_every_root() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn cyrillic_and_spaces_in_both_paths() {
     let world = World::new();
-    let from = world.root.join("личное/мой проект");
-    let to = world.root.join("работа/новая папка/мой проект");
+    let from = world.root.join(support::native("личное/мой проект"));
+    let to = world
+        .root
+        .join(support::native("работа/новая папка/мой проект"));
     world.repo(&from);
-    let conf = world.config_dir.join("путь с пробелом/настройки.conf");
+    let conf = world
+        .config_dir
+        .join(support::native("путь с пробелом/настройки.conf"));
     write(
         &conf,
         format!(
@@ -715,14 +726,10 @@ fn percent_encode(path: &str) -> String {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn crlf_bom_and_several_references_on_one_line() {
     let world = World::new();
     let (from, to) = simple_project(&world);
-    let other = world.root.join("personal/other");
+    let other = world.root.join(support::native("personal/other"));
     std::fs::create_dir_all(&other).unwrap();
     let crlf = world.config_dir.join("crlf.conf");
     write(
@@ -734,7 +741,7 @@ fn crlf_bom_and_several_references_on_one_line() {
     );
     let bom = world.config_dir.join("bom.conf");
     write(&bom, format!("\u{feff}{0} и {0}/ещё\n", from.display()));
-    let inside = from.join("docs/links.md");
+    let inside = from.join(support::native("docs/links.md"));
     write(
         &inside,
         format!(
@@ -756,7 +763,7 @@ fn crlf_bom_and_several_references_on_one_line() {
     );
     assert_eq!(read(&bom), format!("\u{feff}{0} и {0}/ещё\n", to.display()));
     assert_eq!(
-        read(&to.join("docs/links.md")),
+        read(&to.join(support::native("docs/links.md"))),
         format!(
             "[o](../../../personal/other/x) [s]({0}/README.md) [p](../README.md) file://{1}/README.md\n",
             to.display(),
@@ -773,7 +780,7 @@ fn crlf_bom_and_several_references_on_one_line() {
 fn file_modes_are_preserved() {
     let world = World::new();
     let (from, to) = simple_project(&world);
-    let script = world.config_dir.join("bin/run.sh");
+    let script = world.config_dir.join(support::native("bin/run.sh"));
     write(&script, format!("#!/bin/sh\ncd {}\n", from.display()));
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let read_only = world.config_dir.join("frozen.conf");
@@ -797,14 +804,10 @@ fn mode(path: &Path) -> u32 {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn symlinked_file_outside_roots_keeps_its_link() {
     let world = World::new();
     let (from, to) = simple_project(&world);
-    let source = world.base.join("dotfiles/shell.conf");
+    let source = world.base.join(support::native("dotfiles/shell.conf"));
     write(&source, format!("cd {}\n", from.display()));
     let link = world.config_dir.join("shell.conf");
     support::symlink(&source, &link).unwrap();
@@ -820,10 +823,6 @@ fn symlinked_file_outside_roots_keeps_its_link() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn symlinked_file_inside_roots_is_edited_once() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -849,7 +848,7 @@ fn symlinked_file_inside_roots_is_edited_once() {
 fn hard_linked_file_stays_linked() {
     let world = World::new();
     let (from, to) = simple_project(&world);
-    let twin = world.base.join("dotfiles/twin.conf");
+    let twin = world.base.join(support::native("dotfiles/twin.conf"));
     write(&twin, format!("cd {}\n", from.display()));
     let linked = world.config_dir.join("hard.conf");
     std::fs::hard_link(&twin, &linked).unwrap();
@@ -872,17 +871,13 @@ fn hard_linked_file_stays_linked() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
-)]
 fn hand_added_edit_outside_the_roots_is_refused() {
     let world = World::new();
     let (from, to) = simple_project(&world);
     let (plan_path, mut plan) = world.plan(&from, &to);
-    let victim = world.base.join("outside/secret.txt");
+    let victim = world.base.join(support::native("outside/secret.txt"));
     write(&victim, "keep me\n");
-    let edited = world.base.join("outside/edited.tmp");
+    let edited = world.base.join(support::native("outside/edited.tmp"));
     write(&edited, "owned\n");
     let after = sha256(&edited);
     plan["steps"]
@@ -943,10 +938,10 @@ fn journal_inside_the_moved_folder_is_refused() {
 #[test]
 fn a_plan_without_its_worktree_repair_is_refused() {
     let world = World::new();
-    let from = world.root.join("personal/main");
-    let to = world.root.join("work/main");
+    let from = world.root.join(support::native("personal/main"));
+    let to = world.root.join(support::native("work/main"));
     world.repo(&from);
-    let outside = world.base.join("elsewhere/feature");
+    let outside = world.base.join(support::native("elsewhere/feature"));
     world.git(
         &from,
         &[
