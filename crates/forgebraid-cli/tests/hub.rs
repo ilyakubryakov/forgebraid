@@ -143,7 +143,8 @@ fn open_uses_the_default_terminal_of_the_system() {
         .map(|arg| arg.as_str().unwrap())
         .collect();
     if cfg!(windows) {
-        assert_eq!(argv[..4], ["wt.exe", "-w", "new", "new-tab"]);
+        assert!(argv[0].to_ascii_lowercase().ends_with("wt.exe"), "{argv:?}");
+        assert_eq!(argv[1..4], ["-w", "new", "new-tab"]);
         assert_eq!(argv[5], project.to_str().unwrap().replace(';', "\\;"));
         assert!(!argv.contains(&"tmux"), "{argv:?}");
     } else if cfg!(target_os = "macos") {

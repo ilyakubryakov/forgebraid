@@ -133,11 +133,10 @@ pub(crate) fn merge(current: &OsStr, login: &OsStr) -> OsString {
     std::env::join_paths(merged).unwrap_or_default()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_minimal_path_takes_the_login_path_first() {
         let merged = merge(
@@ -156,7 +155,6 @@ mod tests {
         assert_eq!(merge(OsStr::new(""), OsStr::new("/a::/b")), "/a:/b");
     }
 
-    #[cfg(unix)]
     fn fake_shell(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let shell = dir.join("fake-shell");
@@ -165,7 +163,6 @@ mod tests {
         shell
     }
 
-    #[cfg(unix)]
     #[test]
     fn reads_the_path_after_the_profile_noise() {
         let dir = tempfile::tempdir().unwrap();
@@ -185,7 +182,6 @@ mod tests {
         assert!(seen.starts_with("-l\n-c\n"), "{seen}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn failures_and_hangs_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
