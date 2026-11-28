@@ -37,12 +37,17 @@ menu, or allow it in System Settings > Privacy & Security.
 
 ## Windows
 
-Being ported; the release task will build it on a Windows machine.
+On a Windows machine with rustup's MSVC toolchain and the Visual Studio Build Tools,
+`cargo xtask release --only windows` builds `forgebraid.exe` (icon and manifest from the
+GUI's build script: per-monitor DPI, long paths, UTF-8 code page, no console window) and
+`fbraid.exe`, and makes `ForgeBraid-<version>-x86_64-windows.zip` with the licence and
+notices. The executables are not signed, so SmartScreen may warn on first start.
+`cargo-about` is installed with `cargo install --locked --features cli cargo-about`.
 
 ## CI
 
 `.forgejo/workflows/ci.yaml` runs checks on Linux, macOS and Windows runners for every
-push, and for a `v*` tag attaches the Linux and macOS artifacts to a draft release.
+push, and for a `v*` tag attaches the Linux, macOS and Windows artifacts to a draft release.
 
 ## Publishing
 

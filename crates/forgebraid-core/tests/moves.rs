@@ -721,11 +721,20 @@ fn a_journal_in_use_cannot_be_rolled_back_twice_at_once() {
     let plan = moves::plan(&request).unwrap();
     let journal = moves::apply(&plan, &request, &world.journal).unwrap();
     let holder = std::fs::File::open(&world.journal).unwrap();
-    // SAFETY: flock on a descriptor owned by `holder`, which outlives the call.
-    assert_eq!(
-        unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    // A git child forked by another test thread can hold apply's lock for a moment,
+    // the same reason the journal lock itself retries.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        // SAFETY: flock on a descriptor owned by `holder`, which outlives the call.
+        if unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the journal stayed locked"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let error = moves::rollback(&journal).unwrap_err();
     assert!(matches!(error, MoveError::JournalBusy(_)), "{error}");
     assert!(world.to.exists(), "nothing was rolled back");

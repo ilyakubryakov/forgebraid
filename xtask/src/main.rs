@@ -52,7 +52,7 @@ fn run(args: Vec<String>) -> Result<()> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask release [--out DIR] [--url REPO_URL] [--only linux,macos]\n(macOS: set FORGEBRAID_MAC_HOST to an ssh host)".into()
+    "usage: cargo xtask release [--out DIR] [--url REPO_URL] [--only linux,macos,windows]\n(macOS: set FORGEBRAID_MAC_HOST to an ssh host, or `local` on a Mac; Windows: run on Windows)".into()
 }
 
 fn workspace_root() -> Result<PathBuf> {
@@ -81,7 +81,7 @@ fn wanted(options: &Options, platform: &str) -> bool {
 fn release(root: &Path, options: &Options) -> Result<()> {
     let version = version(root)?;
     std::fs::create_dir_all(&options.out).map_err(|error| error.to_string())?;
-    let out = std::fs::canonicalize(&options.out).map_err(|error| error.to_string())?;
+    let out = std::path::absolute(&options.out).map_err(|error| error.to_string())?;
     let notices = out.join("notices");
     assemble_notices(root, &notices)?;
     let mut artifacts = Vec::new();
@@ -99,8 +99,14 @@ fn release(root: &Path, options: &Options) -> Result<()> {
             _ => eprintln!("xtask: skipping macOS, FORGEBRAID_MAC_HOST is not set"),
         }
     }
-    if wanted(options, "windows") && options.only.iter().any(|only| only == "windows") {
-        return Err("windows builds are not wired in yet".into());
+    if wanted(options, "windows") {
+        if cfg!(windows) {
+            artifacts.push(windows(root, &version, &out, &notices)?);
+        } else if options.only.iter().any(|only| only == "windows") {
+            return Err("the Windows build runs on Windows (the CI Windows runner)".into());
+        } else {
+            eprintln!("xtask: skipping Windows, it is built on Windows");
+        }
     }
     let mut sums = String::new();
     for artifact in &artifacts {
@@ -314,6 +320,48 @@ fn linux(
     Ok(artifacts)
 }
 
+/// Builds forgebraid.exe (icon and manifest from the GUI's build script) and fbraid.exe
+/// on this Windows machine and zips them with the licence notices.
+fn windows(root: &Path, version: &str, out: &Path, notices: &Path) -> Result<PathBuf> {
+    let target_dir = root.join("target").join("dist");
+    run_command(
+        Command::new("cargo")
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("FORGEBRAID_PACKAGED", "1")
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "-p",
+                "forgebraid-cli",
+                "-p",
+                "forgebraid-gui",
+            ]),
+    )?;
+    let name = format!("ForgeBraid-{version}-x86_64-windows");
+    let stage = out.join(&name);
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).map_err(|error| error.to_string())?;
+    for binary in BINARIES {
+        let file = format!("{binary}.exe");
+        copy(&target_dir.join("release").join(&file), &stage.join(&file))?;
+    }
+    copy(&root.join("LICENSE"), &stage.join("LICENSE.txt"))?;
+    copy_tree(notices, &stage.join("notices"))?;
+    let zip = out.join(format!("{name}.zip"));
+    let _ = std::fs::remove_file(&zip);
+    run_command(
+        Command::new("tar")
+            .current_dir(out)
+            .args(["-a", "-c", "-f"])
+            .arg(&zip)
+            .arg(&name),
+    )?;
+    std::fs::remove_dir_all(&stage).map_err(|error| error.to_string())?;
+    Ok(zip)
+}
+
 /// Builds the .app and .dmg on a Mac over ssh from the committed tree (HEAD), so the
 /// build is reproducible from git; uncommitted changes are not part of it.
 fn macos(root: &Path, version: &str, host: &str, out: &Path, notices: &Path) -> Result<PathBuf> {
@@ -476,18 +524,12 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
 }
 
 fn sha256(path: &Path) -> Result<String> {
-    let output = Command::new("sha256sum")
-        .arg(path)
-        .output()
-        .map_err(|error| format!("sha256sum: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("sha256sum failed for {}", path.display()));
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_owned)
-        .ok_or_else(|| "sha256sum printed nothing".into())
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn run_command(command: &mut Command) -> Result<()> {

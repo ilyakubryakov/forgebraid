@@ -1,3 +1,6 @@
+// A GUI binary on Windows: no console window behind the app.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod agent_hub;
 mod app;
 mod catalogue;

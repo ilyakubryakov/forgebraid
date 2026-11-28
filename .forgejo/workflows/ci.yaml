@@ -128,7 +128,7 @@ jobs:
         env:
           FORGEBRAID_MAC_HOST: local
         run: |
-          command -v cargo-about >/dev/null || cargo install --locked cargo-about
+          command -v cargo-about >/dev/null || cargo install --locked --features cli cargo-about
           cargo xtask release --only macos
       - name: Attach to the release
         working-directory: src
@@ -146,3 +146,47 @@ jobs:
           for file in dist/*.dmg; do
             curl -sf -X POST -H "Authorization: token $TOKEN" -F "attachment=@$file" "$api/releases/$id/assets?name=$(basename "$file")" > /dev/null
           done
+
+  release-windows:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows]
+    runs-on: windows-x64
+    steps:
+      - name: Checkout
+        shell: powershell
+        run: |
+          if (Test-Path src) { Remove-Item -Recurse -Force src }
+          git init -q src
+          Set-Location src
+          $server = $env:GITHUB_SERVER_URL -replace '^https://', ''
+          git fetch -q --depth 1 "https://token:${{ github.token }}@$server/${{ github.repository }}.git" "${{ github.sha }}"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git checkout -q FETCH_HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build
+        shell: powershell
+        working-directory: src
+        run: |
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          if (-not (Get-Command cargo-about -ErrorAction SilentlyContinue)) { cargo install --locked --features cli cargo-about }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo xtask release --only windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Attach to the release
+        shell: powershell
+        working-directory: src
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
+          $api = "$env:GITHUB_SERVER_URL/api/v1/repos/${{ github.repository }}"
+          $headers = @{ Authorization = "token $env:TOKEN" }
+          try { $release = Invoke-RestMethod -Headers $headers "$api/releases/tags/$tag" }
+          catch {
+            $body = @{ tag_name = $tag; name = $tag; draft = $true; prerelease = $tag.Contains('-') } | ConvertTo-Json
+            $release = Invoke-RestMethod -Method Post -Headers $headers -ContentType 'application/json' -Body $body "$api/releases"
+          }
+          foreach ($file in Get-ChildItem dist\*.zip) {
+            curl.exe -sf -X POST -H "Authorization: token $env:TOKEN" -F "attachment=@$($file.FullName)" "$api/releases/$($release.id)/assets?name=$($file.Name)" | Out-Null
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
