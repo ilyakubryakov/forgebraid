@@ -181,6 +181,9 @@ fn absolute_root(text: &str, start: usize, drive: Option<char>) -> Option<usize>
     if bytes.len() >= 2 && is_drive(bytes[0]) && bytes[1] == b':' {
         return Some(start + 2);
     }
+    if bytes.len() >= 3 && bytes[0] == b'/' && is_drive(bytes[1]) && bytes[2] == b':' {
+        return Some(start + 3);
+    }
     for lead in ["/mnt/", "/cygdrive/", "/"] {
         if let Some(after) = rest.strip_prefix(lead) {
             let after = after.as_bytes();
@@ -343,11 +346,7 @@ fn new_root(written: &str, from: Option<char>, to: Option<char>) -> Option<Strin
     if from.eq_ignore_ascii_case(&to) {
         return None;
     }
-    let index = if written.ends_with(':') {
-        0
-    } else {
-        written.len() - 1
-    };
+    let index = written.len() - if written.ends_with(':') { 2 } else { 1 };
     let old = char::from(written.as_bytes()[index]);
     let letter = if old.is_ascii_lowercase() {
         to.to_ascii_lowercase()
@@ -517,6 +516,18 @@ pub fn rewrite_file_url(
     ))
 }
 
+/// The part of `path` under `prefix`, compared as [`starts_with`] does.
+pub fn strip_prefix(path: &Path, prefix: &Path, fold: bool) -> Option<PathBuf> {
+    if let Ok(rest) = path.strip_prefix(prefix) {
+        return Some(rest.to_owned());
+    }
+    starts_with(path, prefix, fold).then(|| {
+        path.components()
+            .skip(prefix.components().count())
+            .collect()
+    })
+}
+
 /// Whether `path` is `prefix` or inside it. Windows drive letters always compare
 /// case-insensitively; other names do when `fold` is set.
 pub fn starts_with(path: &Path, prefix: &Path, fold: bool) -> bool {
@@ -548,12 +559,22 @@ fn same_component(found: Component, expected: Component, fold: bool) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lets a test run the case-insensitive code on a case-sensitive volume.
+    pub static FORCED_FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// What a volume does when no name on the way can be tried in the other case.
 const DEFAULT_CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
 
 /// Whether names on the volume that holds `path`, or its nearest existing ancestor,
 /// compare case-insensitively. Linux volumes are taken as case-sensitive.
 pub fn case_insensitive(path: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCED_FOLD.get() {
+        return forced;
+    }
     if cfg!(target_os = "linux") {
         return false;
     }
@@ -695,6 +716,10 @@ mod tests {
             (
                 "/mnt/c/users/ann/Projects/personal/Tool",
                 "/mnt/c/users/ann/Projects/work/new group/Tool",
+            ),
+            (
+                "/c:/Users/Ann/Projects/personal/Tool/a.md",
+                "/c:/Users/Ann/Projects/work/new group/Tool/a.md",
             ),
             (
                 r"C:\Users\Ann/Projects\personal/Tool",

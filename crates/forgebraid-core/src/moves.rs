@@ -236,7 +236,7 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
     } else if to.exists() {
         blockers.push(format!("destination {} already exists", to.display()));
     }
-    if to.starts_with(&from) {
+    if pathforms::starts_with(&to, &from, pathforms::case_insensitive(&from)) {
         blockers.push("destination is inside the folder being moved".into());
     }
     if request.projects_root.as_deref().map(normalize).as_deref() == Some(from.as_path()) {
@@ -551,10 +551,12 @@ impl<'a> Context<'a> {
             Some(home) if style.flexible() => prefixes
                 .iter()
                 .filter_map(|(old, new)| {
-                    let from = pathforms::relative_names(old.strip_prefix(home).ok()?)?;
-                    let to = match new.strip_prefix(home) {
-                        Ok(rest) => Ok(pathforms::relative_names(rest)?),
-                        Err(_) => Err(pathforms::spell(new)?),
+                    let from = pathforms::relative_names(&pathforms::strip_prefix(
+                        old, home, style.fold,
+                    )?)?;
+                    let to = match pathforms::strip_prefix(new, home, style.fold) {
+                        Some(rest) => Ok(pathforms::relative_names(&rest)?),
+                        None => Err(pathforms::spell(new)?),
                     };
                     (!from.is_empty()).then_some(HomePair { from, to })
                 })
@@ -755,32 +757,38 @@ fn rewrite(
 ) -> Result<Option<String>, &'static str> {
     let matched = reference.matched.as_str();
     let style = context.style;
+    // A path this system spells in several ways is rewritten in the way it was written;
+    // one it cannot spell (a UNC share) falls back to the exact rewrite below.
+    let flexible = if style.flexible() {
+        match reference.form {
+            Form::Absolute => pathforms::rewrite_absolute(matched, &context.spelled, style),
+            Form::Home => pathforms::rewrite_home(matched, &context.home_pairs, style),
+            Form::FileUrl => {
+                pathforms::rewrite_file_url(matched, &context.spelled, style, |text, encoded| {
+                    if encoded {
+                        references::percent_encode_path(text)
+                    } else {
+                        references::percent_encode_unsafe(text)
+                    }
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let new = match reference.form {
-        Form::Absolute if style.flexible() => {
-            pathforms::rewrite_absolute(matched, &context.spelled, style)
-                .ok_or("absolute path in an unexpected form")?
-        }
-        Form::Home if style.flexible() => {
-            context.home.as_deref().ok_or("home is unknown")?;
-            pathforms::rewrite_home(matched, &context.home_pairs, style)
-                .ok_or("home path in an unexpected form")?
-        }
-        Form::FileUrl if style.flexible() => {
-            pathforms::rewrite_file_url(matched, &context.spelled, style, |text, encoded| {
-                if encoded {
-                    references::percent_encode_path(text)
-                } else {
-                    references::percent_encode_unsafe(text)
-                }
-            })
-            .ok_or("file URL in an unexpected form")?
-        }
+        _ if flexible.is_some() => flexible.unwrap_or_default(),
         Form::Absolute => {
             let found = context.prefixes.iter().find_map(|(from, to)| {
                 let from = from.to_string_lossy();
                 matched
                     .strip_prefix(from.as_ref())
-                    .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                    .filter(|rest| {
+                        rest.is_empty()
+                            || rest.starts_with('/')
+                            || (cfg!(windows) && rest.starts_with('\\'))
+                    })
                     .map(|rest| format!("{}{rest}", to.display()))
             });
             match found {
@@ -1901,6 +1909,10 @@ fn inside_other_repository(to: &Path, from: &Path) -> Option<PathBuf> {
 }
 
 fn sync_dir(dir: &Path) -> Result<(), MoveError> {
+    // A folder cannot be opened as a file on Windows, and NTFS journals the names in it.
+    if cfg!(windows) {
+        return Ok(());
+    }
     std::fs::File::open(dir)
         .and_then(|folder| folder.sync_all())
         .map_err(io(dir))

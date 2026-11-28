@@ -149,9 +149,19 @@ fn round_trip(tree: &Tree, cases: &[Case], roots: Vec<PathBuf>, extra: impl Fn(&
 
 #[test]
 fn unix_forms_round_trip() {
+    unix_round_trip(None);
+}
+
+#[test]
+fn case_insensitive_unix_forms_round_trip() {
+    unix_round_trip(Some(true));
+}
+
+fn unix_round_trip(fold: Option<bool>) {
     if cfg!(windows) {
         return;
     }
+    pathforms::FORCED_FOLD.set(fold);
     let tree = tree();
     let (from, to) = (text(&tree.from), text(&tree.to));
     let mut notes_before = format!(
@@ -199,6 +209,7 @@ fn unix_forms_round_trip() {
         vec![tree.root.clone(), tree.home.join(".config")],
         |_| {},
     );
+    pathforms::FORCED_FOLD.set(None);
 }
 
 #[cfg(windows)]

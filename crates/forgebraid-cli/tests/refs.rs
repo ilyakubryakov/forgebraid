@@ -164,7 +164,7 @@ fn finds_every_form_of_a_unicode_path() {
     for reference in &found {
         assert_eq!(reference["kind"], "text");
         assert!(
-            reference["resolves_to"].as_str().unwrap().starts_with(&abs),
+            path_of(&reference["resolves_to"]).starts_with(&fixture.target),
             "{reference}"
         );
     }

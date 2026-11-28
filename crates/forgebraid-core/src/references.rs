@@ -438,8 +438,7 @@ impl Matcher {
                     .iter()
                     .flat_map(|path| {
                         homes.iter().filter_map(move |home| {
-                            path.strip_prefix(home)
-                                .ok()
+                            pathforms::strip_prefix(path, home, style.fold)
                                 .map(|rest| (rest.to_string_lossy().into_owned(), path.clone()))
                         })
                     })
@@ -1244,6 +1243,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Unix spellings: /home/user is not an absolute path on Windows; windows_forms_are_found covers Windows"
+    )]
     fn finds_each_form_once() {
         let found = scan(
             "/home/user/Projects/personal/other/notes.md",
@@ -1308,6 +1311,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Unix spellings: /home/user is not an absolute path on Windows; windows_forms_are_found covers Windows"
+    )]
     fn trailing_punctuation_is_not_part_of_the_path() {
         let found = scan(
             "/x/notes.md",
@@ -1358,6 +1365,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Unix spellings: /home/user is not an absolute path on Windows; windows_forms_are_found covers Windows"
+    )]
     fn a_case_insensitive_volume_matches_every_case() {
         let fold = Style {
             windows: false,
@@ -1486,6 +1497,30 @@ mod tests {
             let found = scan_with(style, target, r"C:\Users\Ann", r"C:\x\a.md", line);
             assert!(found.is_empty(), "{line}: {found:?}");
         }
+        let line = "~\\Projects\\personal\\tool\u{2026} and C:\\Users\\Ann\\Projects\\personal\\tool\u{1F980}, \
+                    C:/USERS/ann/Projects/personal/TOOL/x and [r](../Tool/b.md) personal/tool";
+        let found = scan_with(
+            style,
+            target,
+            r"C:\Users\Ann",
+            r"C:\Users\Ann\Projects\personal\other\a.md",
+            line,
+        );
+        let summary: Vec<(&str, Form)> = found
+            .iter()
+            .map(|reference| (reference.matched.as_str(), reference.form))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (r"~\Projects\personal\tool", Form::Home),
+                (r"C:\Users\Ann\Projects\personal\tool", Form::Absolute),
+                ("C:/USERS/ann/Projects/personal/TOOL/x", Form::Absolute),
+                ("../Tool/b.md", Form::Relative),
+                ("personal/tool", Form::RootRelative),
+            ]
+        );
+        assert_eq!(found[3].resolves_to, Path::new(target).join("b.md"));
     }
 
     #[test]
