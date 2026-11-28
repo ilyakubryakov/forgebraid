@@ -17,10 +17,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW, VOLUME_NAME_DOS,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    ReplaceFileW, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -145,28 +147,49 @@ fn open_for_attributes(path: &Path, follow: bool) -> std::io::Result<File> {
         .open(path)
 }
 
-fn identity_from(information: &BY_HANDLE_FILE_INFORMATION) -> FileIdentity {
-    (
-        u64::from(information.dwVolumeSerialNumber),
-        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
-    )
+/// The 64-bit volume serial number and the 128-bit file id (unique on ReFS too, unlike
+/// the 64-bit file index), folded into two numbers so plan files keep their shape. On
+/// NTFS the upper half of the id is zero, so the second number is the file index.
+fn identity_of_handle(file: &File) -> Option<FileIdentity> {
+    // SAFETY: FILE_ID_INFO is plain data and is passed with its own size.
+    let information = unsafe {
+        let mut information: FILE_ID_INFO = std::mem::zeroed();
+        let ok = GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileIdInfo,
+            (&mut information as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        );
+        (ok != 0).then_some(information)
+    };
+    match information {
+        Some(information) => {
+            let id = information.FileId.Identifier;
+            let low = u64::from_le_bytes(id[..8].try_into().ok()?);
+            let high = u64::from_le_bytes(id[8..].try_into().ok()?);
+            Some((information.VolumeSerialNumber, low ^ high))
+        }
+        None => handle_information(file).ok().map(|information| {
+            (
+                u64::from(information.dwVolumeSerialNumber),
+                (u64::from(information.nFileIndexHigh) << 32)
+                    | u64::from(information.nFileIndexLow),
+            )
+        }),
+    }
 }
 
 /// The identity of `path` itself (volume serial number and file index); a symlink or
 /// junction is not followed.
 pub fn file_identity(path: &Path) -> Option<FileIdentity> {
     let file = open_for_attributes(path, false).ok()?;
-    handle_information(&file)
-        .ok()
-        .map(|info| identity_from(&info))
+    identity_of_handle(&file)
 }
 
 /// The identity of what `path` refers to, links followed.
 pub fn identity_following(path: &Path) -> Option<FileIdentity> {
     let file = open_for_attributes(path, true).ok()?;
-    handle_information(&file)
-        .ok()
-        .map(|info| identity_from(&info))
+    identity_of_handle(&file)
 }
 
 fn volume_serial(path: &Path) -> Option<u32> {
@@ -290,7 +313,9 @@ pub fn is_device_name(name: &OsStr) -> bool {
             matches!(stem.get(..3), Some("COM" | "LPT"))
                 && matches!(
                     stem.get(3..),
-                    Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+                    Some(
+                        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
                 )
         }
     }
@@ -319,10 +344,41 @@ pub fn open_regular(path: &Path) -> std::io::Result<File> {
 /// Opens `path` for reading without following a final symlink or junction.
 pub fn open_nofollow(path: &Path) -> std::io::Result<File> {
     refuse_device_name(path)?;
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+        .open(path)?;
+    // Cloud placeholders (OneDrive) and deduplicated files are reparse points too; they
+    // are opened again through their filter driver, which supplies the content.
+    if reparse_tag(&file)?.is_some_and(|tag| !is_link_tag(tag)) {
+        return OpenOptions::new().read(true).open(path);
+    }
+    Ok(file)
+}
+
+fn reparse_tag(file: &File) -> std::io::Result<Option<u32>> {
+    // SAFETY: FILE_ATTRIBUTE_TAG_INFO is plain data and is passed with its own size.
+    unsafe {
+        let mut information: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileAttributeTagInfo,
+            (&mut information as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(
+            (information.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                .then_some(information.ReparseTag),
+        )
+    }
+}
+
+/// Symlinks, junctions and other tags that name another file (IsReparseTagNameSurrogate).
+fn is_link_tag(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
 }
 
 /// A file with other hard links would be split from them by a replace, and a
@@ -366,18 +422,54 @@ pub fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
     }
     let error = std::io::Error::last_os_error();
     // This error means the replaced file is already gone and the new content is still
-    // under its temporary name, so the rename finishes the job.
+    // under its temporary name, so the rename finishes the job. A scanner may hold the
+    // new file for a moment; if the rename keeps failing, the temporary file is the
+    // only copy and is kept.
     if error.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT as i32) {
-        return rename_noreplace(temporary, target);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match rename_noreplace(temporary, target) {
+                Ok(()) => return Ok(()),
+                Err(error) if Instant::now() >= deadline => {
+                    return Err(std::io::Error::other(ReplacementKept(format!(
+                        "{} was replaced, but its new content is only in {}: {error}",
+                        target.display(),
+                        temporary.display()
+                    ))));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
     }
     Err(error)
+}
+
+#[derive(Debug)]
+struct ReplacementKept(String);
+
+impl std::fmt::Display for ReplacementKept {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReplacementKept {}
+
+/// Whether a failed [`replace_file`] left the only copy of the content in the temporary
+/// file, which then must not be removed.
+pub fn replacement_kept(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ReplacementKept>())
 }
 
 /// Writes a finished temporary file over `target` with [`replace_file`].
 pub fn persist_replacing(file: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
     let temporary = file.into_temp_path().keep().map_err(|error| error.error)?;
-    replace_file(&temporary, target).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
+    replace_file(&temporary, target).inspect_err(|error| {
+        if !replacement_kept(error) {
+            let _ = std::fs::remove_file(&temporary);
+        }
     })
 }
 
@@ -404,9 +496,17 @@ pub struct DirLock {
 impl DirLock {
     /// Waits as long as it takes.
     pub fn take(dir: &Path) -> std::io::Result<Self> {
+        let mut denied_since = None;
         loop {
-            if let Some(file) = open_lock(dir)? {
-                return Ok(Self { _file: file });
+            match open_lock(dir)? {
+                LockAttempt::Taken(file) => return Ok(Self { _file: file }),
+                LockAttempt::Busy => denied_since = None,
+                LockAttempt::Denied(error) => {
+                    let since = *denied_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= DELETE_PENDING_WAIT {
+                        return Err(error);
+                    }
+                }
             }
             std::thread::sleep(LOCK_RETRY);
         }
@@ -414,12 +514,20 @@ impl DirLock {
 
     /// Retries a busy lock until `wait` has passed; `None` when it is still busy then.
     pub fn try_take(dir: &Path, wait: Duration) -> std::io::Result<Option<Self>> {
-        let deadline = Instant::now() + wait;
+        let started = Instant::now();
+        let mut denied_since = None;
         loop {
-            if let Some(file) = open_lock(dir)? {
-                return Ok(Some(Self { _file: file }));
+            match open_lock(dir)? {
+                LockAttempt::Taken(file) => return Ok(Some(Self { _file: file })),
+                LockAttempt::Busy => denied_since = None,
+                LockAttempt::Denied(error) => {
+                    let since = *denied_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= DELETE_PENDING_WAIT {
+                        return Err(error);
+                    }
+                }
             }
-            if Instant::now() >= deadline {
+            if started.elapsed() >= wait {
                 return Ok(None);
             }
             std::thread::sleep(LOCK_RETRY);
@@ -427,7 +535,17 @@ impl DirLock {
     }
 }
 
-fn open_lock(dir: &Path) -> std::io::Result<Option<File>> {
+/// How long access to an existing lock file may be denied before it counts as an
+/// error rather than a lock file still being deleted.
+const DELETE_PENDING_WAIT: Duration = Duration::from_secs(2);
+
+enum LockAttempt {
+    Taken(File),
+    Busy,
+    Denied(std::io::Error),
+}
+
+fn open_lock(dir: &Path) -> std::io::Result<LockAttempt> {
     if !std::fs::metadata(dir)?.is_dir() {
         return Err(std::io::Error::other("not a folder"));
     }
@@ -441,8 +559,10 @@ fn open_lock(dir: &Path) -> std::io::Result<Option<File>> {
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&path);
     match opened {
-        Ok(file) => Ok(Some(file)),
-        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(None),
+        Ok(file) => Ok(LockAttempt::Taken(file)),
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+            Ok(LockAttempt::Busy)
+        }
         // A lock file whose last handle just closed is still being deleted for a moment.
         Err(error)
             if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
@@ -451,7 +571,7 @@ fn open_lock(dir: &Path) -> std::io::Result<Option<File>> {
                     .err()
                     .is_none_or(|missing| missing.kind() != std::io::ErrorKind::NotFound) =>
         {
-            Ok(None)
+            Ok(LockAttempt::Denied(error))
         }
         Err(error) => Err(error),
     }
@@ -673,13 +793,16 @@ pub fn processes_inside(_dir: &Path) -> (Vec<Process>, Support) {
     )
 }
 
-/// Device namespace paths (`\\.\`, `\\?\GLOBALROOT`) and DOS device names, which open
-/// devices rather than files.
+/// Device namespace paths (`\\.\`, `\\?\` other than a drive or a volume, pipe and
+/// mailslot shares) and DOS device names, which open devices rather than files.
 pub fn is_pseudo_path(path: &Path) -> bool {
     path.components().any(|component| match component {
         Component::Prefix(prefix) => match prefix.kind() {
             Prefix::DeviceNS(_) => true,
-            Prefix::Verbatim(name) => name.eq_ignore_ascii_case("GLOBALROOT"),
+            Prefix::Verbatim(name) => !name.to_string_lossy().starts_with("Volume{"),
+            Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
+                share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("mailslot")
+            }
             _ => false,
         },
         Component::Normal(name) => is_device_name(name),
@@ -690,8 +813,7 @@ pub fn is_pseudo_path(path: &Path) -> bool {
 /// Refuses a reparse point or a device and reports the path the handle really refers
 /// to, so a path swapped after the check is caught.
 pub fn check_descriptor(file: &File) -> std::io::Result<OpenedFile> {
-    let information = handle_information(file)?;
-    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if reparse_tag(file)?.is_some_and(is_link_tag) {
         return Ok(OpenedFile::Refused);
     }
     let handle = file.as_raw_handle() as HANDLE;
@@ -795,6 +917,32 @@ mod tests {
         assert_eq!(output.status.code(), Some(4));
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "out");
         assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "err");
+    }
+
+    #[test]
+    fn device_paths_are_pseudo_and_drives_are_not() {
+        for device in [
+            r"\\.\pipe\x",
+            r"\\?\pipe\x",
+            r"\\?\NUL",
+            r"\\?\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\x",
+            r"\\localhost\pipe\x",
+            r"\\host\mailslot\x",
+            r"C:\dir\COM0",
+            r"C:\dir\lpt1.txt",
+        ] {
+            assert!(is_pseudo_path(Path::new(device)), "{device}");
+        }
+        for file in [
+            r"C:\dir\x.md",
+            r"\\?\C:\dir\x.md",
+            r"\\?\UNC\server\share\x.md",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\x.md",
+            r"\\server\share\x.md",
+        ] {
+            assert!(!is_pseudo_path(Path::new(file)), "{file}");
+        }
     }
 
     #[test]

@@ -305,13 +305,25 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
         decoded.push(bytes[index]);
         index += 1;
     }
-    // `file:///C:/x` holds the Windows path `C:/x`.
-    if cfg!(windows) && decoded.get(2) == Some(&b':') && decoded[1].is_ascii_alphabetic() {
-        decoded.remove(0);
+    // `file:///C:/x` holds the Windows path `C:/x`; a host share (`file:////host/x`)
+    // would be opened over the network, so it is not followed.
+    if cfg!(windows) {
+        if decoded.get(2) == Some(&b':') && decoded[1].is_ascii_alphabetic() {
+            decoded.remove(0);
+        } else if matches!(decoded.get(1), Some(b'/' | b'\\')) {
+            return None;
+        }
     }
     let path = PathBuf::from(crate::platform::os_string_from_vec(decoded));
     Some(match path.to_str() {
-        Some(text) if text.len() > 1 => PathBuf::from(text.trim_end_matches('/')),
+        Some(text) if text.len() > 1 => {
+            let trimmed = text.trim_end_matches('/');
+            if cfg!(windows) && trimmed.len() == 2 && trimmed.ends_with(':') {
+                PathBuf::from(format!("{trimmed}/"))
+            } else {
+                PathBuf::from(trimmed)
+            }
+        }
         _ => path,
     })
 }
@@ -338,6 +350,17 @@ mod tests {
             PathBuf::from("/home/u/пр")
         );
         assert!(file_uri_path("https://example.com/x").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_uris_name_drives_and_never_hosts() {
+        assert_eq!(
+            file_uri_path("file:///C:/Users/a%20b/").unwrap(),
+            PathBuf::from("C:/Users/a b")
+        );
+        assert_eq!(file_uri_path("file:///C:/").unwrap(), PathBuf::from("C:/"));
+        assert!(file_uri_path("file:////host/share/x").is_none());
     }
 
     #[test]

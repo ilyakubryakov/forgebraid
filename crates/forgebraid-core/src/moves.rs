@@ -1259,8 +1259,9 @@ const JOURNAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2)
 
 impl JournalLock {
     fn take(dir: &Path) -> Result<Self, MoveError> {
-        // The lock is on the journal folder itself, so deleting a lock file cannot let a
-        // second process in; one move or rollback runs at a time per journal folder.
+        // Neither backend's lock can be released by deleting a file (a flock on the folder
+        // itself, or a lock file nobody else can open), so one move or rollback runs at a
+        // time per journal folder.
         match platform::DirLock::try_take(dir, JOURNAL_LOCK_WAIT) {
             Ok(Some(lock)) => Ok(Self { _lock: lock }),
             Ok(None) => Err(MoveError::JournalBusy(dir.to_owned())),
@@ -1965,7 +1966,9 @@ fn write_atomic(
         }
     }
     platform::replace_file(&temporary, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
+        if !platform::replacement_kept(&error) {
+            let _ = std::fs::remove_file(&temporary);
+        }
         io(path)(error)
     })
 }

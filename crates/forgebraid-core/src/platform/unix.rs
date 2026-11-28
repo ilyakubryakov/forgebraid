@@ -206,6 +206,11 @@ pub fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
     std::fs::rename(temporary, target)
 }
 
+/// A rename either happens or leaves the target as it was.
+pub fn replacement_kept(_error: &std::io::Error) -> bool {
+    false
+}
+
 /// Writes a finished temporary file over `target` with [`replace_file`].
 pub fn persist_replacing(file: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
     file.persist(target).map(drop).map_err(|error| error.error)
