@@ -81,10 +81,14 @@ fn references(report: &Value) -> &Vec<Value> {
     report["references"].as_array().unwrap()
 }
 
+fn path_of(value: &Value) -> &Path {
+    Path::new(value.as_str().unwrap())
+}
+
 fn in_file<'a>(report: &'a Value, file: &Path) -> Vec<&'a Value> {
     references(report)
         .iter()
-        .filter(|reference| reference["file"] == file.to_str().unwrap())
+        .filter(|reference| path_of(&reference["file"]) == file)
         .collect()
 }
 
@@ -103,7 +107,6 @@ fn summary(found: &[&Value]) -> Vec<(u64, u64, String, String)> {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn finds_every_form_of_a_unicode_path() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -165,11 +168,13 @@ fn finds_every_form_of_a_unicode_path() {
             "{reference}"
         );
     }
-    assert_eq!(found[4]["resolves_to"], format!("{abs}/docs/a.md"));
+    assert_eq!(
+        path_of(&found[4]["resolves_to"]),
+        fixture.target.join("docs/a.md")
+    );
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn references_inside_the_project_are_excluded_unless_asked() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -191,7 +196,6 @@ fn references_inside_the_project_are_excluded_unless_asked() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn history_files_are_marked() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -223,7 +227,6 @@ fn history_files_are_marked() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn binary_files_and_skipped_directories_are_not_searched() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -237,16 +240,15 @@ fn binary_files_and_skipped_directories_are_not_searched() {
 
     let report = fixture.json(&[]);
     assert!(in_file(&report, &blob).is_empty());
-    let files: Vec<&str> = references(&report)
+    let files: Vec<&Path> = references(&report)
         .iter()
-        .map(|reference| reference["file"].as_str().unwrap())
+        .map(|reference| path_of(&reference["file"]))
         .collect();
-    assert_eq!(files, [text.to_str().unwrap()]);
+    assert_eq!(files, [text.as_path()]);
     assert_eq!(report["files_scanned"], 2);
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn json_is_valid_with_odd_content_and_text_goes_to_stdout_only() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -314,7 +316,6 @@ fn absolute_path_inside_a_longer_path_is_not_a_reference() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn percent_encoded_file_url_is_found() {
     let fixture = Fixture::new();
     let encoded: String = fixture

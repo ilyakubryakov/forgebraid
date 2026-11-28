@@ -11,6 +11,7 @@ pub mod git_ops;
 pub mod hub;
 mod lossy;
 pub mod moves;
+mod pathforms;
 mod platform;
 pub mod references;
 pub mod remote;

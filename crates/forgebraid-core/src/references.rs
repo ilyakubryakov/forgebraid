@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -6,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde::Serialize;
 
 use crate::lossy;
+use crate::pathforms::{self, Spelled, Style};
 
 pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_EXCERPT: usize = 240;
@@ -188,7 +190,7 @@ pub fn find(search: &Search) -> Report {
                 let resolved = normalize(&base.join(&destination));
                 let points_inside = std::iter::once(&target)
                     .chain(&matcher.aliases)
-                    .any(|prefix| resolved.starts_with(prefix));
+                    .any(|prefix| pathforms::starts_with(&resolved, prefix, matcher.style.fold));
                 if points_inside {
                     references.push(Reference {
                         file: link.clone(),
@@ -404,10 +406,18 @@ struct Matcher {
     home_rest: Vec<(String, PathBuf)>,
     name: String,
     projects_root: Option<PathBuf>,
+    style: Style,
+    spelled: Vec<(Spelled, PathBuf)>,
+    home_names: Vec<(Vec<String>, PathBuf)>,
+    folded_name: String,
 }
 
 impl Matcher {
     fn new(target: &Path, search: &Search) -> Self {
+        Self::with_style(target, search, Style::of(target))
+    }
+
+    fn with_style(target: &Path, search: &Search, style: Style) -> Self {
         let aliases: Vec<PathBuf> = search.aliases.iter().map(|alias| absolute(alias)).collect();
         let written: Vec<PathBuf> = std::iter::once(target.to_owned())
             .chain(aliases.iter().cloned())
@@ -437,17 +447,39 @@ impl Matcher {
             }
             None => Vec::new(),
         };
+        let (spelled, home_names) = if style.flexible() {
+            (
+                written
+                    .iter()
+                    .filter_map(|path| Some((pathforms::spell(path)?, path.clone())))
+                    .collect(),
+                home_rest
+                    .iter()
+                    .filter_map(|(rest, path): &(String, PathBuf)| {
+                        let names = pathforms::relative_names(Path::new(rest))?;
+                        (!names.is_empty()).then(|| (names, path.clone()))
+                    })
+                    .collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Self {
+            style,
+            spelled,
+            home_names,
+            folded_name: pathforms::fold_lower(&name),
             target: target.to_owned(),
             real_target: crate::platform::canonicalize(target)
                 .unwrap_or_else(|_| target.to_owned()),
             aliases,
             absolutes,
             home_rest,
-            name: target
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            name,
             projects_root: search.projects_root.as_deref().map(absolute),
         }
     }
@@ -462,14 +494,51 @@ impl Matcher {
     }
 
     fn inside(&self, path: &Path) -> bool {
-        path.starts_with(&self.target) || path.starts_with(&self.real_target)
+        let fold = self.style.fold;
+        pathforms::starts_with(path, &self.target, fold)
+            || pathforms::starts_with(path, &self.real_target, fold)
+    }
+
+    /// `path`, found inside the project by a case-insensitive comparison, with the
+    /// project part spelled as the project path is.
+    fn respell(&self, path: PathBuf) -> PathBuf {
+        if path.starts_with(&self.target) || !self.style.fold {
+            return path;
+        }
+        let depth = self.target.components().count();
+        if pathforms::starts_with(&path, &self.target, true) {
+            join(
+                &self.target,
+                &path.components().skip(depth).collect::<PathBuf>(),
+            )
+        } else {
+            path
+        }
+    }
+
+    fn mentions(&self, text: &str) -> bool {
+        let named = if self.style.fold {
+            pathforms::fold_lower(text).contains(&self.folded_name)
+        } else {
+            text.contains(self.name.as_str())
+        };
+        named || text.contains("file://")
     }
 
     fn scan_file(&self, file: &Path, bytes: &[u8]) -> Vec<Reference> {
         if self.name.is_empty() {
             return Vec::new();
         }
-        if let Some(text) = decode_utf16(bytes) {
+        let utf16 = matches!(bytes, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]);
+        let decoded = if utf16 {
+            Encoding::decode(bytes).map(|(text, _)| text)
+        } else {
+            None
+        };
+        if utf16
+            && decoded.is_none()
+            && let Some(text) = decode_utf16(bytes)
+        {
             if text.contains(self.name.as_str()) {
                 return vec![Reference {
                     file: file.to_owned(),
@@ -484,12 +553,12 @@ impl Matcher {
             }
             return Vec::new();
         }
-        if bytes.iter().take(8192).any(|&byte| byte == 0) {
-            return Vec::new();
-        }
-        let text = String::from_utf8_lossy(bytes);
-        let mentions = |text: &str| text.contains(self.name.as_str()) || text.contains("file://");
-        if !mentions(&text) {
+        let text = match decoded {
+            Some(text) => Cow::Owned(text),
+            None if bytes.iter().take(8192).any(|&byte| byte == 0) => return Vec::new(),
+            None => String::from_utf8_lossy(bytes),
+        };
+        if !self.mentions(&text) {
             return Vec::new();
         }
         let kind = if is_history(file) {
@@ -502,7 +571,7 @@ impl Matcher {
         let base = file.parent().unwrap_or(Path::new("/"));
         let mut found = Vec::new();
         for (index, line) in text.lines().enumerate() {
-            if !mentions(line) {
+            if !self.mentions(line) {
                 continue;
             }
             let runs = Runs::new(line);
@@ -523,9 +592,8 @@ impl Matcher {
         found
     }
 
-    fn matches(&self, line: &str, runs: &Runs, base: &Path) -> Vec<(usize, usize, PathBuf, Form)> {
-        let mut found: Vec<(usize, usize, PathBuf, Form)> = Vec::new();
-        let overlaps = |found: &[(usize, usize, PathBuf, Form)], start: usize, end: usize| {
+    fn exact_matches(&self, line: &str, runs: &Runs, found: &mut Vec<Match>) {
+        let overlaps = |found: &[Match], start: usize, end: usize| {
             found.iter().any(|&(s, e, _, _)| start < e && s < end)
         };
         for (offset, _) in line.match_indices("file://") {
@@ -541,7 +609,7 @@ impl Matcher {
                 .absolutes
                 .iter()
                 .any(|(_, written)| resolved.starts_with(written));
-            if inside && !overlaps(&found, offset, end) {
+            if inside && !overlaps(found, offset, end) {
                 found.push((offset, end, self.canonical(&resolved), Form::FileUrl));
             }
         }
@@ -562,7 +630,7 @@ impl Matcher {
                     written.display(),
                     &line[after..end]
                 )));
-                if resolved.starts_with(written) && !overlaps(&found, start, end) {
+                if resolved.starts_with(written) && !overlaps(found, start, end) {
                     found.push((start, end, self.canonical(&resolved), Form::Absolute));
                 }
             }
@@ -581,14 +649,124 @@ impl Matcher {
                         written.display(),
                         &line[after..end]
                     )));
-                    if resolved.starts_with(written) && !overlaps(&found, start, end) {
+                    if resolved.starts_with(written) && !overlaps(found, start, end) {
                         found.push((start, end, self.canonical(&resolved), Form::Home));
                     }
                 }
             }
         }
-        for (name_start, _) in line.match_indices(self.name.as_str()) {
-            let after = name_start + self.name.len();
+    }
+
+    fn flexible_matches(&self, line: &str, runs: &Runs, found: &mut Vec<Match>) {
+        if self.spelled.len() < self.absolutes.len() {
+            self.exact_matches(line, runs, found);
+        }
+        let style = self.style;
+        let overlaps = |found: &[Match], start: usize, end: usize| {
+            found.iter().any(|&(s, e, _, _)| start < e && s < end)
+        };
+        let resolve = |written: &Path, rest: &str| {
+            let resolved = normalize(&PathBuf::from(format!("{}{rest}", written.display())));
+            resolved.starts_with(written).then_some(resolved)
+        };
+        for (offset, _) in line.match_indices("file://") {
+            let after = offset + "file://".len();
+            let mut end = runs.end(line, after);
+            if style.windows
+                && line[end..].starts_with(':')
+                && pathforms::drive_before_colon(&line[after..end])
+            {
+                end = runs.end(line, end + 1);
+            }
+            let Some((decoded, _)) = pathforms::decode_with_map(&line[after..end]) else {
+                continue;
+            };
+            let start = pathforms::url_path_start(&decoded, style);
+            for (spelled, written) in &self.spelled {
+                let Some(shape) = pathforms::absolute_at(&decoded, start, spelled, style) else {
+                    continue;
+                };
+                let rest = &decoded[shape.end()..];
+                if continues_name(rest) {
+                    continue;
+                }
+                if let Some(resolved) = resolve(written, rest)
+                    && !overlaps(found, offset, end)
+                {
+                    found.push((offset, end, self.canonical(&resolved), Form::FileUrl));
+                    break;
+                }
+            }
+        }
+        for (spelled, written) in &self.spelled {
+            for start in pathforms::absolute_starts(line, spelled.drive) {
+                let run_start = runs.start(start).min(start);
+                let prefix = &line[run_start..start];
+                let allowed = prefix.is_empty()
+                    || (prefix.chars().all(|character| character == '/')
+                        && line[..run_start].ends_with(':'));
+                if !allowed {
+                    continue;
+                }
+                let Some(shape) = pathforms::absolute_at(line, start, spelled, style) else {
+                    continue;
+                };
+                let after = shape.end();
+                if continues_name(&line[after..]) {
+                    continue;
+                }
+                let end = runs.end(line, after);
+                if let Some(resolved) = resolve(written, &line[after..end])
+                    && !overlaps(found, start, end)
+                {
+                    found.push((start, end, self.canonical(&resolved), Form::Absolute));
+                }
+            }
+        }
+        for token in pathforms::home_tokens(style) {
+            for start in pathforms::token_starts(line, token, style) {
+                if runs.start(start) != start {
+                    continue;
+                }
+                for (names, written) in &self.home_names {
+                    let Some(shape) = pathforms::home_at(line, start, token, names, style) else {
+                        continue;
+                    };
+                    let after = shape.end();
+                    if continues_name(&line[after..]) {
+                        continue;
+                    }
+                    let end = runs.end(line, after);
+                    if let Some(resolved) = resolve(written, &line[after..end])
+                        && !overlaps(found, start, end)
+                    {
+                        found.push((start, end, self.canonical(&resolved), Form::Home));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn matches(&self, line: &str, runs: &Runs, base: &Path) -> Vec<Match> {
+        let mut found: Vec<Match> = Vec::new();
+        let overlaps = |found: &[Match], start: usize, end: usize| {
+            found.iter().any(|&(s, e, _, _)| start < e && s < end)
+        };
+        if self.style.flexible() {
+            self.flexible_matches(line, runs, &mut found);
+        } else {
+            self.exact_matches(line, runs, &mut found);
+        }
+        let windows = self.style.windows;
+        let occurrences: Vec<(usize, usize)> = if self.style.fold {
+            pathforms::find_folded(line, &self.name)
+        } else {
+            line.match_indices(self.name.as_str())
+                .map(|(start, name)| (start, start + name.len()))
+                .collect()
+        };
+        for (name_start, after) in occurrences {
             if continues_name(&line[after..]) {
                 continue;
             }
@@ -600,6 +778,7 @@ impl Matcher {
             let text = &line[start..end];
             let before = &line[..start];
             if text.starts_with('/')
+                || (windows && text.starts_with('\\'))
                 || text.starts_with('~')
                 || text.starts_with('$')
                 || text.starts_with('%')
@@ -610,7 +789,7 @@ impl Matcher {
                 continue;
             }
             for (trim_start, candidate) in candidates(text) {
-                if !candidate.contains('/') {
+                if !candidate.contains('/') && !(windows && candidate.contains('\\')) {
                     continue;
                 }
                 let candidate_start = start + trim_start;
@@ -618,16 +797,26 @@ impl Matcher {
                 let resolved = normalize(&base.join(candidate));
                 if self.inside(&resolved) && lexical_matches_filesystem(base, candidate, &resolved)
                 {
-                    found.push((candidate_start, candidate_end, resolved, Form::Relative));
+                    found.push((
+                        candidate_start,
+                        candidate_end,
+                        self.respell(resolved),
+                        Form::Relative,
+                    ));
                     break;
                 }
-                if candidate.starts_with("./") || candidate.starts_with("../") {
+                if is_dot_relative(candidate) {
                     continue;
                 }
                 if let Some(root) = &self.projects_root {
                     let resolved = normalize(&root.join(candidate));
                     if self.inside(&resolved) {
-                        found.push((candidate_start, candidate_end, resolved, Form::RootRelative));
+                        found.push((
+                            candidate_start,
+                            candidate_end,
+                            self.respell(resolved),
+                            Form::RootRelative,
+                        ));
                         break;
                     }
                 }
@@ -639,6 +828,28 @@ impl Matcher {
 }
 
 const MAX_TOKEN: usize = 4096;
+
+type Match = (usize, usize, PathBuf, Form);
+
+/// `./x` and `../x`, and on Windows `.\x` and `..\x`.
+fn is_dot_relative(candidate: &str) -> bool {
+    candidate.starts_with("./")
+        || candidate.starts_with("../")
+        || (cfg!(windows) && (candidate.starts_with(".\\") || candidate.starts_with("..\\")))
+}
+
+/// Whether `candidate`, after any `./`, starts by leaving its folder.
+fn leaves_folder(candidate: &str) -> bool {
+    let mut rest = candidate;
+    loop {
+        match rest.strip_prefix("./") {
+            Some(after) => rest = after,
+            None if cfg!(windows) && rest.starts_with(".\\") => rest = &rest[2..],
+            None => break,
+        }
+    }
+    rest.starts_with("../") || (cfg!(windows) && rest.starts_with("..\\"))
+}
 
 struct Runs {
     starts: Vec<usize>,
@@ -713,7 +924,12 @@ fn outgoing_in_file(project: &Path, file: &Path, bytes: &[u8]) -> Vec<Reference>
         return Vec::new();
     }
     let text = String::from_utf8_lossy(bytes);
-    if !text.contains("../") {
+    let parents: &[&str] = if cfg!(windows) {
+        &["../", "..\\"]
+    } else {
+        &["../"]
+    };
+    if !parents.iter().any(|parent| text.contains(parent)) {
         return Vec::new();
     }
     let base = file.parent().unwrap_or(Path::new("/"));
@@ -724,13 +940,18 @@ fn outgoing_in_file(project: &Path, file: &Path, bytes: &[u8]) -> Vec<Reference>
     };
     let mut found = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        if !line.contains("../") {
+        if !parents.iter().any(|parent| line.contains(parent)) {
             continue;
         }
         let runs = Runs::new(line);
         let mut columns = Columns::new(line);
         let mut last_end = 0;
-        for (offset, _) in line.match_indices("../") {
+        let mut offsets: Vec<usize> = parents
+            .iter()
+            .flat_map(|parent| line.match_indices(parent).map(|(offset, _)| offset))
+            .collect();
+        offsets.sort_unstable();
+        for offset in offsets {
             let start = runs.start(offset);
             if start < last_end {
                 continue;
@@ -741,7 +962,7 @@ fn outgoing_in_file(project: &Path, file: &Path, bytes: &[u8]) -> Vec<Reference>
                 continue;
             }
             for (trim_start, candidate) in candidates(&line[start..end]) {
-                if !candidate.trim_start_matches("./").starts_with("../") {
+                if !leaves_folder(candidate) {
                     continue;
                 }
                 let resolved = normalize(&base.join(candidate));
@@ -771,6 +992,7 @@ fn is_path_char(character: char) -> bool {
             character,
             '/' | '-' | '_' | '.' | '~' | '+' | '@' | '%' | '$' | '{' | '}' | '*'
         )
+        || (cfg!(windows) && character == '\\')
         || is_combining(character)
 }
 
@@ -856,6 +1078,57 @@ fn decode_utf16(bytes: &[u8]) -> Option<String> {
         })
         .collect();
     Some(String::from_utf16_lossy(&units))
+}
+
+/// How a text file is stored. UTF-16 with a byte order mark is common on Windows, as
+/// in PowerShell profiles written by Windows PowerShell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Encoding {
+    /// The text of `bytes`, if they are UTF-8, or UTF-16 with a byte order mark that
+    /// encodes back to exactly the same bytes.
+    pub fn decode(bytes: &[u8]) -> Option<(String, Encoding)> {
+        let encoding = match bytes {
+            [0xFF, 0xFE, ..] => Encoding::Utf16Le,
+            [0xFE, 0xFF, ..] => Encoding::Utf16Be,
+            _ => {
+                return std::str::from_utf8(bytes)
+                    .ok()
+                    .map(|text| (text.to_owned(), Encoding::Utf8));
+            }
+        };
+        let (units, rest) = bytes[2..].as_chunks::<2>();
+        if !rest.is_empty() {
+            return None;
+        }
+        let units: Vec<u16> = units
+            .iter()
+            .map(|&pair| match encoding {
+                Encoding::Utf16Be => u16::from_be_bytes(pair),
+                _ => u16::from_le_bytes(pair),
+            })
+            .collect();
+        String::from_utf16(&units).ok().map(|text| (text, encoding))
+    }
+
+    pub fn encode(self, text: &str) -> Vec<u8> {
+        match self {
+            Encoding::Utf8 => text.as_bytes().to_vec(),
+            Encoding::Utf16Le => [0xFF, 0xFE]
+                .into_iter()
+                .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect(),
+            Encoding::Utf16Be => [0xFE, 0xFF]
+                .into_iter()
+                .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+                .collect(),
+        }
+    }
 }
 
 pub fn percent_decode(text: &str) -> Option<String> {
@@ -971,7 +1244,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
     fn finds_each_form_once() {
         let found = scan(
             "/home/user/Projects/personal/other/notes.md",
@@ -1036,7 +1308,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
     fn trailing_punctuation_is_not_part_of_the_path() {
         let found = scan(
             "/x/notes.md",
@@ -1073,6 +1344,166 @@ mod tests {
         let started = std::time::Instant::now();
         matcher().scan_file(Path::new("/x/big.txt"), line.as_bytes());
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    fn scan_with(style: Style, target: &str, home: &str, file: &str, text: &str) -> Vec<Reference> {
+        let mut search = Search::new(target.into(), vec![]);
+        search.projects_root = Path::new(target)
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_owned);
+        search.home = Some(home.into());
+        Matcher::with_style(Path::new(target), &search, style)
+            .scan_file(Path::new(file), text.as_bytes())
+    }
+
+    #[test]
+    fn a_case_insensitive_volume_matches_every_case() {
+        let fold = Style {
+            windows: false,
+            fold: true,
+        };
+        let text = "/HOME/user/projects/Personal/TOOL/src ~/projects/personal/Tool\n\
+                    file:///home/USER/Projects/personal/tool/x [a](../TOOL/a.md)\n\
+                    /home/user/Projects/personal/tool-old /home/user/Projects/personal/toolx";
+        let found = scan_with(
+            fold,
+            TARGET,
+            "/home/user",
+            "/home/user/Projects/personal/other/notes.md",
+            text,
+        );
+        let summary: Vec<(&str, Form)> = found
+            .iter()
+            .map(|reference| (reference.matched.as_str(), reference.form))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("/HOME/user/projects/Personal/TOOL/src", Form::Absolute),
+                ("~/projects/personal/Tool", Form::Home),
+                ("file:///home/USER/Projects/personal/tool/x", Form::FileUrl),
+                ("../TOOL/a.md", Form::Relative),
+            ]
+        );
+        assert_eq!(found[3].resolves_to, Path::new(TARGET).join("a.md"));
+        assert_eq!(found[0].resolves_to, Path::new(TARGET).join("src"));
+        let exact = scan_with(
+            Style {
+                windows: false,
+                fold: false,
+            },
+            TARGET,
+            "/home/user",
+            "/home/user/Projects/personal/other/notes.md",
+            text,
+        );
+        assert!(exact.is_empty(), "{exact:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_forms_are_found() {
+        let style = Style {
+            windows: true,
+            fold: true,
+        };
+        let target = r"C:\Users\Ann\Projects\personal\tool";
+        let lines = [
+            (
+                r"cd C:\Users\Ann\Projects\personal\tool\src",
+                r"C:\Users\Ann\Projects\personal\tool\src",
+                Form::Absolute,
+            ),
+            (
+                "x = 'c:/users/ann/projects/personal/tool'",
+                "c:/users/ann/projects/personal/tool",
+                Form::Absolute,
+            ),
+            (
+                r#"{"p": "C:\\Users\\Ann\\Projects\\personal\\tool\\"}"#,
+                r"C:\\Users\\Ann\\Projects\\personal\\tool\\",
+                Form::Absolute,
+            ),
+            (
+                "cd /c/Users/Ann/Projects/personal/tool",
+                "/c/Users/Ann/Projects/personal/tool",
+                Form::Absolute,
+            ),
+            (
+                "cd /mnt/c/Users/Ann/Projects/personal/tool/a",
+                "/mnt/c/Users/Ann/Projects/personal/tool/a",
+                Form::Absolute,
+            ),
+            (
+                "[x](file:///C:/Users/Ann/Projects/personal/tool/a.md)",
+                "file:///C:/Users/Ann/Projects/personal/tool/a.md",
+                Form::FileUrl,
+            ),
+            (
+                "<file:///c%3A/Users/Ann/Projects/personal/tool>",
+                "file:///c%3A/Users/Ann/Projects/personal/tool",
+                Form::FileUrl,
+            ),
+            (
+                r"cd ~\Projects\personal\tool",
+                r"~\Projects\personal\tool",
+                Form::Home,
+            ),
+            (
+                r"cd %USERPROFILE%\Projects\personal\tool",
+                r"%USERPROFILE%\Projects\personal\tool",
+                Form::Home,
+            ),
+            (
+                r"cd $env:USERPROFILE\Projects\personal\tool",
+                r"$env:USERPROFILE\Projects\personal\tool",
+                Form::Home,
+            ),
+            (r"see ..\tool\a.md", r"..\tool\a.md", Form::Relative),
+        ];
+        for (line, matched, form) in lines {
+            let found = scan_with(
+                style,
+                target,
+                r"C:\Users\Ann",
+                r"C:\Users\Ann\Projects\personal\other\a.md",
+                line,
+            );
+            let summary: Vec<(&str, Form)> = found
+                .iter()
+                .map(|reference| (reference.matched.as_str(), reference.form))
+                .collect();
+            assert_eq!(summary, [(matched, form)], "{line}");
+        }
+        for line in [
+            r"D:\Users\Ann\Projects\personal\tool",
+            r"C:\Users\Ann\Projects\personal\tool-old",
+            r"\\server\C:\Users\Ann\Projects\personal\tool",
+            "/d/Users/Ann/Projects/personal/tool",
+            "/home/x/c/Users/Ann/Projects/personal/tool",
+        ] {
+            let found = scan_with(style, target, r"C:\Users\Ann", r"C:\x\a.md", line);
+            assert!(found.is_empty(), "{line}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn utf16_text_with_a_byte_order_mark_is_searched() {
+        let text = format!("cd {TARGET}\r\n");
+        for encoding in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            let bytes = encoding.encode(&text);
+            assert_eq!(Encoding::decode(&bytes), Some((text.clone(), encoding)));
+            let found = matcher().scan_file(Path::new("/x/profile.ps1"), &bytes);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].kind, Kind::Text);
+            assert_eq!(found[0].matched, TARGET);
+        }
+        let mut odd = Encoding::Utf16Le.encode(&text);
+        odd.push(b'x');
+        assert_eq!(Encoding::decode(&odd), None);
+        let found = matcher().scan_file(Path::new("/x/profile.ps1"), &odd);
+        assert_eq!(found[0].kind, Kind::Unsupported);
     }
 
     #[test]
