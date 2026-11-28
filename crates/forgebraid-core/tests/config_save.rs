@@ -255,7 +255,10 @@ fn an_unreadable_file_is_not_overwritten() {
     let result = Config::default().save(&path);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
-        matches!(result, Err(ConfigError::Read { .. })),
+        matches!(
+            result,
+            Err(ConfigError::Read { .. } | ConfigError::Edit { .. })
+        ),
         "{result:?}"
     );
     assert_eq!(

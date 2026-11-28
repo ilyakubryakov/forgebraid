@@ -73,6 +73,17 @@ pub enum ConfigError {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if std::fs::metadata(path).is_ok_and(|metadata| {
+                metadata.file_type().is_fifo() || metadata.file_type().is_socket()
+            }) {
+                return Err(ConfigError::Read {
+                    path: path.to_owned(),
+                    source: std::io::Error::other("a pipe or socket is not a config file"),
+                });
+            }
+        }
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
             source,
@@ -85,7 +96,21 @@ impl Config {
 
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
         match path.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let dangling = path.ancestors().skip(1).find(|ancestor| {
+                    ancestor
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                        && std::fs::metadata(ancestor).is_err()
+                });
+                match dangling {
+                    Some(link) => Err(ConfigError::Read {
+                        path: link.to_owned(),
+                        source: std::io::Error::other("a dangling symlink in the config path"),
+                    }),
+                    None => Ok(Self::default()),
+                }
+            }
             _ => Self::load(path),
         }
     }
@@ -122,6 +147,9 @@ impl Config {
             path: parent.clone(),
             source,
         })?;
+        if target.symlink_metadata().is_ok() {
+            check_replaceable(&target).map_err(edit)?;
+        }
         let current = read_existing(&target)?;
         let on_disk: Config =
             toml::from_str(current.as_deref().unwrap_or_default()).map_err(|source| {
@@ -132,9 +160,6 @@ impl Config {
             })?;
         if loaded.is_some_and(|loaded| *loaded != on_disk) {
             return Err(ConfigError::Changed(target));
-        }
-        if current.is_some() {
-            check_replaceable(&target).map_err(edit)?;
         }
         if on_disk == *self && current.is_some() {
             return Ok(());
@@ -185,6 +210,9 @@ impl Config {
             return Err(edit(
                 "the written config would read back differently".into(),
             ));
+        }
+        if resolve_target(path)? != target {
+            return Err(ConfigError::Changed(target));
         }
         write_atomically(&target, text.as_bytes(), current.as_deref()).map_err(
             |error| match error {
@@ -258,10 +286,15 @@ impl Config {
         {
             report("terminal", message);
         }
-        if let Some(editor) = &self.editor
-            && let Some(message) = argv_problem(editor, crate::editor::PLACEHOLDERS)
-        {
-            report("editor", message);
+        if let Some(editor) = &self.editor {
+            let program_is_placeholder = editor
+                .first()
+                .is_some_and(|program| crate::editor::PLACEHOLDERS.contains(&program.as_str()));
+            if let Some(message) = argv_problem(editor, crate::editor::PLACEHOLDERS) {
+                report("editor", message);
+            } else if program_is_placeholder {
+                report("editor", "the first word must be the editor program".into());
+            }
         }
         problems
     }
@@ -460,14 +493,31 @@ fn same_value(key: &str, existing: &toml_edit::Item, fresh: &toml_edit::Item) ->
 }
 
 /// Keeps the entries the user already had, with their comments, in the order of the
-/// new array. toml_edit stores a comment written after an entry's comma in the prefix
-/// of the next entry (or in the array's trailing text for the last one), so each
-/// entry is first given its own comment back before the array is rebuilt.
+/// new array. toml_edit stores the comment written after an entry's comma at the start
+/// of the next entry's prefix (or of the array's trailing text), followed by any
+/// standalone comment lines and the indentation of that next entry; the prefix is
+/// split back into those parts so each comment stays with its own entry. Standalone
+/// lines above a removed entry go with it, unless a blank line separates them: those
+/// move to the end of the array.
 fn merge_array(old: &toml_edit::Array, new: &toml_edit::Array) -> toml_edit::Array {
-    fn split(text: &str) -> (&str, &str) {
-        match text.rfind('\n') {
-            Some(newline) => text.split_at(newline + 1),
-            None => ("", text),
+    struct Parts<'a> {
+        after_previous: &'a str,
+        lead: &'a str,
+        indent: &'a str,
+    }
+    fn parts(text: &str) -> Parts<'_> {
+        let Some(first) = text.find('\n') else {
+            return Parts {
+                after_previous: "",
+                lead: "",
+                indent: text,
+            };
+        };
+        let last = text.rfind('\n').unwrap_or(first);
+        Parts {
+            after_previous: &text[..=first],
+            lead: &text[first + 1..=last],
+            indent: &text[last + 1..],
         }
     }
     fn prefix(value: &toml_edit::Value) -> &str {
@@ -477,41 +527,60 @@ fn merge_array(old: &toml_edit::Array, new: &toml_edit::Array) -> toml_edit::Arr
             .and_then(|prefix| prefix.as_str())
             .unwrap_or_default()
     }
-    let trailing = old.trailing().as_str().unwrap_or_default();
+    struct Entry<'a> {
+        value: &'a toml_edit::Value,
+        lead: &'a str,
+        indent: &'a str,
+        after: &'a str,
+    }
+    let trailing = parts(old.trailing().as_str().unwrap_or_default());
     let values: Vec<&toml_edit::Value> = old.iter().collect();
-    let multiline =
-        values.iter().any(|value| prefix(value).contains('\n')) || trailing.contains('\n');
-    let header = values.first().map_or("", |value| split(prefix(value)).0);
+    let multiline = values.iter().any(|value| prefix(value).contains('\n'))
+        || !trailing.after_previous.is_empty();
+    let header = match values.first() {
+        Some(first) => parts(prefix(first)).after_previous.to_owned(),
+        None => format!("{}{}", trailing.after_previous, trailing.lead),
+    };
+    let footer = if values.is_empty() { "" } else { trailing.lead };
     let indent = values
         .first()
-        .map_or("  ", |value| split(prefix(value)).1)
+        .map_or("  ", |value| parts(prefix(value)).indent)
         .to_owned();
-    let mut entries: Vec<Option<(&toml_edit::Value, &str)>> = values
+    let mut entries: Vec<Option<Entry>> = values
         .iter()
         .enumerate()
         .map(|(index, value)| {
-            let after = match values.get(index + 1) {
-                Some(next) => split(prefix(next)).0,
-                None => split(trailing).0,
-            };
-            Some((*value, after))
+            let own = parts(prefix(value));
+            Some(Entry {
+                value,
+                lead: own.lead,
+                indent: own.indent,
+                after: match values.get(index + 1) {
+                    Some(next) => parts(prefix(next)).after_previous,
+                    None => trailing.after_previous,
+                },
+            })
         })
         .collect();
     let mut merged = toml_edit::Array::new();
-    let mut previous_after = header.to_owned();
+    let mut previous_after = header.clone();
     for (index, wanted) in new.iter().enumerate() {
         let reused = entries.iter_mut().find_map(|slot| {
-            let (value, _) = (*slot)?;
-            if value.as_str().is_some() && value.as_str() == wanted.as_str() {
-                slot.take()
-            } else {
-                None
-            }
+            let matches = slot.as_ref().is_some_and(|entry| {
+                entry.value.as_str().is_some() && entry.value.as_str() == wanted.as_str()
+            });
+            if matches { slot.take() } else { None }
         });
-        let (mut value, own_indent, after) = match reused {
-            Some((value, after)) => (value.clone(), split(prefix(value)).1.to_owned(), after),
+        let (mut value, lead, own_indent, after) = match reused {
+            Some(entry) => (
+                entry.value.clone(),
+                entry.lead,
+                entry.indent.to_owned(),
+                entry.after,
+            ),
             None => (
                 wanted.clone(),
+                "",
                 indent.clone(),
                 if multiline { "\n" } else { "" },
             ),
@@ -523,18 +592,23 @@ fn merge_array(old: &toml_edit::Array, new: &toml_edit::Array) -> toml_edit::Arr
         };
         value
             .decor_mut()
-            .set_prefix(format!("{previous_after}{own_indent}"));
+            .set_prefix(format!("{previous_after}{lead}{own_indent}"));
         if value.decor().suffix().is_none() {
             value.decor_mut().set_suffix("");
         }
         merged.push_formatted(value);
         previous_after = after.to_owned();
     }
-    let rest = split(trailing).1;
+    let mut kept = String::new();
+    for entry in entries.into_iter().flatten() {
+        if let Some(end) = entry.lead.rfind("\n\n") {
+            kept.push_str(&entry.lead[..end + 1]);
+        }
+    }
     let trailing = if merged.is_empty() {
-        format!("{header}{rest}")
+        format!("{header}{kept}{footer}{}", trailing.indent)
     } else {
-        format!("{previous_after}{rest}")
+        format!("{previous_after}{kept}{footer}{}", trailing.indent)
     };
     merged.set_trailing(trailing);
     merged.set_trailing_comma(old.trailing_comma() && !merged.is_empty());
@@ -629,12 +703,19 @@ fn write_atomically(target: &Path, bytes: &[u8], expected: Option<&str>) -> Resu
     file.as_file()
         .set_permissions(std::fs::Permissions::from_mode(mode))?;
     if expected.is_some() {
-        crate::moves::copy_xattrs(target, file.path());
+        use std::os::unix::fs::MetadataExt;
+        let original = std::fs::metadata(target)?;
+        if file.as_file().metadata()?.gid() != original.gid() {
+            std::os::unix::fs::fchown(file.as_file(), None, Some(original.gid()))?;
+        }
+        crate::moves::try_copy_xattrs(target, file.path())?;
     }
     file.as_file().sync_all()?;
     match expected {
         Some(expected) => {
-            if std::fs::read_to_string(target).ok().as_deref() != Some(expected) {
+            let regular =
+                std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file());
+            if !regular || std::fs::read_to_string(target).ok().as_deref() != Some(expected) {
                 return Err(WriteError::Changed);
             }
             file.persist(target).map_err(|error| error.error)?;
@@ -850,6 +931,53 @@ mod tests {
             config.terminal.as_mut().unwrap().push("{dir}".into())
         });
         assert_eq!(inline, "terminal = [\"kitty\", \"-d\", \"{dir}\"] # term\n");
+    }
+
+    #[test]
+    fn array_comments_follow_their_entries_through_edits() {
+        let header = save_text(
+            "reference_roots = [ # add search roots here\n]\n",
+            |config| config.reference_roots = Some(vec!["~/a".into()]),
+        );
+        assert!(header.contains("# add search roots here"), "{header}");
+        let before = "personal_remotes = [\n  \"a.example\", # a\n  # about b\n  \"b.example\",\n  \"c.example\",\n  # footer\n]\n";
+        let dropped_a = save_text(before, |config| {
+            config.personal_remotes.remove(0);
+        });
+        assert!(
+            dropped_a.contains("# about b\n  \"b.example\""),
+            "{dropped_a}"
+        );
+        assert!(dropped_a.contains("# footer\n]"), "{dropped_a}");
+        assert!(!dropped_a.contains("# a\n"), "{dropped_a}");
+        let dropped_b = save_text(before, |config| {
+            config.personal_remotes.remove(1);
+        });
+        assert!(!dropped_b.contains("about b"), "{dropped_b}");
+        assert!(dropped_b.contains("\"a.example\", # a\n"), "{dropped_b}");
+        let separated =
+            "personal_remotes = [\n  \"a.example\",\n  # general note\n\n  \"b.example\",\n]\n";
+        let kept = save_text(separated, |config| {
+            config.personal_remotes.remove(1);
+        });
+        assert!(kept.contains("# general note"), "{kept}");
+    }
+
+    #[test]
+    fn a_retargeted_symlink_or_a_pipe_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo.toml");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path is a valid NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(Config::load(&fifo).is_err());
+        assert!(matches!(
+            Config::default().save(&fifo),
+            Err(ConfigError::Edit { .. })
+        ));
+        let gone = dir.path().join("gone");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &gone).unwrap();
+        assert!(Config::load_or_default(&gone.join("config.toml")).is_err());
     }
 
     #[test]

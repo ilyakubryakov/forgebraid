@@ -231,7 +231,11 @@ fn edit_dry_run_prints_a_shell_safe_command() {
     home.write_default_config("editor = [\"code\", \"--new-window\"]\n");
     let line = stdout(&home.run(&["edit", project.to_str().unwrap(), "--dry-run"]));
     let (cd, command) = line.trim_end().split_once(" && ").unwrap();
-    assert_eq!(shell_words(cd), ["cd", project.to_str().unwrap()], "{line}");
+    assert_eq!(
+        shell_words(cd),
+        ["cd", "-P", "--", project.to_str().unwrap()],
+        "{line}"
+    );
     assert_eq!(
         shell_words(command),
         ["code", "--new-window", project.to_str().unwrap()],

@@ -71,15 +71,21 @@ pub fn split(line: &str) -> Result<Vec<String>, ArgsError> {
     Ok(words)
 }
 
-/// Quotes words so a POSIX shell reads them back unchanged; a first word with `=`
-/// is quoted too, or the shell would take it for a variable assignment.
+const RESERVED: &[&str] = &[
+    "!", "{", "}", "[[", "]]", "case", "do", "done", "elif", "else", "esac", "fi", "for",
+    "function", "if", "in", "select", "then", "time", "until", "while", "coproc",
+];
+
+/// Quotes words so a POSIX shell reads them back unchanged; a first word with `=` or
+/// one that is a shell keyword is quoted too, or the shell would take it for a
+/// variable assignment or syntax.
 pub fn join<S: AsRef<str>>(words: &[S]) -> String {
     words
         .iter()
         .enumerate()
         .map(|(index, word)| {
             let word = word.as_ref();
-            if index == 0 && word.contains('=') {
+            if index == 0 && (word.contains('=') || RESERVED.contains(&word)) {
                 format!("'{}'", word.replace('\'', r"'\''"))
             } else {
                 quote(word)
@@ -136,6 +142,7 @@ mod tests {
             assert_eq!(split(&join(&words)).unwrap(), words);
         }
         assert_eq!(join(&["tool=editor", "a=b"]), "'tool=editor' a=b");
+        assert_eq!(join(&["if", "if"]), "'if' if");
         assert_eq!(join(&["{path}", "~/x", "a{b,c}"]), "{path} '~/x' 'a{b,c}'");
     }
 }

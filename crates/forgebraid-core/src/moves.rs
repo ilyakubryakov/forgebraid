@@ -2058,37 +2058,47 @@ fn write_atomic(
     })
 }
 
-pub(crate) fn copy_xattrs(from: &Path, to: &Path) {
+fn copy_xattrs(from: &Path, to: &Path) {
+    let _ = try_copy_xattrs(from, to);
+}
+
+/// Copies every extended attribute, ACLs included, failing on the first one that
+/// cannot be read or written.
+pub(crate) fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let (Ok(from_c), Ok(to_c)) = (
-        CString::new(from.as_os_str().as_bytes()),
-        CString::new(to.as_os_str().as_bytes()),
-    ) else {
-        return;
-    };
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let unsupported = |error: &std::io::Error| error.raw_os_error() == Some(libc::ENOTSUP);
     // SAFETY: the paths are valid NUL-terminated strings and every buffer passed to the
     // xattr calls is allocated with the length given to them.
     unsafe {
         let size = libc::llistxattr(from_c.as_ptr(), std::ptr::null_mut(), 0);
-        if size <= 0 {
-            return;
+        if size < 0 {
+            let error = std::io::Error::last_os_error();
+            return if unsupported(&error) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        if size == 0 {
+            return Ok(());
         }
         let mut names = vec![0u8; size as usize];
         let size = libc::llistxattr(from_c.as_ptr(), names.as_mut_ptr().cast(), names.len());
-        if size <= 0 {
-            return;
+        if size < 0 {
+            return Err(std::io::Error::last_os_error());
         }
         for name in names[..size as usize].split(|&byte| byte == 0) {
             if name.is_empty() {
                 continue;
             }
-            let Ok(name_c) = CString::new(name) else {
-                continue;
-            };
+            let name_c = CString::new(name).map_err(|_| invalid())?;
             let length = libc::lgetxattr(from_c.as_ptr(), name_c.as_ptr(), std::ptr::null_mut(), 0);
             if length < 0 {
-                continue;
+                return Err(std::io::Error::last_os_error());
             }
             let mut value = vec![0u8; length as usize];
             let length = libc::lgetxattr(
@@ -2098,17 +2108,21 @@ pub(crate) fn copy_xattrs(from: &Path, to: &Path) {
                 value.len(),
             );
             if length < 0 {
-                continue;
+                return Err(std::io::Error::last_os_error());
             }
-            libc::lsetxattr(
+            if libc::lsetxattr(
                 to_c.as_ptr(),
                 name_c.as_ptr(),
                 value.as_ptr().cast(),
                 length as usize,
                 0,
-            );
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
         }
     }
+    Ok(())
 }
 
 fn plan_id() -> String {

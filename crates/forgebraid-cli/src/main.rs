@@ -263,7 +263,7 @@ fn main() -> Result<()> {
                     .map(|word| word.to_string_lossy().into_owned())
                     .collect();
                 println!(
-                    "cd {} && {}",
+                    "cd -P -- {} && {}",
                     forgebraid_core::args::join(&[plan.dir.to_string_lossy()]),
                     forgebraid_core::args::join(&words)
                 );

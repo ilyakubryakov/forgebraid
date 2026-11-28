@@ -40,8 +40,6 @@ pub fn diff(dir: &Path, scope: DiffScope) -> Result<String, OpError> {
     ensure_checkout_root(dir)?;
     let mut args = vec![
         "--no-optional-locks",
-        "-c",
-        "core.quotePath=false",
         "diff",
         "--src-prefix=a/",
         "--dst-prefix=b/",
