@@ -99,7 +99,8 @@ release; the desktop app is waiting for a hands-on check.
   the toolchain, the "waiting for input" state, handing drift merges to an agent.
 - The check for programs working inside a moved folder cannot see processes the system
   protects (hardened services on Linux; on macOS everything an app without Full Disk
-  Access may not inspect). The plan then lists that as an item to check by hand; a check
-  that cannot run at all blocks the move. Live agent sessions are not detected on macOS
+  Access may not inspect). The plan lists that, and applying or rolling back asks for an
+  explicit confirmation (`--accept-partial-process-check` in the CLI); a check that cannot
+  run at all blocks the move. Live agent sessions are not detected on macOS
   yet.
 - Windows support is in progress.
