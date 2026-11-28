@@ -1,3 +1,5 @@
+mod support;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,7 +64,7 @@ impl World {
 
 fn world() -> World {
     let temp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let base = forgebraid_core::canonicalize(temp.path()).unwrap();
     let home = base.join("home");
     let root = home.join("Projects");
     let from = root.join("personal/tool");
@@ -126,7 +128,7 @@ fn world() -> World {
         &format!("{{\"cwd\":\"{}\"}}\n", from.display()),
     );
     std::fs::create_dir_all(root.join("links")).unwrap();
-    std::os::unix::fs::symlink("../personal/tool", root.join("links/tool")).unwrap();
+    support::symlink("../personal/tool", root.join("links/tool")).unwrap();
 
     World {
         journal: base.join("journal"),
@@ -156,10 +158,14 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             } else if kind.is_dir() {
                 stack.push(path);
             } else {
-                use std::os::unix::fs::MetadataExt;
                 let metadata = std::fs::metadata(&path).unwrap();
-                let mut bytes =
-                    format!("file:{:o}:{}:", metadata.mode(), metadata.nlink()).into_bytes();
+                #[cfg(unix)]
+                let mut bytes = {
+                    use std::os::unix::fs::MetadataExt;
+                    format!("file:{:o}:{}:", metadata.mode(), metadata.nlink()).into_bytes()
+                };
+                #[cfg(not(unix))]
+                let mut bytes = format!("file:{}:", metadata.permissions().readonly()).into_bytes();
                 bytes.extend(std::fs::read(&path).unwrap());
                 files.insert(path.clone(), bytes);
             }
@@ -191,6 +197,10 @@ fn assert_same(before: &BTreeMap<PathBuf, Vec<u8>>, after: &BTreeMap<PathBuf, Ve
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn plan_apply_verify_and_rollback() {
     let world = world();
     let before = snapshot(&world.base);
@@ -312,6 +322,10 @@ fn plan_apply_verify_and_rollback() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn apply_refuses_files_changed_after_planning() {
     let world = world();
     let plan = moves::plan(&world.request()).unwrap();
@@ -325,6 +339,10 @@ fn apply_refuses_files_changed_after_planning() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn rollback_stops_at_a_newer_edit_and_resumes() {
     let world = world();
     let before = snapshot(&world.base);
@@ -367,6 +385,10 @@ fn blockers_stop_apply() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn hand_added_steps_are_refused() {
     let world = world();
     let request = world.request();
@@ -395,6 +417,10 @@ fn hand_added_steps_are_refused() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn adopt_a_folder_that_was_moved_by_hand() {
     let world = world();
     std::fs::create_dir_all(world.to.parent().unwrap()).unwrap();
@@ -462,13 +488,17 @@ fn journal_reached_through_a_symlink_inside_the_folder_is_refused() {
     let plan = moves::plan(&request).unwrap();
     std::fs::create_dir_all(world.from.join(".journal")).unwrap();
     let alias = world.base.join("journal-alias");
-    std::os::unix::fs::symlink(world.from.join(".journal"), &alias).unwrap();
+    support::symlink(world.from.join(".journal"), &alias).unwrap();
     let error = moves::apply(&plan, &request, &alias).unwrap_err();
     assert!(error.to_string().contains("journal"), "{error}");
     assert!(world.from.exists());
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn rollback_survives_a_cut_off_journal_line() {
     let world = world();
     let before = snapshot(&world.base);
@@ -490,7 +520,7 @@ fn history_behind_a_symlink_is_not_edited() {
     let world = world();
     let shared = world.base.join("shared.data");
     std::fs::write(&shared, format!("{}\n", world.from.display())).unwrap();
-    std::os::unix::fs::symlink(&shared, world.home.join(".config/app/extra.jsonl")).unwrap();
+    support::symlink(&shared, world.home.join(".config/app/extra.jsonl")).unwrap();
     let plan = moves::plan(&world.request()).unwrap();
     assert!(
         !plan.steps.iter().any(
@@ -500,6 +530,10 @@ fn history_behind_a_symlink_is_not_edited() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn verify_notices_an_edited_file_removed_after_the_move() {
     let world = world();
     let request = world.request();
@@ -542,8 +576,8 @@ fn a_claude_folder_shared_with_another_project_is_left_for_a_manual_merge() {
     write(
         &folder.join("other.jsonl"),
         &format!(
-            "{{\"cwd\":\"{}\"}}\n",
-            world.root.join("personal/tool_x").display()
+            "{}\n",
+            serde_json::json!({"cwd": world.root.join("personal/tool_x")})
         ),
     );
     let plan = moves::plan(&world.request()).unwrap();
@@ -595,7 +629,7 @@ fn codex_trust_lock_files_and_sync_become_manual_checks() {
     write(
         &world.home.join(".config/.codex/config.toml"),
         &format!(
-            "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            "[projects.'{}']\ntrust_level = \"trusted\"\n",
             world.from.display()
         ),
     );
@@ -638,12 +672,12 @@ fn a_codex_config_behind_a_symlink_is_still_a_manual_check() {
     write(
         &dotfiles,
         &format!(
-            "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            "[projects.'{}']\ntrust_level = \"trusted\"\n",
             world.from.display()
         ),
     );
     std::fs::create_dir_all(world.home.join(".config/.codex")).unwrap();
-    std::os::unix::fs::symlink(&dotfiles, world.home.join(".config/.codex/config.toml")).unwrap();
+    support::symlink(&dotfiles, world.home.join(".config/.codex/config.toml")).unwrap();
     let plan = moves::plan(&world.request()).unwrap();
     assert!(
         plan.manual
@@ -658,6 +692,10 @@ fn a_codex_config_behind_a_symlink_is_still_a_manual_check() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn journals_are_listed_with_their_state() {
     let world = world();
     let request = world.request();
@@ -672,6 +710,8 @@ fn journals_are_listed_with_their_state() {
     assert!(listed[0].repaired_after_rollback);
 }
 
+// The lock is held here with flock; the Windows lock file is tested in atomic.rs.
+#[cfg(unix)]
 #[test]
 fn a_journal_in_use_cannot_be_rolled_back_twice_at_once() {
     use std::os::fd::AsRawFd;
@@ -694,6 +734,10 @@ fn a_journal_in_use_cannot_be_rolled_back_twice_at_once() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn the_same_plan_cannot_be_applied_twice() {
     let world = world();
     let request = world.request();

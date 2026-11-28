@@ -1,3 +1,5 @@
+mod support;
+
 use std::ffi::OsString;
 
 use forgebraid_core::Config;
@@ -145,13 +147,13 @@ fn a_symlinked_folder_counts_as_a_folder_and_is_not_resolved() {
     let real = dir.path().join("real");
     std::fs::create_dir(&real).unwrap();
     let link = dir.path().join("link");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    support::symlink(&real, &link).unwrap();
     let plan = editor::plan(&with_editor(&["code"]), &link).unwrap();
     assert_eq!(plan.path, link);
     assert_eq!(plan.dir, link);
 
     let dangling = dir.path().join("dangling");
-    std::os::unix::fs::symlink(dir.path().join("gone"), &dangling).unwrap();
+    support::symlink(dir.path().join("gone"), &dangling).unwrap();
     assert!(matches!(
         editor::plan(&with_editor(&["code"]), &dangling),
         Err(EditorError::NotFound(path)) if path == dangling

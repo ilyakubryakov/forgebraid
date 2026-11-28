@@ -35,7 +35,9 @@ fn insert(connection: &Connection, id: &str, title: Option<&str>, uris: &[String
 }
 
 fn uri(path: &Path) -> String {
-    format!("file://{}", path.display()).replace(' ', "%20")
+    let text = path.display().to_string().replace('\\', "/");
+    let slash = if text.starts_with('/') { "" } else { "/" };
+    format!("file://{slash}{text}").replace(' ', "%20")
 }
 
 fn agy_only() -> SessionOptions {

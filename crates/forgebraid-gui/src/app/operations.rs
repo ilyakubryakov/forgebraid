@@ -581,9 +581,13 @@ mod tests {
     use crate::management::{BuildSuccess, RestartTarget};
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    )]
     fn apply_requires_a_review_of_the_unchanged_selection_and_starts_only_once() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = forgebraid_core::canonicalize(temp.path()).unwrap();
         let source = root.join("source");
         fs::create_dir(&source).unwrap();
         fs::write(

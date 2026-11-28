@@ -331,13 +331,7 @@ impl Config {
         let mut roots: Vec<PathBuf> = match &self.reference_roots {
             Some(roots) => roots.iter().map(|root| expand_home(root)).collect(),
             None => home_dir()
-                .map(|home| {
-                    dirs::DEFAULT_REFERENCE_ROOTS
-                        .iter()
-                        .map(|relative| home.join(relative))
-                        .filter(|path| path.exists())
-                        .collect()
-                })
+                .map(|home| dirs::default_reference_roots(&home))
                 .unwrap_or_default(),
         };
         if let Some(tags) = crate::tags::default_path().filter(|tags| tags.is_file())
@@ -432,7 +426,7 @@ fn argv_problem(argv: &[String], placeholders: &[&str]) -> Option<String> {
 }
 
 fn resolve_target(path: &Path) -> Result<PathBuf, ConfigError> {
-    match std::fs::canonicalize(path) {
+    match crate::platform::canonicalize(path) {
         Ok(real) => Ok(real),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if path.symlink_metadata().is_ok() {
@@ -900,6 +894,8 @@ mod tests {
         assert!(kept.contains("# general note"), "{kept}");
     }
 
+    // FIFOs exist only on Unix; Windows device names are covered in atomic.rs.
+    #[cfg(unix)]
     #[test]
     fn a_retargeted_symlink_or_a_pipe_is_not_written() {
         let dir = tempfile::tempdir().unwrap();
@@ -913,7 +909,7 @@ mod tests {
             Err(ConfigError::Edit { .. })
         ));
         let gone = dir.path().join("gone");
-        std::os::unix::fs::symlink(dir.path().join("missing"), &gone).unwrap();
+        crate::platform::symlink(dir.path().join("missing"), &gone).unwrap();
         assert!(Config::load_or_default(&gone.join("config.toml")).is_err());
     }
 
@@ -956,7 +952,7 @@ mod tests {
         std::fs::write(&a, "old").unwrap();
         std::fs::write(&b, "other").unwrap();
         let link = dir.path().join("config.toml");
-        std::os::unix::fs::symlink(&b, &link).unwrap();
+        crate::platform::symlink(&b, &link).unwrap();
         assert!(matches!(
             crate::atomic::write_atomically(&a, b"new", Some(b"old"), Some(&link)),
             Err(crate::atomic::WriteError::Changed)

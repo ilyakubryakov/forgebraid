@@ -1452,7 +1452,7 @@ fn load_catalogue(args: Args, claude_home: Option<&Path>) -> Result<Snapshot> {
         .collect();
     let source = config.resolved_source_dir(management::built_from());
     let self_source = forgebraid_core::selfbuild::is_source(&source)
-        .then(|| source.canonicalize().ok())
+        .then(|| forgebraid_core::canonicalize(source).ok())
         .flatten();
     Ok(Snapshot {
         self_source,
@@ -1574,6 +1574,8 @@ mod tests {
         assert!(dialog.rollback.confirmation.is_none());
     }
 
+    // Installed builds are switched through symlinks, which Windows does not do yet.
+    #[cfg(unix)]
     #[test]
     fn opening_the_window_schedules_startup_confirmation_and_shows_its_result() {
         use forgebraid_core::selfbuild;
@@ -1709,12 +1711,12 @@ mod tests {
         };
         assert_eq!(
             load_catalogue(args.clone(), None).unwrap().catalogue.root,
-            configured.canonicalize().unwrap()
+            forgebraid_core::canonicalize(configured).unwrap()
         );
         args.root = Some(override_root.clone());
         assert_eq!(
             load_catalogue(args, None).unwrap().catalogue.root,
-            override_root.canonicalize().unwrap()
+            forgebraid_core::canonicalize(override_root).unwrap()
         );
     }
 
@@ -1728,7 +1730,7 @@ mod tests {
             let project = root.join(name);
             fs::create_dir(&project).unwrap();
             fs::write(project.join(".project.toml"), "").unwrap();
-            project.canonicalize().unwrap()
+            forgebraid_core::canonicalize(project).unwrap()
         };
         create_project("beta");
         let gamma = create_project("gamma");
@@ -2021,7 +2023,7 @@ mod tests {
         let project = root.join(relative);
         fs::create_dir_all(&project).unwrap();
         fs::write(project.join(".project.toml"), "").unwrap();
-        project.canonicalize().unwrap()
+        forgebraid_core::canonicalize(project).unwrap()
     }
 
     pub(super) fn test_scan(app: &mut App) {

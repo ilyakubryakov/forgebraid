@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -32,10 +31,20 @@ fn git_out(dir: &Path, args: &[&str]) {
     );
 }
 
-fn fake_agent(dir: &Path, body: &str) -> PathBuf {
+/// A reviewer stand-in: a shell script on Unix, a batch file on Windows.
+fn fake_agent(dir: &Path, unix: &str, windows: &str) -> PathBuf {
+    if cfg!(windows) {
+        let path = dir.join("agent.cmd");
+        std::fs::write(&path, format!("@echo off\r\n{windows}\r\n")).unwrap();
+        return path;
+    }
     let path = dir.join("agent");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{unix}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     path
 }
 
@@ -76,6 +85,7 @@ fn stores_reports_and_limits_cycles() {
             "printf '%s\\n' \"$@\" > {}; echo 'no findings'",
             args_file.display()
         ),
+        &format!("echo %* > \"{}\"\r\necho no findings", args_file.display()),
     );
     let store = root.path().join("store");
     let request = request(&project, agent, store.clone());
@@ -106,7 +116,7 @@ fn stores_reports_and_limits_cycles() {
     other.series = Some("second".into());
     assert_eq!(review::run(&other, &config).unwrap().cycle, 1);
     assert_eq!(
-        review::history(&store, &std::fs::canonicalize(&project).unwrap()).len(),
+        review::history(&store, &forgebraid_core::canonicalize(&project).unwrap()).len(),
         5
     );
 }
@@ -115,7 +125,11 @@ fn stores_reports_and_limits_cycles() {
 fn work_projects_need_confirmation_and_failures_are_recorded() {
     let root = tempfile::tempdir().unwrap();
     let project = project(root.path(), Some("git@gitlab.example.com:corp/tool.git"));
-    let agent = fake_agent(root.path(), "echo boom >&2; exit 3");
+    let agent = fake_agent(
+        root.path(),
+        "echo boom >&2; exit 3",
+        "echo boom 1>&2\r\nexit /b 3",
+    );
     let mut request = request(&project, agent, root.path().join("store"));
     let config = Config::default();
     assert!(matches!(
@@ -176,6 +190,10 @@ fn the_reviewer_works_on_a_copy_without_project_agent_settings() {
             "pwd > {seen}; cat a.txt new.txt >> {seen}; ls -a >> {seen}; echo vandal > a.txt; rm -rf .git; echo done",
             seen = seen.display()
         ),
+        &format!(
+            "cd > \"{seen}\"\r\ntype a.txt new.txt >> \"{seen}\"\r\ndir /a /b >> \"{seen}\"\r\necho vandal> a.txt\r\nrmdir /s /q .git\r\necho done",
+            seen = seen.display()
+        ),
     );
     let request = request(&project, agent, root.path().join("store"));
     let record = review::run(&request, &Config::default()).unwrap();
@@ -192,12 +210,15 @@ fn the_reviewer_works_on_a_copy_without_project_agent_settings() {
         "changed"
     );
     assert!(project.join(".git").is_dir());
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(&record.report)
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o077, 0, "reports are private");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&record.report)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "reports are private");
+    }
 }
 
 #[test]
@@ -205,7 +226,7 @@ fn a_subfolder_of_a_work_repository_needs_confirmation() {
     let root = tempfile::tempdir().unwrap();
     let project = project(root.path(), Some("git@gitlab.example.com:corp/tool.git"));
     std::fs::create_dir_all(project.join("src")).unwrap();
-    let agent = fake_agent(root.path(), "echo ok");
+    let agent = fake_agent(root.path(), "echo ok", "echo ok");
     let request = request(&project.join("src"), agent, root.path().join("store"));
     assert!(matches!(
         review::run(&request, &Config::default()),
@@ -217,7 +238,7 @@ fn a_subfolder_of_a_work_repository_needs_confirmation() {
 fn branch_names_are_validated() {
     let root = tempfile::tempdir().unwrap();
     let project = project(root.path(), None);
-    let agent = fake_agent(root.path(), "echo ok");
+    let agent = fake_agent(root.path(), "echo ok", "echo ok");
     let mut request = request(&project, agent, root.path().join("store"));
     request.target = Target::Base("audit;notes".into());
     assert!(matches!(

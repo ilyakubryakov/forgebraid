@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use forgebraid_core::hub::AgentHomes;
@@ -19,7 +18,7 @@ impl Fake {
     }
 
     pub fn root(&self) -> PathBuf {
-        std::fs::canonicalize(self.dir.path()).unwrap()
+        forgebraid_core::canonicalize(self.dir.path()).unwrap()
     }
 
     pub fn home(&self) -> PathBuf {
@@ -59,7 +58,10 @@ impl Fake {
             format!("{pid} (agent) {}\n", fields.join(" ")),
         )
         .unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(cwd, dir.join("cwd")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(cwd, dir.join("cwd")).unwrap();
     }
 
     pub fn restart(&self, pid: u32, cmdline: &[&str], cwd: &Path, start_time: u64) {
@@ -69,12 +71,10 @@ impl Fake {
 
     pub fn hold_lock(&self, pid: u32, file: &Path) {
         write(file, "");
-        let metadata = std::fs::metadata(file).unwrap();
-        let (major, minor) = split_dev(metadata.dev());
-        let line = format!(
-            "1: FLOCK  ADVISORY  WRITE {pid} {major:02x}:{minor:02x}:{} 0 EOF\n",
-            metadata.ino()
-        );
+        let (dev, inode) = forgebraid_core::file_identity(file).unwrap();
+        let (major, minor) = split_dev(dev);
+        let line =
+            format!("1: FLOCK  ADVISORY  WRITE {pid} {major:02x}:{minor:02x}:{inode} 0 EOF\n");
         let locks = self.proc_root().join("locks");
         let mut text = std::fs::read_to_string(&locks).unwrap_or_default();
         text.push_str(&line);

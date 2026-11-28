@@ -260,7 +260,7 @@ fn normalize(path: &Path) -> Option<PathBuf> {
         return None;
     }
     path.ancestors().find_map(|existing| {
-        let real = std::fs::canonicalize(existing).ok()?;
+        let real = crate::platform::canonicalize(existing).ok()?;
         let rest = path.strip_prefix(existing).ok()?;
         lexical(&real.join(rest))
     })
@@ -271,13 +271,12 @@ fn lexical(path: &Path) -> Option<PathBuf> {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::RootDir => normal.push("/"),
+            Component::Prefix(_) | Component::RootDir => normal.push(component.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
                 normal.pop();
             }
             Component::Normal(part) => normal.push(part),
-            Component::Prefix(_) => return None,
         }
     }
     path.has_root().then_some(normal)
@@ -305,6 +304,10 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
         }
         decoded.push(bytes[index]);
         index += 1;
+    }
+    // `file:///C:/x` holds the Windows path `C:/x`.
+    if cfg!(windows) && decoded.get(2) == Some(&b':') && decoded[1].is_ascii_alphabetic() {
+        decoded.remove(0);
     }
     let path = PathBuf::from(crate::platform::os_string_from_vec(decoded));
     Some(match path.to_str() {
@@ -356,15 +359,17 @@ mod tests {
         assert_eq!(attribute(&escaped, project), None);
     }
 
+    // Windows resolves `..` in a path before following links, as `lexical` does.
+    #[cfg(unix)]
     #[test]
     fn existing_paths_resolve_dot_dot_after_symlinks() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::platform::canonicalize(dir.path()).unwrap();
         let project = root.join("p/app");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(root.join("other/sub")).unwrap();
         std::fs::create_dir_all(root.join("other/app")).unwrap();
-        std::os::unix::fs::symlink(root.join("other/sub"), root.join("p/link")).unwrap();
+        crate::platform::symlink(root.join("other/sub"), root.join("p/link")).unwrap();
         assert_eq!(attribute(&root.join("p/link/../app"), &project), None);
         assert_eq!(
             attribute(&root.join("p/link/../app"), &root.join("other/app")),

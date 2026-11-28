@@ -1,3 +1,5 @@
+mod support;
+
 mod hub_common;
 
 use forgebraid_core::agents::Agent;
@@ -32,7 +34,7 @@ fn drift_between_instruction_files() {
 
     let linked = fake.project("linked");
     write(&linked.join("AGENTS.md"), "shared\n");
-    std::os::unix::fs::symlink("AGENTS.md", linked.join("GEMINI.md")).unwrap();
+    support::symlink("AGENTS.md", linked.join("GEMINI.md")).unwrap();
     let report = instructions::report(&homes, &linked);
     assert_eq!(report.drift.len(), 1);
     assert_eq!(
@@ -80,7 +82,7 @@ fn lists_agent_files_and_parses_rule_triggers() {
     write(
         &homes.codex.join("config.toml"),
         &format!(
-            "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            "[projects.'{}']\ntrust_level = \"trusted\"\n",
             project.display()
         ),
     );
@@ -245,10 +247,13 @@ fn memory_location_override_is_reported() {
 }
 
 fn fake_shell(fake: &Fake, name: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = fake.root().join("bin").join(name);
     write(&path, "#!/bin/false\n");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     path
 }
 
@@ -405,6 +410,8 @@ fn shells_are_validated_and_only_posix_shells_wrap() {
     assert!(with_shell(fake.root().join("bin/missing").to_str().unwrap()).is_err());
     let not_executable = fake.root().join("bin/sh");
     write(&not_executable, "");
+    // Windows has no executable bit; any file can be a program there.
+    #[cfg(unix)]
     assert!(with_shell(not_executable.to_str().unwrap()).is_err());
 }
 
@@ -435,7 +442,7 @@ fn instruction_symlinks_to_secrets_are_not_read() {
     let auth = homes.codex.join("auth.json");
     write(&auth, "{\"token\": \"TOKEN-SECRET\"}\n@leak.md\n");
     write(&project.join("AGENTS.md"), "rules\n");
-    std::os::unix::fs::symlink(&auth, project.join("CLAUDE.md")).unwrap();
+    support::symlink(&auth, project.join("CLAUDE.md")).unwrap();
     let report = instructions::report(&homes, &project);
     let json = serde_json::to_string(&report).unwrap();
     assert!(!json.contains("TOKEN-SECRET"), "{json}");
@@ -455,7 +462,7 @@ fn instruction_symlinks_to_dotenv_files_are_not_read() {
     let project = fake.project("app");
     write(&project.join(".env"), "API_TOKEN=ENV-SECRET\n");
     write(&project.join("AGENTS.md"), "rules\n");
-    std::os::unix::fs::symlink(project.join(".env"), project.join("CLAUDE.md")).unwrap();
+    support::symlink(project.join(".env"), project.join("CLAUDE.md")).unwrap();
     let report = instructions::report(&homes, &project);
     let json = serde_json::to_string(&report).unwrap();
     assert!(!json.contains("ENV-SECRET"), "{json}");

@@ -326,7 +326,7 @@ pub fn update<T>(
         }
     };
     let target = match current {
-        Some(_) => std::fs::canonicalize(path),
+        Some(_) => crate::platform::canonicalize(path),
         None => std::path::absolute(path),
     }
     .map_err(write)?;
@@ -373,10 +373,18 @@ mod tests {
         assert!(matches!(check_name("Work"), Err(TagError::Reserved(_))));
     }
 
+    fn absolute(unix: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{}", unix.replace('/', "\\")))
+        } else {
+            PathBuf::from(unix)
+        }
+    }
+
     #[test]
     fn create_assign_rename_delete() {
         let mut tags = Tags::default();
-        let project = Path::new("/p/personal/tool");
+        let project = &absolute("/p/personal/tool");
         tags.create("Rust", Some(Colour::Orange)).unwrap();
         assert!(matches!(
             tags.create("rust", None),
@@ -385,7 +393,7 @@ mod tests {
         tags.assign(project, "rust").unwrap();
         tags.assign(project, "gui").unwrap();
         assert_eq!(tags.of(project), ["Rust", "gui"]);
-        assert!(tags.has(Path::new("/p/personal/./tool"), "RUST"));
+        assert!(tags.has(&absolute("/p/personal/./tool"), "RUST"));
         tags.rename("rust", "Rust lang").unwrap();
         assert_eq!(tags.of(project), ["Rust lang", "gui"]);
         assert_eq!(tags.tags["Rust lang"].colour, Some(Colour::Orange));
@@ -407,7 +415,7 @@ mod tests {
     fn updates_are_written_and_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("forgebraid").join(FILE_NAME);
-        let project = dir.path().join("Projects/tool");
+        let project = dir.path().join("Projects").join("tool");
         std::fs::create_dir_all(&project).unwrap();
         let (tags, ()) = update(&path, |tags| tags.assign(&project, "client")).unwrap();
         assert_eq!(Tags::load(&path).unwrap(), tags);

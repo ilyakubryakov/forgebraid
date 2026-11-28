@@ -200,7 +200,7 @@ const PROJECT_AGENT_SETTINGS: &[&str] = &[
 ];
 
 pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, ReviewError> {
-    let given = std::fs::canonicalize(&request.project).map_err(io(&request.project))?;
+    let given = crate::platform::canonicalize(&request.project).map_err(io(&request.project))?;
     match &request.target {
         Target::Commit(value) | Target::Base(value) if !valid_ref(value) => {
             return Err(ReviewError::InvalidCommit(value.clone()));
@@ -258,7 +258,7 @@ pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, Rev
         ),
         Ok(()) => {
             let args = argv(request.reviewer, &request.target, &program, &scratch_report);
-            let mut command = Command::new(&args[0]);
+            let mut command = crate::platform::command(&args[0]);
             command.args(&args[1..]).current_dir(&copy);
             match run_group(command, REVIEW_TIMEOUT) {
                 Ok(output) if output.status.success() => (
@@ -360,9 +360,9 @@ fn disposable_copy(project: &Path, copy: &Path, target: &Target) -> Result<(), S
             .split(|&byte| byte == 0)
             .filter(|name| !name.is_empty())
         {
-            let relative = Path::new(crate::platform::os_str_from_bytes(name));
-            let source = project.join(relative);
-            let target = copy.join(relative);
+            let relative = crate::platform::path_from_bytes(name);
+            let source = project.join(&relative);
+            let target = copy.join(&relative);
             if source.is_file() && !source.is_symlink() {
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;

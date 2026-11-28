@@ -3,9 +3,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -426,7 +424,7 @@ fn can_retry_worktree_repair(plan: &Plan) -> bool {
     // Core repairs worktrees after writing all rollback records.
     !plan.adopt
         && plan.from.symlink_metadata().is_ok_and(|metadata| {
-            metadata.is_dir() && plan.from_identity == Some((metadata.dev(), metadata.ino()))
+            metadata.is_dir() && plan.from_identity == forgebraid_core::file_identity(&plan.from)
         })
         && plan
             .to
@@ -793,7 +791,7 @@ fn prepare_parent(
     relative: &Path,
     created: &mut CreatedDirs,
 ) -> Result<PathBuf, String> {
-    let mut parent = root.canonicalize().map_err(display_error)?;
+    let mut parent = forgebraid_core::canonicalize(root).map_err(display_error)?;
     for part in relative.components() {
         let Component::Normal(part) = part else {
             return Err("Use a group path inside the projects root.".into());
@@ -847,7 +845,7 @@ fn write_clone_templates(project: &Path, name: &str, agents: &[Agent]) -> Result
 }
 
 fn add_clone_remote(path: &Path, url: &str) -> Result<(), String> {
-    let mut command = Command::new("git");
+    let mut command = forgebraid_core::command("git");
     for (key, _) in
         std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_"))
     {
@@ -1070,7 +1068,7 @@ impl RestartTarget {
         }
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
         let argv = selfbuild::restart_command(&self.install_root, "forgebraid", &args);
-        let mut command = Command::new(&argv[0]);
+        let mut command = forgebraid_core::command(&argv[0]);
         command.args(&argv[1..]);
         spawn_detached(command).map_err(|error| {
             if selfbuild::pending(&self.install_root)
@@ -1128,6 +1126,8 @@ mod tests {
         }
     }
 
+    // Installed builds are switched through symlinks, which Windows does not do yet.
+    #[cfg(unix)]
     #[test]
     fn only_an_installed_gui_start_can_confirm_or_recover_a_build() {
         use std::os::unix::fs::symlink;
@@ -1183,9 +1183,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    )]
     fn move_subset_keeps_the_required_steps_and_the_full_original_plan() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = forgebraid_core::canonicalize(temp.path()).unwrap();
         let request = move_request(&root);
         for name in ["one.md", "two.md"] {
             fs::write(root.join(name), format!("See {}\n", request.from.display())).unwrap();
@@ -1208,9 +1212,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    )]
     fn apply_verifies_selected_steps_and_keeps_the_journal_for_rollback() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap().join("projects");
+        let root = forgebraid_core::canonicalize(temp.path())
+            .unwrap()
+            .join("projects");
         fs::create_dir(&root).unwrap();
         let request = move_request(&root);
         let included = root.join("included.md");
@@ -1261,7 +1271,7 @@ mod tests {
     #[test]
     fn move_validation_distinguishes_group_paths_and_adoption() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = forgebraid_core::canonicalize(temp.path()).unwrap();
         let request = move_request(&root);
         let mut dialog = MoveDialog {
             from: Some(request.from.clone()),
@@ -1303,7 +1313,9 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
-        let projects = temp.path().canonicalize().unwrap().join("projects");
+        let projects = forgebraid_core::canonicalize(temp.path())
+            .unwrap()
+            .join("projects");
         let outside = temp.path().join("outside");
         fs::create_dir(&projects).unwrap();
         fs::create_dir(&outside).unwrap();
@@ -1376,7 +1388,7 @@ mod tests {
     #[test]
     fn rollback_checks_for_work_remotes_at_the_moved_checkout() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = forgebraid_core::canonicalize(temp.path()).unwrap();
         let request = move_request(&root);
         let plan = moves::plan(&request).unwrap();
         let journal = Journal::for_plan(&root.join("journal"), &plan);
@@ -1413,9 +1425,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    )]
     fn rollback_explains_a_journal_lock_and_can_retry_after_release() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = forgebraid_core::canonicalize(temp.path()).unwrap();
         let request = move_request(&root);
         let plan = moves::plan(&request).unwrap();
         let journal = moves::apply(&plan, &request, &root.join("journal")).unwrap();
@@ -1437,7 +1453,7 @@ mod tests {
     #[test]
     fn a_worktree_repair_retry_requires_the_original_source_and_no_destination() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = forgebraid_core::canonicalize(temp.path()).unwrap();
         let request = move_request(&root);
         let mut plan = moves::plan(&request).unwrap();
         plan.steps.push(Step::RepairWorktrees {
@@ -1457,7 +1473,7 @@ mod tests {
     #[test]
     fn journals_stop_offering_rollback_after_worktree_repair_completes() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = forgebraid_core::canonicalize(temp.path()).unwrap();
         let request = move_request(&root);
         let mut plan = moves::plan(&request).unwrap();
         plan.steps.push(Step::RepairWorktrees {
@@ -1530,7 +1546,7 @@ mod tests {
         use forgebraid_core::hub::{AgentHomes, claude};
 
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = forgebraid_core::canonicalize(temp.path()).unwrap();
         let homes = AgentHomes::under(&root.join("agent-data"));
         let dialog = NewDialog {
             group: "team".into(),

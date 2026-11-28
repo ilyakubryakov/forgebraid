@@ -1,3 +1,6 @@
+mod support;
+
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -35,9 +38,8 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-fn is_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
-}
+#[cfg(unix)]
+use support::is_root;
 
 #[test]
 fn every_key_round_trips_and_a_second_save_changes_nothing() {
@@ -201,7 +203,7 @@ fn a_read_only_file_is_refused_and_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "tmux_socket = \"a\"\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    support::set_read_only(&path, true);
     let config = Config {
         tmux_socket: Some("b".into()),
         ..Config::default()
@@ -211,10 +213,17 @@ fn a_read_only_file_is_refused_and_left_alone() {
         std::fs::read_to_string(&path).unwrap(),
         "tmux_socket = \"a\"\n"
     );
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o444);
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+    support::set_read_only(&path, false);
 }
 
+// The read-only attribute of a Windows folder does not stop files being written in it.
+#[cfg(unix)]
 #[test]
 fn a_read_only_folder_fails_cleanly() {
     if is_root() {
@@ -243,6 +252,8 @@ fn a_read_only_folder_fails_cleanly() {
     assert_eq!(entries(&locked), ["config.toml"]);
 }
 
+// Mode 000 has no Windows counterpart short of editing the DACL.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_file_is_not_overwritten() {
     if is_root() {
@@ -275,11 +286,11 @@ fn a_chain_of_relative_symlinks_is_written_at_the_end() {
     let real = real_dir.join("config.toml");
     std::fs::write(&real, "# kept\ntmux_socket = \"a\"\n").unwrap();
     let middle = dir.path().join("middle.toml");
-    std::os::unix::fs::symlink("dotfiles/forgebraid/config.toml", &middle).unwrap();
+    support::symlink("dotfiles/forgebraid/config.toml", &middle).unwrap();
     let xdg = dir.path().join("xdg/forgebraid");
     std::fs::create_dir_all(&xdg).unwrap();
     let link = xdg.join("config.toml");
-    std::os::unix::fs::symlink("../../middle.toml", &link).unwrap();
+    support::symlink("../../middle.toml", &link).unwrap();
 
     let mut config = Config::load(&link).unwrap();
     config.launch_via_shell = Some(false);
@@ -299,8 +310,8 @@ fn a_symlink_loop_is_an_error_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.toml");
     let b = dir.path().join("b.toml");
-    std::os::unix::fs::symlink(&b, &a).unwrap();
-    std::os::unix::fs::symlink(&a, &b).unwrap();
+    support::symlink(&b, &a).unwrap();
+    support::symlink(&a, &b).unwrap();
     assert!(every_key().save(&a).is_err());
     assert!(a.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(entries(dir.path()), ["a.toml", "b.toml"]);
@@ -324,7 +335,7 @@ fn unicode_paths_and_values_round_trip() {
 fn problems_cover_the_remaining_keys() {
     let dir = tempfile::tempdir().unwrap();
     let dangling = dir.path().join("dangling");
-    std::os::unix::fs::symlink(dir.path().join("gone"), &dangling).unwrap();
+    support::symlink(dir.path().join("gone"), &dangling).unwrap();
     let config = Config {
         projects_root: Some(dir.path().to_owned()),
         reference_roots: Some(vec![dangling, dir.path().join("missing")]),

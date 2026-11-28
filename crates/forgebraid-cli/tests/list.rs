@@ -1,3 +1,5 @@
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -107,14 +109,18 @@ fn project<'a>(catalogue: &'a Value, relative: &str) -> &'a Value {
         .as_array()
         .unwrap()
         .iter()
-        .find(|project| project["relative"] == relative)
+        .find(|project| {
+            project["relative"]
+                .as_str()
+                .is_some_and(|text| text.replace('\\', "/") == relative)
+        })
         .unwrap_or_else(|| panic!("{relative} missing in {catalogue:#}"))
 }
 
 fn line_for<'a>(table: &'a str, name: &str) -> &'a str {
     table
         .lines()
-        .find(|line| line.starts_with(name))
+        .find(|line| line.replace('\\', "/").starts_with(name))
         .unwrap_or_else(|| panic!("{name} missing in\n{table}"))
 }
 
@@ -142,16 +148,16 @@ fn json_output_is_valid_and_complete() {
 
     assert_eq!(
         catalogue["root"],
-        std::fs::canonicalize(&fixture.root)
+        forgebraid_core::canonicalize(&fixture.root)
             .unwrap()
             .to_str()
             .unwrap()
     );
-    let names: Vec<&str> = catalogue["projects"]
+    let names: Vec<String> = catalogue["projects"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|project| project["relative"].as_str().unwrap())
+        .map(|project| project["relative"].as_str().unwrap().replace('\\', "/"))
         .collect();
     assert_eq!(names, ["notes", "personal/tool ✓", "work/service"]);
 
@@ -378,14 +384,13 @@ fn unreadable_directory_warns_on_stderr_and_lists_in_json() {
     assert_eq!(catalogue["unreadable"].as_array().unwrap().len(), 1);
 }
 
-#[cfg(unix)]
 #[test]
 fn symlinked_directory_is_not_listed() {
     let fixture = fixture(PERSONAL);
     let outside = fixture.root.parent().unwrap().join("outside");
     repo(&outside, None);
     repo(&fixture.root.join("tool"), None);
-    std::os::unix::fs::symlink(&outside, fixture.root.join("link")).unwrap();
+    support::symlink(&outside, fixture.root.join("link")).unwrap();
     let catalogue = json(&fixture);
     assert_eq!(catalogue["projects"].as_array().unwrap().len(), 1);
 }

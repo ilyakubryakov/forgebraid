@@ -1,3 +1,5 @@
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -76,7 +78,7 @@ fn names(catalogue: &Catalogue) -> Vec<String> {
     catalogue
         .projects
         .iter()
-        .map(|project| project.relative.to_string_lossy().into_owned())
+        .map(|project| project.relative.to_string_lossy().replace('\\', "/"))
         .collect()
 }
 
@@ -107,7 +109,7 @@ fn paths_with_spaces_and_unicode() {
     assert_eq!(names(&catalogue), ["группа проектов/проект ✓ 名前"]);
     let found = &catalogue.projects[0];
     assert_eq!(found.group.as_deref(), Some(Path::new("группа проектов")));
-    assert_eq!(found.path, std::fs::canonicalize(&project).unwrap());
+    assert_eq!(found.path, forgebraid_core::canonicalize(&project).unwrap());
     let status = git_state(&catalogue, "группа проектов/проект ✓ 名前")
         .status
         .as_ref()
@@ -295,7 +297,6 @@ fn submodule_is_not_reported_as_linked_worktree() {
     assert_eq!(checkout, CheckoutKind::Submodule);
 }
 
-#[cfg(unix)]
 #[test]
 fn symlinked_directories_are_not_followed() {
     let root = tempfile::tempdir().unwrap();
@@ -304,28 +305,29 @@ fn symlinked_directories_are_not_followed() {
     write(&root.path().join("outside/loose/Cargo.toml"), "x");
     let projects = root.path().join("projects");
     repo(&projects.join("tool"));
-    std::os::unix::fs::symlink(&outside, projects.join("link-to-repo")).unwrap();
-    std::os::unix::fs::symlink(root.path().join("outside"), projects.join("link-to-group"))
-        .unwrap();
-    std::os::unix::fs::symlink(&projects, projects.join("loop")).unwrap();
-    std::os::unix::fs::symlink(&projects, projects.join("tool/loop")).unwrap();
+    support::symlink(&outside, projects.join("link-to-repo")).unwrap();
+    support::symlink(root.path().join("outside"), projects.join("link-to-group")).unwrap();
+    support::symlink(&projects, projects.join("loop")).unwrap();
+    support::symlink(&projects, projects.join("tool/loop")).unwrap();
 
     let catalogue = catalogue(&projects);
     assert_eq!(names(&catalogue), ["tool"]);
     assert!(catalogue.unreadable.is_empty());
 }
 
-#[cfg(unix)]
 #[test]
 fn symlinked_root_is_resolved() {
     let root = tempfile::tempdir().unwrap();
     let real = root.path().join("real");
     repo(&real.join("tool"));
     let link = root.path().join("link");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    support::symlink(&real, &link).unwrap();
 
     let catalogue = catalogue(&link);
-    assert_eq!(catalogue.root, std::fs::canonicalize(&real).unwrap());
+    assert_eq!(
+        catalogue.root,
+        forgebraid_core::canonicalize(&real).unwrap()
+    );
     assert_eq!(names(&catalogue), ["tool"]);
 }
 
@@ -367,7 +369,9 @@ fn unreadable_directory_is_reported_and_scan_continues() {
     assert_eq!(names(&catalogue), ["tool"]);
     assert_eq!(
         catalogue.unreadable,
-        [std::fs::canonicalize(root.path()).unwrap().join("locked")]
+        [forgebraid_core::canonicalize(root.path())
+            .unwrap()
+            .join("locked")]
     );
 }
 
@@ -411,7 +415,13 @@ fn renamed_files_count_once_and_do_not_shift_records() {
     commit(&tool, "old name.txt");
     commit(&tool, "другой.txt");
     git(&tool, &["mv", "old name.txt", "new name ✓.txt"]);
-    git(&tool, &["mv", "другой.txt", "? looks like untracked.txt"]);
+    // `?` cannot be in a Windows file name; `!` starts an ignored-file line instead.
+    let lookalike = if cfg!(windows) {
+        "! looks like ignored.txt"
+    } else {
+        "? looks like untracked.txt"
+    };
+    git(&tool, &["mv", "другой.txt", lookalike]);
     write(&tool.join("README.md"), "modified\n");
     write(&tool.join("fresh.txt"), "x");
 

@@ -22,4 +22,4 @@ pub mod tree;
 
 pub use config::Config;
 pub use discovery::{Catalogue, Project, ScanOptions, scan};
-pub use platform::Support;
+pub use platform::{FileIdentity, Support, canonicalize, command, detach, file_identity};

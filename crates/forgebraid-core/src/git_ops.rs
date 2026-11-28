@@ -284,7 +284,8 @@ fn ensure_paths(paths: &[PathBuf]) -> Result<(), OpError> {
 fn ensure_checkout_root(dir: &Path) -> Result<(), OpError> {
     let toplevel = run(dir, &["rev-parse", "--show-toplevel"], &[], None)?;
     let toplevel = toplevel.trim_end_matches('\n');
-    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let canonical =
+        |path: &Path| crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if canonical(Path::new(toplevel)) == canonical(dir) {
         Ok(())
     } else {

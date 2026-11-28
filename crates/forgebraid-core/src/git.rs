@@ -359,7 +359,7 @@ const REPOSITORY_ENV: &[&str] = &[
 ];
 
 pub(crate) fn command(dir: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::platform::command("git");
     for name in REPOSITORY_ENV {
         command.env_remove(name);
     }

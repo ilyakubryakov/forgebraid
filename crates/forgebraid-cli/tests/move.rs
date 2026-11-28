@@ -1,5 +1,8 @@
+mod support;
+
 use std::collections::BTreeMap;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -31,7 +34,7 @@ struct World {
 impl World {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let base = forgebraid_core::canonicalize(temp.path()).unwrap();
         let home = base.join("home");
         let root = home.join("Projects");
         let config_dir = home.join(".config");
@@ -67,6 +70,7 @@ impl World {
         }
         command
             .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_CONFIG_HOME", self.base.join("xdg-config"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -254,7 +258,10 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Entry> {
             } else if kind.is_dir() {
                 stack.push(path);
             } else {
+                #[cfg(unix)]
                 let mode = entry.metadata().unwrap().permissions().mode() & 0o7777;
+                #[cfg(not(unix))]
+                let mode = u32::from(entry.metadata().unwrap().permissions().readonly());
                 files.insert(
                     path.clone(),
                     Entry::File(std::fs::read(&path).unwrap(), mode),
@@ -344,6 +351,10 @@ fn simple_project(world: &World) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn full_cycle_with_json_plan_and_rollback_by_id() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -395,6 +406,10 @@ fn full_cycle_with_json_plan_and_rollback_by_id() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn default_journal_lives_in_xdg_state_and_rollback_by_id_finds_it() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -414,6 +429,10 @@ fn default_journal_lives_in_xdg_state_and_rollback_by_id_finds_it() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn verify_fails_when_a_reference_is_left_behind() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -446,6 +465,10 @@ fn verify_fails_when_the_folder_was_not_moved() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn rollback_by_journal_folder() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -468,6 +491,10 @@ fn rollback_of_an_unknown_id_fails() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn apply_twice_is_refused_and_changes_nothing() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -480,6 +507,10 @@ fn apply_twice_is_refused_and_changes_nothing() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn apply_after_the_destination_appeared_is_refused() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -520,6 +551,10 @@ fn plan_into_itself_is_blocked() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn project_with_nested_repository_and_submodule() {
     let world = World::new();
     let upstream = world.base.join("upstream/lib");
@@ -565,6 +600,10 @@ fn project_with_nested_repository_and_submodule() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn moving_a_linked_worktree_itself() {
     let world = World::new();
     let main = world.root.join("personal/main");
@@ -608,6 +647,10 @@ fn moving_a_linked_worktree_itself() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn moving_a_main_repository_whose_worktree_is_outside_every_root() {
     let world = World::new();
     let from = world.root.join("personal/main");
@@ -643,6 +686,10 @@ fn moving_a_main_repository_whose_worktree_is_outside_every_root() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn cyrillic_and_spaces_in_both_paths() {
     let world = World::new();
     let from = world.root.join("личное/мой проект");
@@ -684,6 +731,10 @@ fn percent_encode(path: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn crlf_bom_and_several_references_on_one_line() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -732,6 +783,8 @@ fn crlf_bom_and_several_references_on_one_line() {
     assert_same(&before, &snapshot(&world.base));
 }
 
+// Unix modes; Windows has only the read-only attribute.
+#[cfg(unix)]
 #[test]
 fn file_modes_are_preserved() {
     let world = World::new();
@@ -754,18 +807,23 @@ fn file_modes_are_preserved() {
     assert_same(&before, &snapshot(&world.base));
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn symlinked_file_outside_roots_keeps_its_link() {
     let world = World::new();
     let (from, to) = simple_project(&world);
     let source = world.base.join("dotfiles/shell.conf");
     write(&source, format!("cd {}\n", from.display()));
     let link = world.config_dir.join("shell.conf");
-    std::os::unix::fs::symlink(&source, &link).unwrap();
+    support::symlink(&source, &link).unwrap();
 
     world.full_move(&from, &to);
     let metadata = std::fs::symlink_metadata(&link).unwrap();
@@ -778,13 +836,17 @@ fn symlinked_file_outside_roots_keeps_its_link() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn symlinked_file_inside_roots_is_edited_once() {
     let world = World::new();
     let (from, to) = simple_project(&world);
     let source = world.config_dir.join("real.conf");
     write(&source, format!("cd {}\n", from.display()));
     let link = world.config_dir.join("alias.conf");
-    std::os::unix::fs::symlink("real.conf", &link).unwrap();
+    support::symlink("real.conf", &link).unwrap();
 
     let (plan_path, plan) = world.plan(&from, &to);
     let edited = edited_files(&plan);
@@ -800,6 +862,10 @@ fn symlinked_file_inside_roots_is_edited_once() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn hard_linked_file_stays_linked() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -816,7 +882,7 @@ fn hard_linked_file_stays_linked() {
         .any(|item| item["file"] == linked.to_str().unwrap());
     ok(&world.apply(&plan_path));
     let same_inode =
-        std::fs::metadata(&twin).unwrap().ino() == std::fs::metadata(&linked).unwrap().ino();
+        forgebraid_core::file_identity(&twin) == forgebraid_core::file_identity(&linked);
     assert!(
         same_inode || mentions_hard_link,
         "hard link broken without warning: {:?} vs {:?}",
@@ -826,6 +892,10 @@ fn hard_linked_file_stays_linked() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn hand_added_edit_outside_the_roots_is_refused() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -891,6 +961,10 @@ fn journal_inside_the_moved_folder_is_refused() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+)]
 fn a_plan_without_its_worktree_repair_is_refused() {
     let world = World::new();
     let from = world.root.join("personal/main");

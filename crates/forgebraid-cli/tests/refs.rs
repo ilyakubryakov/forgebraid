@@ -16,7 +16,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let base = forgebraid_core::canonicalize(dir.path()).unwrap();
         let home = base.join("home");
         let root = home.join("Projects");
         let target = root.join(PROJECT);
@@ -53,6 +53,7 @@ impl Fixture {
             .arg(&self.root)
             .args(extra)
             .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", "/nonexistent")
             .output()
             .expect("fbraid runs")
@@ -102,6 +103,7 @@ fn summary(found: &[&Value]) -> Vec<(u64, u64, String, String)> {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn finds_every_form_of_a_unicode_path() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -167,6 +169,7 @@ fn finds_every_form_of_a_unicode_path() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn references_inside_the_project_are_excluded_unless_asked() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -188,6 +191,7 @@ fn references_inside_the_project_are_excluded_unless_asked() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn history_files_are_marked() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -219,6 +223,7 @@ fn history_files_are_marked() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn binary_files_and_skipped_directories_are_not_searched() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -241,6 +246,7 @@ fn binary_files_and_skipped_directories_are_not_searched() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn json_is_valid_with_odd_content_and_text_goes_to_stdout_only() {
     let fixture = Fixture::new();
     let abs = fixture.abs();
@@ -290,6 +296,7 @@ fn missing_project_fails() {
         .arg(&fixture.root)
         .arg(fixture.root.join("nope"))
         .env("HOME", &fixture.home)
+        .env("USERPROFILE", &fixture.home)
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -307,6 +314,7 @@ fn absolute_path_inside_a_longer_path_is_not_a_reference() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
 fn percent_encoded_file_url_is_found() {
     let fixture = Fixture::new();
     let encoded: String = fixture
@@ -354,6 +362,7 @@ fn symlinked_roots_and_files_are_searched() {
         .arg(&config_dir)
         .arg(&fixture.target)
         .env("HOME", &fixture.home)
+        .env("USERPROFILE", &fixture.home)
         .output()
         .unwrap();
     let report: Value = serde_json::from_str(&stdout(&output)).unwrap();

@@ -581,7 +581,7 @@ fn drift(homes: &AgentHomes, project: &Path) -> Vec<Drift> {
 }
 
 pub fn relation(homes: &AgentHomes, left: &Path, right: &Path) -> Relation {
-    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+    let canonical = |path: &Path| crate::platform::canonicalize(path).ok();
     let (left_real, right_real) = (canonical(left), canonical(right));
     if left_real.is_some() && left_real == right_real {
         return Relation::Same { via: Via::Symlink };
@@ -758,13 +758,17 @@ mod tests {
     fn finds_imports_outside_code() {
         let homes = AgentHomes::under(Path::new("/home/u"));
         let text = "@AGENTS.md\nmail me at a@b, see @~/notes/x.md.\n`@types/node`\n```\n@skip.md\n```\nread @[rules](docs/r.md) and @name\n";
-        let found: Vec<String> = imports(text, Path::new("/p/CLAUDE.md"), &homes)
+        let found: Vec<PathBuf> = imports(text, Path::new("/p/CLAUDE.md"), &homes)
             .into_iter()
-            .map(|import| import.target.to_string_lossy().into_owned())
+            .map(|import| import.target)
             .collect();
         assert_eq!(
             found,
-            ["/p/AGENTS.md", "/home/u/notes/x.md", "/p/docs/r.md"]
+            [
+                Path::new("/p/AGENTS.md"),
+                Path::new("/home/u/notes/x.md"),
+                Path::new("/p/docs/r.md")
+            ]
         );
     }
 }

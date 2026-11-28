@@ -187,7 +187,10 @@ mod tests {
         let path = dir.path().join("gui.json");
         let target = dir.path().join("target.json");
         fs::write(&target, "{}").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("target.json", &path).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("target.json", &path).unwrap();
 
         let layout = Layout::load(Some(path.clone())).unwrap();
         let error = save(&path, &layout.preferences).unwrap_err();

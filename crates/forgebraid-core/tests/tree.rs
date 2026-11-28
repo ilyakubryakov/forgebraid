@@ -124,6 +124,9 @@ fn json_tags_the_node_kind() {
         value[1]["children"][0]["kind"],
         serde_json::json!({"type": "project", "index": 0})
     );
-    assert_eq!(value[1]["children"][0]["relative"], "g/p");
+    assert_eq!(
+        value[1]["children"][0]["relative"],
+        std::path::Path::new("g").join("p").to_str().unwrap()
+    );
     assert_eq!(value[1]["projects"], 1);
 }

@@ -85,7 +85,7 @@ fn openable(kind: Kind, path: &Path) -> Option<PathBuf> {
     if is_secret(path) {
         return None;
     }
-    let real = std::fs::canonicalize(path).ok()?;
+    let real = crate::platform::canonicalize(path).ok()?;
     if !allowed(kind, &real) || platform::is_pseudo_path(&real) {
         return None;
     }
@@ -100,7 +100,7 @@ fn openable(kind: Kind, path: &Path) -> Option<PathBuf> {
 fn trusted_link_target(path: &Path, real: &Path) -> bool {
     let given = path
         .parent()
-        .and_then(|parent| std::fs::canonicalize(parent).ok())
+        .and_then(|parent| crate::platform::canonicalize(parent).ok())
         .zip(path.file_name())
         .map(|(parent, name)| parent.join(name));
     if given.as_deref() == Some(real) {
@@ -307,12 +307,12 @@ mod tests {
     #[test]
     fn secrets_are_refused_by_name_and_by_link_target() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::platform::canonicalize(dir.path()).unwrap();
         for name in ["auth.json", "a.credentials.json", "1.abc.key", "environ"] {
             std::fs::write(root.join(name), "secret").unwrap();
             assert!(open(&root.join(name)).is_err(), "{name}");
             let link = root.join(format!("{name}.md"));
-            std::os::unix::fs::symlink(root.join(name), &link).unwrap();
+            crate::platform::symlink(root.join(name), &link).unwrap();
             assert!(capped_text(&link, 100).is_none(), "{name}");
         }
         std::fs::write(root.join("plain.md"), "fine").unwrap();
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn documents_must_look_like_documents_at_the_final_target() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::platform::canonicalize(dir.path()).unwrap();
         for name in [
             ".env",
             "prod.env",
@@ -335,7 +335,7 @@ mod tests {
         ] {
             std::fs::write(root.join(name), "API_TOKEN=s3cret").unwrap();
             let link = root.join(format!("CLAUDE-{name}.md"));
-            std::os::unix::fs::symlink(root.join(name), &link).unwrap();
+            crate::platform::symlink(root.join(name), &link).unwrap();
             assert!(document_text(&link, 100).is_none(), "{name}");
         }
         std::fs::create_dir_all(root.join(".ssh")).unwrap();
@@ -350,12 +350,12 @@ mod tests {
         for target in ["deploy-token.txt", "deploy-token.md", "notes.txt"] {
             std::fs::write(root.join(target), "s3cret").unwrap();
             let link = root.join(format!("link-{target}-CLAUDE.md"));
-            std::os::unix::fs::symlink(root.join(target), &link).unwrap();
+            crate::platform::symlink(root.join(target), &link).unwrap();
             assert!(document_text(&link, 100).is_none(), "{target}");
         }
         std::fs::create_dir_all(root.join("shared")).unwrap();
         std::fs::write(root.join("shared/CLAUDE.md"), "shared rules").unwrap();
-        std::os::unix::fs::symlink(root.join("shared/CLAUDE.md"), root.join("CLAUDE.md")).unwrap();
+        crate::platform::symlink(root.join("shared/CLAUDE.md"), root.join("CLAUDE.md")).unwrap();
         assert_eq!(
             document_text(&root.join("CLAUDE.md"), 100).unwrap(),
             "shared rules"
@@ -368,9 +368,11 @@ mod tests {
     #[test]
     fn opened_descriptors_are_checked_after_open() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::platform::canonicalize(dir.path()).unwrap();
         let pseudo = if cfg!(target_os = "linux") {
             "/proc/self/status"
+        } else if cfg!(windows) {
+            "NUL"
         } else {
             "/dev/null"
         };
