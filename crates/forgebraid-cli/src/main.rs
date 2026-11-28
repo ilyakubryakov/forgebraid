@@ -69,6 +69,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Move a project to the system trash, after showing what would be lost
+    Remove {
+        #[arg(value_name = "PROJECT_DIR")]
+        dir: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Remove it; without this only the plan is printed
+        #[arg(long)]
+        yes: bool,
+        /// Go on when the system hides some of your processes from the process check
+        #[arg(long)]
+        accept_partial_process_check: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Your own project tags: create, colour, assign and remove them
     Tag {
         #[command(subcommand)]
@@ -280,6 +295,48 @@ fn main() -> Result<()> {
     let config = load_config(cli.config.as_deref())?;
     match command {
         Command::Tag { action } => tag_command(action)?,
+        Command::Remove {
+            dir,
+            root,
+            yes,
+            accept_partial_process_check,
+            json,
+        } => {
+            let request = forgebraid_core::remove::RemoveRequest {
+                path: dir,
+                projects_root: root.or_else(|| config.resolved_projects_root()),
+                accept_partial_process_check,
+            };
+            let plan = if yes {
+                forgebraid_core::remove::remove(&request, &config)?
+            } else {
+                forgebraid_core::remove::plan(&request, &config)
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                for blocker in &plan.blockers {
+                    println!("blocked: {blocker}");
+                }
+                for warning in &plan.warnings {
+                    println!("warning: {warning}");
+                }
+                if let Some(reason) = plan.partial_process_check {
+                    println!("process check incomplete: {reason}");
+                }
+                if yes {
+                    println!("moved {} to the trash", plan.path.display());
+                } else if plan.blockers.is_empty() {
+                    println!(
+                        "{} can be moved to the trash: run again with --yes",
+                        plan.path.display()
+                    );
+                }
+            }
+            if !yes && !plan.blockers.is_empty() {
+                std::process::exit(1);
+            }
+        }
         Command::Init {
             dir,
             agents,

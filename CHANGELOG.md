@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `fbraid remove DIR`: moves a project to the system trash, never deletes it for good.
+  Without `--yes` it only shows the plan: uncommitted changes, unpushed commits or a branch
+  without upstream, stashes, linked worktrees elsewhere, work ownership, and processes in
+  the folder. The projects root and the home folder are refused.
+- Desktop tray on Linux, macOS, and Windows, with Open, Settings, Rescan, Recent projects,
+  and Quit. Close to tray is optional and off by default. Linux uses StatusNotifierItem
+  over D-Bus without GTK.
 - Settings: every config key editable in the desktop app; `Config::save` keeps comments
   and layout and writes a symlinked config at its target; `fbraid config path|show|check`.
 - Editor: `editor` and `editor_in_terminal` keys, "Open in editor" and `fbraid edit`;

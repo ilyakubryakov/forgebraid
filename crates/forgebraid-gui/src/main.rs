@@ -7,6 +7,7 @@ mod catalogue;
 mod management;
 mod project_actions;
 mod theme;
+mod tray;
 mod views;
 mod worker;
 
@@ -55,28 +56,23 @@ fn main() -> iced::Result {
             .map(PathBuf::from)
     });
 
-    iced::application(
-        move || app::App::new(args.clone(), theme_file.clone()),
+    iced::daemon(
+        move || app::App::boot(args.clone(), theme_file.clone()),
         app::App::update,
         views::view,
     )
     .title("ForgeBraid")
-    .window(window_settings())
-    .theme(app::App::theme)
+    .theme(|app: &app::App, _| app.theme())
     .subscription(app::App::subscription)
     .run()
 }
 
-fn window_settings() -> window::Settings {
+fn window_settings(size: Size) -> window::Settings {
     window::Settings {
-        size: Size::new(1200.0, 800.0),
+        size,
         exit_on_close_request: false,
-        icon: window::icon::from_rgba(
-            include_bytes!("../../../packaging/icons/forgebraid.rgba").to_vec(),
-            64,
-            64,
-        )
-        .ok(),
+        icon: window::icon::from_rgba(tray::ICON_RGBA.to_vec(), tray::ICON_SIZE, tray::ICON_SIZE)
+            .ok(),
         min_size: Some(Size::new(820.0, 500.0)),
         #[cfg(target_os = "linux")]
         platform_specific: window::settings::PlatformSpecific {

@@ -77,12 +77,13 @@ pub enum Pending {
     Saving,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum DiscardTarget {
     Settings,
     Revert,
     EditConfig,
     Window(window::Id, bool),
+    Recent(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -610,25 +611,24 @@ impl App {
                 }
             }
             SettingsMessage::Discard => {
-                let Some(target) = self.settings.as_ref().and_then(|draft| draft.discard) else {
+                let Some(target) = self
+                    .settings
+                    .as_mut()
+                    .and_then(|draft| draft.discard.take())
+                else {
                     return Task::none();
                 };
                 match target {
-                    DiscardTarget::Revert => {
-                        if let Some(draft) = &mut self.settings {
-                            draft.discard = None;
-                        }
-                        return self.load_settings(false);
-                    }
+                    DiscardTarget::Revert => return self.load_settings(false),
                     DiscardTarget::EditConfig => return self.edit_config(),
                     DiscardTarget::Settings => self.leave_settings(),
                     DiscardTarget::Window(id, confirmed) => {
                         self.leave_settings();
-                        return if confirmed {
-                            window::close(id)
-                        } else {
-                            self.request_close(id)
-                        };
+                        return self.request_close(id, confirmed);
+                    }
+                    DiscardTarget::Recent(path) => {
+                        self.leave_settings();
+                        return self.open_recent(path);
                     }
                 }
             }
@@ -780,7 +780,7 @@ impl App {
         )
     }
 
-    fn leave_settings(&mut self) {
+    pub(super) fn leave_settings(&mut self) {
         self.settings = None;
         self.next_settings_revision();
     }
@@ -838,17 +838,20 @@ impl App {
         if keep_edits {
             loaded.reapply(previous);
         }
-        let discard = previous.discard;
-        loaded.discard = discard.filter(|_| loaded.dirty());
-        if loaded.discard.is_none()
-            && let Some(DiscardTarget::Window(id, confirmed)) = discard
-        {
-            self.leave_settings();
-            return if confirmed {
-                window::close(id)
-            } else {
-                self.request_close(id)
-            };
+        if loaded.dirty() {
+            loaded.discard = previous.discard.take();
+        } else {
+            match previous.discard.take() {
+                Some(DiscardTarget::Window(id, confirmed)) => {
+                    self.leave_settings();
+                    return self.request_close(id, confirmed);
+                }
+                Some(DiscardTarget::Recent(path)) => {
+                    self.leave_settings();
+                    return self.open_recent(path);
+                }
+                _ => {}
+            }
         }
         let validate = loaded.original.is_some();
         let focus = if previous.focus_editor && loaded.editable() {

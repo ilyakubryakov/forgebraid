@@ -1,3 +1,4 @@
+mod desktop;
 mod file_editor;
 mod init_agents;
 pub use init_agents::{InitMessage, InitPhase};
@@ -36,7 +37,7 @@ use forgebraid_core::{Config, Project, ScanOptions, scan};
 use iced::widget::operation::snap_to;
 use iced::widget::scrollable::RelativeOffset;
 use iced::widget::text_editor;
-use iced::{Subscription, Task, Theme, window};
+use iced::{Size, Subscription, Task, Theme, window};
 
 use crate::Args;
 use crate::agent_hub::{self, HubReport, OpenConfirmation, OpenRequest};
@@ -49,6 +50,7 @@ use crate::project_actions::{
     OpenAction, ProjectActivity, PushTarget, Revision, display_error,
 };
 use crate::theme::{self, ThemeChoice};
+use crate::tray;
 use crate::worker;
 
 pub const LIST_SCROLL: &str = "project-list";
@@ -96,7 +98,12 @@ pub enum Message {
     WaitForOperations,
     CloseAnyway(window::Id),
     RestartReady,
-    WindowOpened,
+    WindowOpened(window::Id),
+    WindowResized(window::Id, Size),
+    Tray(tray::Event),
+    TrayToggleResolved(window::Id, Option<bool>),
+    CloseToTray(bool),
+    OpenRecent(PathBuf),
     StartupChecked(Result<Option<String>, String>),
 }
 
@@ -195,6 +202,7 @@ pub struct App {
     pub file_editor: Option<FileEditor>,
     file_revision: u64,
     layout: layout::Layout,
+    desktop: desktop::Desktop,
     conflict_dir: Option<PathBuf>,
     layout_saving: bool,
     layout_save_queued: bool,
@@ -316,6 +324,7 @@ impl App {
             file_editor: None,
             file_revision: 0,
             layout,
+            desktop: desktop::Desktop::default(),
             conflict_dir: (!cfg!(test))
                 .then(Config::state_dir)
                 .flatten()
@@ -435,6 +444,7 @@ impl App {
                 return Task::batch([reset_details_scroll(), self.load_visible_hub()]);
             }
             Message::Settings(message) => return self.update_settings(message),
+            Message::OpenRecent(path) => return self.open_recent(path),
             Message::ClearFilters => self.filters = Filters::default(),
             Message::Select(path) => {
                 let next = self
@@ -449,10 +459,10 @@ impl App {
                         }
                         self.selection_changed();
                         self.selected = next;
-                        self.preferred_path = Some(path);
+                        self.remember_selection(path);
                         return Task::batch([reset_details_scroll(), self.load_visible_hub()]);
                     }
-                    self.preferred_path = Some(path);
+                    self.remember_selection(path);
                 }
                 return Task::none();
             }
@@ -581,21 +591,18 @@ impl App {
                 self.create_notice = None;
                 return Task::none();
             }
-            Message::CloseRequested(id) => {
-                return self.request_close(id);
+            Message::Tray(event) => return self.update_tray(event),
+            Message::TrayToggleResolved(id, minimized) => {
+                return self.finish_tray_toggle(id, minimized);
             }
+            Message::CloseToTray(enabled) => return self.set_close_to_tray(enabled),
+            Message::CloseRequested(id) => return self.close_window(id),
             Message::WaitForOperations => {
                 self.close_warning = None;
                 return self.load_visible_hub();
             }
             Message::CloseAnyway(id) if self.close_warning == Some(id) && !self.blocks_close() => {
-                if self.confirm_settings_discard(DiscardTarget::Window(id, true))
-                    || self.confirm_editor_close(id, true)
-                {
-                    self.close_warning = None;
-                    return Task::none();
-                }
-                return window::close(id);
+                return self.request_close(id, true);
             }
             Message::CloseAnyway(_) => return Task::none(),
             Message::RestartReady => {
@@ -606,9 +613,10 @@ impl App {
                     Task::none()
                 };
             }
-            Message::WindowOpened => {
-                return Task::future(startup_checked(management::confirm_started))
-                    .chain(iced::system::theme().map(Message::SystemTheme));
+            Message::WindowOpened(id) => return self.window_opened(id),
+            Message::WindowResized(id, size) => {
+                self.desktop.resized(id, size);
+                return Task::none();
             }
             Message::StartupChecked(result) => {
                 self.startup_notice = result.unwrap_or_else(|error| Some(display_error(error)));
@@ -728,23 +736,26 @@ impl App {
                 .any(|entry| entry.git_busy.is_some() || entry.opening)
     }
 
-    fn request_close(&mut self, id: window::Id) -> Task<Message> {
-        let layout = if self.layout.update(Splitter::Release) {
+    fn finish_resize(&mut self) -> Task<Message> {
+        if self.layout.update(Splitter::Release) {
             self.save_layout()
         } else {
             Task::none()
-        };
-        if self.confirm_settings_discard(DiscardTarget::Window(id, false))
-            || self.confirm_editor_close(id, false)
+        }
+    }
+
+    fn request_close(&mut self, id: window::Id, confirmed: bool) -> Task<Message> {
+        let layout = self.finish_resize();
+        if self.confirm_settings_discard(DiscardTarget::Window(id, confirmed))
+            || self.confirm_editor_close(id, confirmed)
         {
             self.close_warning = None;
-            return layout;
+        } else if self.running_operations().is_empty() || (confirmed && !self.blocks_close()) {
+            return iced::exit();
+        } else {
+            self.close_warning = Some(id);
         }
-        if self.running_operations().is_empty() {
-            return window::close(id);
-        }
-        self.close_warning = Some(id);
-        layout
+        Task::batch([layout, self.show_close_prompt()])
     }
 
     pub fn running_operations(&self) -> Vec<String> {
@@ -953,6 +964,7 @@ impl App {
                     self.pinned_path = Some(path);
                 }
                 self.snapshot = Some(snapshot);
+                self.prune_recent();
                 self.refresh_remote_suggestions();
                 self.placements = catalogue::placements(self.projects());
                 self.groups = catalogue::group_options(&self.placements);
@@ -1348,7 +1360,8 @@ impl App {
             iced::system::theme_changes().map(Message::SystemTheme),
             iced::event::listen_with(tree::keyboard_message),
             window::close_requests().map(Message::CloseRequested),
-            window::open_events().map(|_| Message::WindowOpened),
+            window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
+            self.desktop.tray.subscription().map(Message::Tray),
         ])
     }
 }
@@ -1613,7 +1626,12 @@ mod tests {
         fs::write(selfbuild::pending_marker(&root), "active\n0\n").unwrap();
         let (mut app, _task) = App::new(test_args(temp.path()), None);
         assert!(app.startup_notice.is_none());
-        assert!(app.update(Message::WindowOpened).units() > 0);
+        let _ = app.open_window();
+        assert!(
+            app.update(Message::WindowOpened(app.desktop.window_id().unwrap()))
+                .units()
+                > 0
+        );
         assert!(app.startup_notice.is_none());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()

@@ -25,7 +25,7 @@ use crate::theme::ThemeChoice;
 
 use design::*;
 
-pub fn view(app: &App) -> Element<'_, Message> {
+pub fn view(app: &App, _window: iced::window::Id) -> Element<'_, Message> {
     if let Some(id) = app.close_warning {
         let running = app.running_operations();
         let blocks_close = app.blocks_close();

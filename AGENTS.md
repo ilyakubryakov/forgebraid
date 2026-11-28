@@ -91,6 +91,7 @@ cargo run -p forgebraid-cli -- open claude|codex|antigravity [DIR] --dry-run
 cargo run -p forgebraid-cli -- review [DIR] --reviewer codex [--commit SHA|--uncommitted]
 cargo run -p forgebraid-cli -- new group/name --init --agents claude,codex
 cargo run -p forgebraid-cli -- init [DIR] --agents claude,codex --dry-run
+cargo run -p forgebraid-cli -- remove DIR            # plan only; --yes moves it to the trash
 cargo run -p forgebraid-cli -- self status|rebuild|rollback|update
 cargo run -p forgebraid-gui                    # binary `forgebraid`; checked by a human
 ```

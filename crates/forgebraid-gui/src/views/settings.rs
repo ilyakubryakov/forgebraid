@@ -13,7 +13,7 @@ use crate::theme::ThemeChoice;
 use super::design::*;
 
 pub(super) fn view<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message> {
-    if let Some(target) = draft.discard {
+    if let Some(target) = &draft.discard {
         let close_window = matches!(target, DiscardTarget::Window(..));
         return container(
             column![
@@ -32,7 +32,7 @@ pub(super) fn view<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message
                             "Reload the saved settings and discard your edits.",
                         DiscardTarget::EditConfig =>
                             "Your unsaved form edits will be discarded before opening config.toml.",
-                        DiscardTarget::Settings =>
+                        DiscardTarget::Settings | DiscardTarget::Recent(_) =>
                             "Your settings edits will be lost when you leave Settings.",
                     },
                     BODY,
@@ -78,6 +78,28 @@ pub(super) fn view<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message
     });
     let body = column![
         group("Appearance", theme_picker(app, draft)),
+        group(
+            "Window",
+            column![
+                checkbox(app.close_to_tray())
+                    .label("Closing the window keeps ForgeBraid in the tray")
+                    .text_size(BODY)
+                    .on_toggle_maybe((app.tray_available() == Some(true)).then_some(Message::CloseToTray)),
+                match app.tray_available() {
+                    Some(true) => None,
+                    None => Some(caption("Checking whether the system tray is available.", SMALL)),
+                    Some(false) => Some(caption(
+                        if cfg!(target_os = "linux") {
+                            "No StatusNotifierItem tray is available. Closing the window quits ForgeBraid."
+                        } else {
+                            "The system tray is unavailable. Closing the window quits ForgeBraid."
+                        },
+                        SMALL
+                    )),
+                },
+                app.layout_error.as_deref().map(|error| error_notice("Window preferences", error)),
+            ].spacing(8).into(),
+        ),
         group(
             "Editor and terminal",
             column![
@@ -382,9 +404,6 @@ fn theme_picker<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message> {
                 .width(Fill)
                 .style(surface)
         }),
-        app.layout_error
-            .as_deref()
-            .map(|error| error_notice("Window preferences", error)),
     ]
     .spacing(4)
     .into()

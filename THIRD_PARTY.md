@@ -10,6 +10,11 @@ selection through the XDG Desktop Portal on Linux. The build uses the portal
 backend without GTK bindings. A desktop portal that implements the file
 chooser provides the native dialog at runtime.
 
+The system tray uses [ksni](https://github.com/iovxw/ksni) (Unlicense) for
+StatusNotifierItem on Linux. On macOS and Windows it uses
+[tray-icon](https://github.com/tauri-apps/tray-icon) and its native menu library
+[muda](https://github.com/tauri-apps/muda), both licensed MIT OR Apache-2.0.
+
 The built-in editor enables Iced's [syntax highlighter](https://github.com/iced-rs/iced)
 (MIT). It uses [Syntect](https://github.com/trishume/syntect) (MIT) and
 [two-face](https://github.com/CosmicHorrorDev/two-face) (MIT OR Apache-2.0)

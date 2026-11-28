@@ -16,6 +16,7 @@ mod pathforms;
 mod platform;
 pub mod references;
 pub mod remote;
+pub mod remove;
 pub mod review;
 pub mod selfbuild;
 pub mod tags;

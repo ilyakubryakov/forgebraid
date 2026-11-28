@@ -224,8 +224,7 @@ impl App {
                 }
             }
             EditorDestination::Navigate(message) => self.update(*message),
-            EditorDestination::Window(id, true) => window::close(id),
-            EditorDestination::Window(id, false) => self.request_close(id),
+            EditorDestination::Window(id, confirmed) => self.request_close(id, confirmed),
             EditorDestination::Reload => unreachable!(),
         };
         Task::batch([selection, navigation])

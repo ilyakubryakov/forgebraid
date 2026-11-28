@@ -25,6 +25,7 @@ pub(super) struct Preferences {
     sidebar_width: f32,
     pub built_in_editor: bool,
     pub theme: Option<String>,
+    pub close_to_tray: bool,
 }
 
 impl Default for Preferences {
@@ -33,6 +34,7 @@ impl Default for Preferences {
             sidebar_width: DEFAULT_WIDTH,
             built_in_editor: false,
             theme: None,
+            close_to_tray: false,
         }
     }
 }

@@ -53,6 +53,12 @@ the workspace scrolls.
     RGBA:packaging/icons/forgebraid.rgba
   ```
 
+- **System tray.** Use the packaged app icon. Put Open ForgeBraid, Settings, Rescan
+  projects, and Recent projects before Quit. List up to five explicitly selected
+  projects from the current session, most recent first, using catalogue-relative paths.
+  Keep the close-to-tray preference under Settings > Window, with an explanation when
+  the tray is unavailable.
+
 Install the desktop entry under `${XDG_DATA_HOME:-$HOME/.local/share}/applications/` and
 `packaging/icons/forgebraid.svg` under
 `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/`. Keep the basename
