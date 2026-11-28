@@ -135,7 +135,7 @@ fn muted_color(theme: &Theme) -> Color {
     blend(pair.text, pair.color, 0.26)
 }
 
-fn blend(from: Color, to: Color, amount: f32) -> Color {
+pub(super) fn blend(from: Color, to: Color, amount: f32) -> Color {
     Color::from_rgb(
         from.r + (to.r - from.r) * amount,
         from.g + (to.g - from.g) * amount,

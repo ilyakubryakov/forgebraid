@@ -22,6 +22,14 @@ the workspace scrolls.
   the selection surface across the active tree row. Keep scrollbars slim and draw their
   thumb from the palette. A diff has a file list and a scrollable patch. Highlight
   additions, removals and hunk headers with semantic color and keep the patch markers visible.
+- **Project tags.** Derive tag fills from the active palette's semantic roles and choose
+  a readable foreground for each fill. Put tag chips after the project name. Use the
+  available row width to decide how many fit, collapse extra tags into `+N`, and show all
+  tag names in the row tooltip. Mark selected filter chips with a check and keep counts
+  visible. Give the row's tag action a tooltip and use a labeled confirmation for deleting
+  a tag with the number of affected projects.
+- **Editor.** Recheck the Modified badge after a pause in typing. Use Ctrl+W on Linux and
+  Windows and Cmd+W on macOS to close the editor.
 - **Interface icons.** Use embedded monochrome Lucide SVGs for actions, tabs, tree nodes
   and indicators. Use 14 px in buttons and tree rows, 16 px in headers and tabs, and 12 px
   in chips. Align icons to the adjacent text line. Tint each icon at draw time using the

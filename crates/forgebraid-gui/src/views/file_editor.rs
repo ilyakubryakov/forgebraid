@@ -119,7 +119,11 @@ pub(super) fn view(editor: &FileEditor, dark: bool) -> Element<'_, Message> {
                         (idle && !editor.opening_external && !editor.confirm_external)
                             .then_some(Message::File(Edit::External))
                     ),
-                    action(Icon::Close, "Close editor (Alt+←)").on_press_maybe(
+                    action(Icon::Close, if cfg!(target_os = "macos") {
+                        "Close editor (Cmd+W)"
+                    } else {
+                        "Close editor (Ctrl+W)"
+                    }).on_press_maybe(
                         (editor.pending != FilePending::Saving)
                             .then_some(Message::File(Edit::Close))
                     ),
@@ -156,7 +160,7 @@ pub(super) fn view(editor: &FileEditor, dark: bool) -> Element<'_, Message> {
                             action(Icon::Copy, "Save my version as a copy")
                                 .style(primary)
                                 .on_press_maybe(
-                                    editor.can_resolve_conflict().then_some(Message::File(Edit::SaveCopy))
+                                    editor.can_save_copy().then_some(Message::File(Edit::SaveCopy))
                                 ),
                             action(
                                 Icon::Diff,

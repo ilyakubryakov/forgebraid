@@ -4,7 +4,10 @@ pub use file_editor::{EditorDestination, FileEditor, FileMessage, FilePending};
 mod operations;
 pub use layout::Splitter;
 mod settings;
+mod tags;
 mod tree;
+
+pub use tags::{ADD_TAG_INPUT, TagMessage, TagState, TagTarget};
 
 pub use settings::{
     CommandChoice, CommandKind, DiscardTarget, EDITOR_INPUT, FolderField, Pending, Settings,
@@ -53,6 +56,7 @@ pub enum Message {
     Splitter(Splitter),
     LayoutSaved(Result<(), String>),
     File(FileMessage),
+    Tags(TagMessage),
     Scanned(Result<Arc<Snapshot>, String>),
     Search(String),
     Kind(ProjectKind),
@@ -170,6 +174,7 @@ pub struct App {
     pub scanning: bool,
     pub scan_error: Option<String>,
     pub filters: Filters,
+    pub tag_state: TagState,
     pub tree: Vec<Node>,
     pub tree_state: tree::TreeState,
     pub filter_options: bool,
@@ -258,6 +263,11 @@ impl App {
             scanning: false,
             scan_error: None,
             filters: Filters::default(),
+            tag_state: TagState::new(
+                (!cfg!(test))
+                    .then(forgebraid_core::tags::default_path)
+                    .flatten(),
+            ),
             tree: Vec::new(),
             tree_state: tree::TreeState::default(),
             filter_options: false,
@@ -315,6 +325,7 @@ impl App {
                 message,
                 Message::Tab(_)
                     | Message::Manage(_)
+                    | Message::Tags(TagMessage::Open | TagMessage::EditProject(_))
                     | Message::Settings(SettingsMessage::Open | SettingsMessage::OpenEditor)
             )
         {
@@ -322,6 +333,7 @@ impl App {
         }
         match message {
             Message::File(message) => return self.update_file(message),
+            Message::Tags(message) => return self.update_tags(message),
             Message::Splitter(action) => {
                 if self.layout.update(action) {
                     return self.save_layout();
@@ -516,16 +528,26 @@ impl App {
             }
         }
 
-        let previous = self.selected().map(|project| project.path.clone());
+        self.filters_changed()
+    }
+
+    fn filters_changed(&mut self) -> Task<Message> {
         self.pinned_path = None;
         self.tree_state.clear_filter_overrides();
+        Task::batch([
+            snap_to(LIST_SCROLL, RelativeOffset::START),
+            self.refresh_selection(),
+        ])
+    }
+
+    fn refresh_selection(&mut self) -> Task<Message> {
+        let previous = self.selected().map(|project| project.path.clone());
         self.rebuild_visible();
-        let reset_list = snap_to(LIST_SCROLL, RelativeOffset::START);
         if self.selected().map(|project| project.path.as_path()) == previous.as_deref() {
-            reset_list
+            Task::none()
         } else {
             self.selection_changed();
-            Task::batch([reset_list, reset_details_scroll(), self.load_visible_hub()])
+            Task::batch([reset_details_scroll(), self.load_visible_hub()])
         }
     }
 
@@ -587,6 +609,7 @@ impl App {
 
     pub fn visible_card_project(&self) -> Option<&Project> {
         if self.management.is_none()
+            && !self.tag_state.managing
             && self.close_warning.is_none()
             && self.settings.is_none()
             && self.file_editor.is_none()
@@ -602,9 +625,11 @@ impl App {
     }
 
     pub fn has_project_operations(&self) -> bool {
-        self.activity
-            .values()
-            .any(|entry| entry.git_busy.is_some() || entry.opening)
+        self.tag_state.saving()
+            || self
+                .activity
+                .values()
+                .any(|entry| entry.git_busy.is_some() || entry.opening)
     }
 
     fn request_close(&mut self, id: window::Id) -> Task<Message> {
@@ -646,6 +671,9 @@ impl App {
         if self.saving_file() {
             running.push("Saving text file".into());
         }
+        if self.tag_state.saving() {
+            running.push("Saving project tags".into());
+        }
         if self.layout_saving {
             running.push("Saving window preferences".into());
         }
@@ -677,7 +705,8 @@ impl App {
     fn rebuild_visible(&mut self) {
         self.visible =
             catalogue::matching_indices(self.projects(), &self.placements, &self.filters);
-        if let Some(path) = &self.pinned_path
+        if self.filters.tags.is_empty()
+            && let Some(path) = &self.pinned_path
             && let Some(index) = self
                 .projects()
                 .iter()
@@ -685,6 +714,17 @@ impl App {
             && !self.visible.contains(&index)
         {
             self.visible.insert(0, index);
+        }
+        if !self.filters.tags.is_empty()
+            && let Some(snapshot) = &self.snapshot
+        {
+            let projects = &snapshot.catalogue.projects;
+            self.visible.retain(|&index| {
+                self.filters
+                    .tags
+                    .iter()
+                    .all(|tag| self.tag_state.data.tags.has(&projects[index].path, tag))
+            });
         }
         if let Some(snapshot) = &self.snapshot {
             let paths: HashSet<_> = self
@@ -704,6 +744,14 @@ impl App {
             .is_some_and(|path| !self.projects().iter().any(|project| &project.path == path))
         {
             self.preferred_path = None;
+        }
+        if let Some(editor) = &self.file_editor {
+            self.selected = editor.project_path.as_ref().and_then(|path| {
+                self.projects()
+                    .iter()
+                    .position(|project| &project.path == path)
+            });
+            return;
         }
         self.selected = self
             .preferred_path
@@ -819,7 +867,7 @@ impl App {
         if queued {
             Task::batch([scroll, self.refresh()])
         } else {
-            Task::batch([scroll, self.load_visible_hub()])
+            Task::batch([scroll, self.load_visible_hub(), self.reload_tags()])
         }
     }
 
@@ -849,6 +897,7 @@ impl App {
 
     fn update_project(&mut self, path: PathBuf, message: ProjectMessage) -> Task<Message> {
         if self.management.is_some()
+            || self.tag_state.managing
             || self.close_warning.is_some()
             || self.settings.is_some()
             || self.file_editor.is_some()
@@ -1164,6 +1213,13 @@ impl App {
         Subscription::batch([
             theme,
             hub,
+            self.file_editor
+                .as_ref()
+                .filter(|editor| editor.last_edit.is_some())
+                .map_or_else(Subscription::none, |_| {
+                    iced::time::every(Duration::from_millis(250))
+                        .map(|now| Message::File(FileMessage::CheckDraft(now)))
+                }),
             iced::system::theme_changes().map(Message::SystemTheme),
             iced::event::listen_with(tree::keyboard_message),
             window::close_requests().map(Message::CloseRequested),
@@ -1849,14 +1905,14 @@ mod tests {
         assert!(confirmation.accepts(2, now + Duration::from_millis(500)));
         assert!(!confirmation.accepts(1, now + Duration::from_secs(1)));
     }
-    fn marked_project(root: &Path, relative: &str) -> PathBuf {
+    pub(super) fn marked_project(root: &Path, relative: &str) -> PathBuf {
         let project = root.join(relative);
         fs::create_dir_all(&project).unwrap();
         fs::write(project.join(".project.toml"), "").unwrap();
         project.canonicalize().unwrap()
     }
 
-    fn test_scan(app: &mut App) {
+    pub(super) fn test_scan(app: &mut App) {
         let snapshot = load_catalogue(app.args.clone()).unwrap();
         let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
     }
@@ -1912,7 +1968,7 @@ mod tests {
         assert_eq!(row_count(&app), 2);
     }
 
-    fn task_output(task: Task<Message>) -> Message {
+    pub(super) fn task_output(task: Task<Message>) -> Message {
         use iced::futures::StreamExt;
         use iced_runtime::Action;
         use iced_runtime::task::into_stream;
@@ -2147,6 +2203,14 @@ mod tests {
         assert_eq!(fs::read_to_string(saved_path).unwrap(), "xold\r\n");
         assert_eq!(fs::read_to_string(&path).unwrap(), "external\r\n");
         assert!(editor.changed_on_disk);
+        assert!(!editor.can_save_copy());
+        assert_eq!(app.update(Message::File(Edit::SaveCopy)).units(), 0);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('y')))));
+        let _ = app.update(Message::File(Edit::CheckDraft(
+            Instant::now() + Duration::from_secs(1),
+        )));
+        assert!(app.file_editor.as_ref().unwrap().can_save_copy());
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Backspace))));
         assert_eq!(app.update(Message::File(Edit::Revert)).units(), 0);
         assert!(matches!(
             app.file_editor.as_ref().unwrap().discard,
@@ -2170,7 +2234,7 @@ mod tests {
     }
 
     #[test]
-    fn file_reload_drops_navigation_prompts_received_during_reload() {
+    fn file_reload_completes_navigation_requested_during_reload() {
         use FileMessage as Edit;
         use iced::widget::text_editor::{Action, Edit as Change};
 
@@ -2185,10 +2249,8 @@ mod tests {
         let reload = app.update(Message::File(Edit::Discard));
         let _ = app.update(Message::Tab(ProjectTab::Git));
         let _ = app.update(task_output(reload));
-        let editor = app.file_editor.as_ref().unwrap();
-        assert_eq!(editor.content.text(), "initial");
-        assert!(editor.discard.is_none());
-        assert!(!editor.dirty);
+        assert!(app.file_editor.is_none());
+        assert_eq!(app.tab, ProjectTab::Git);
     }
 
     #[test]
@@ -2213,13 +2275,71 @@ mod tests {
         assert_eq!(app.selected().unwrap().path, first);
         assert!(app.file_editor.as_ref().unwrap().discard.is_none());
 
+        app.tree_state.cursor = Some("alpha".into());
+        app.tree_state.keyboard = true;
         let _ = app.update(Message::Tree(TreeAction::Click("beta".into())));
         assert!(matches!(
             app.file_editor.as_ref().unwrap().discard,
             Some(EditorDestination::Navigate(_))
         ));
+        let _ = app.update(Message::File(Edit::KeepEditing));
+        assert_eq!(app.tree_state.cursor.as_deref(), Some(Path::new("alpha")));
+        assert!(app.tree_state.keyboard);
+        assert_eq!(app.selected().unwrap().path, first);
+
+        let _ = app.update(Message::Tree(TreeAction::Click("beta".into())));
         let _ = app.update(Message::File(Edit::Discard));
         assert_eq!(app.selected().unwrap().path, second);
+        assert_eq!(app.tree_state.cursor.as_deref(), Some(Path::new("beta")));
+    }
+
+    #[test]
+    fn editor_keeps_its_project_when_search_changes_until_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = marked_project(dir.path(), "alpha");
+        let second = marked_project(dir.path(), "beta");
+        let path = first.join("notes.md");
+        fs::write(&path, "initial").unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+        let loaded = task_output(app.update(Message::File(FileMessage::Open(path.clone()))));
+        let _ = app.update(loaded);
+
+        let _ = app.update(Message::Search("beta".into()));
+        assert_eq!(app.visible_count(), 1);
+        assert_eq!(app.tree[0].relative, Path::new("beta"));
+        assert_eq!(app.selected().unwrap().path, first);
+        assert_eq!(app.file_editor.as_ref().unwrap().path, path);
+        let _ = app.update(Message::Refresh);
+        test_scan(&mut app);
+        assert_eq!(app.selected().unwrap().path, first);
+
+        let _ = app.update(Message::File(FileMessage::Close));
+        assert!(app.file_editor.is_none());
+        assert_eq!(app.selected().unwrap().path, second);
+    }
+
+    #[test]
+    fn editor_idle_check_clears_the_badge_when_edits_restore_the_file() {
+        use FileMessage as Edit;
+        use iced::widget::text_editor::{Action, Edit as Change};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        fs::write(&path, "initial\r\n").unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let loaded = task_output(app.update(Message::File(Edit::Open(path))));
+        let _ = app.update(loaded);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('x')))));
+        assert!(app.file_editor.as_ref().unwrap().dirty);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Backspace))));
+        let _ = app.update(Message::File(Edit::CheckDraft(
+            Instant::now() + Duration::from_secs(1),
+        )));
+        assert!(!app.file_editor.as_ref().unwrap().dirty);
+        assert!(!app.file_editor.as_ref().unwrap().can_save());
+        let _ = app.update(Message::File(Edit::Close));
+        assert!(app.file_editor.is_none());
     }
 
     #[test]

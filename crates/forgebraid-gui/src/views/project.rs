@@ -13,7 +13,7 @@ use iced::widget::{Column, button, column, container, row, rule, tooltip};
 use iced::{Element, Fill};
 
 use crate::app::{
-    DETAILS_SCROLL, Message, ProjectMessage, ProjectTab, SettingsMessage, TREE_ROW_HEIGHT,
+    App, DETAILS_SCROLL, Message, ProjectMessage, ProjectTab, SettingsMessage, TREE_ROW_HEIGHT,
 };
 use crate::catalogue::{ProjectKind, group_label, name, remote_address};
 use crate::management::Message as Manage;
@@ -22,14 +22,15 @@ use crate::project_actions::{OpenAction, OpenError, ProjectActivity, display_err
 use super::design::*;
 
 pub(super) fn card<'a>(
+    app: &'a App,
     project: &'a Project,
     config: &'a Config,
-    group: Option<&Path>,
-    activity: &'a ProjectActivity,
-    tab: ProjectTab,
-    self_source: bool,
-    builtin: bool,
 ) -> Element<'a, Message> {
+    let group = app.selected_group();
+    let tab = app.tab;
+    let activity = app.activity(&project.path);
+    let self_source = app.self_source() == Some(project.path.as_path());
+    let builtin = app.prefers_builtin_editor();
     let kind = ProjectKind::of(project);
     let status = project.git.as_ref().and_then(|git| git.status.as_ref());
     let header = column![
@@ -147,8 +148,10 @@ pub(super) fn card<'a>(
         ProjectTab::Overview => column![
             row![
                 open_actions(&project.path, activity),
-                action(Icon::Move, "Move project…")
-                    .on_press(Message::Manage(Manage::Move(project.path.clone()))),
+                action(Icon::Move, "Move project…").on_press_maybe(
+                    (!app.tag_state.saving())
+                        .then(|| Message::Manage(Manage::Move(project.path.clone())))
+                ),
                 self_source.then(|| action(Icon::Build, "ForgeBraid builds")
                     .on_press(Message::Manage(Manage::Builds))),
             ]
@@ -157,6 +160,7 @@ pub(super) fn card<'a>(
             activity
                 .opening
                 .then(|| status_line(Icon::Pending, "Opening…", SMALL)),
+            section("Tags", super::tags::project(&app.tag_state, &project.path)),
             section(
                 "Project",
                 column![

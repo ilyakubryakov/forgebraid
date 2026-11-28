@@ -114,6 +114,7 @@ impl App {
             || self.management.is_some()
             || self.close_warning.is_some()
             || self.file_editor.is_some()
+            || self.tag_state.managing
         {
             Task::none()
         } else {
@@ -126,7 +127,11 @@ impl App {
             self.tree_state.viewport = Some(viewport);
             return Task::none();
         }
-        if self.settings.is_some() || self.management.is_some() || self.close_warning.is_some() {
+        if self.settings.is_some()
+            || self.management.is_some()
+            || self.tag_state.managing
+            || self.close_warning.is_some()
+        {
             return Task::none();
         }
         if self.file_editor.is_some()
@@ -196,6 +201,13 @@ impl App {
             TreeAction::Scroll(_) => unreachable!(),
         }
         let (node, _) = rows[index];
+        if select
+            && let NodeKind::Project(index) = node.kind
+            && self.file_editor.is_some()
+            && self.selected != Some(index)
+        {
+            return self.editor_navigation(Message::Tree(TreeAction::Click(node.relative.clone())));
+        }
         self.tree_state.cursor = Some(node.relative.clone());
         self.tree_state.keyboard = pressed.is_none();
         let scroll = if pressed.is_none() {
@@ -235,7 +247,7 @@ pub(super) fn keyboard_message(
     if modifiers == Modifiers::CTRL && key.to_latin(physical_key) == Some('s') {
         return Some(Message::File(FileMessage::Save));
     }
-    if modifiers == Modifiers::ALT && key == Key::Named(Named::ArrowLeft) {
+    if modifiers == Modifiers::COMMAND && key.to_latin(physical_key) == Some('w') {
         return Some(Message::File(FileMessage::Close));
     }
     if status != Status::Ignored || !modifiers.is_empty() {
@@ -272,6 +284,33 @@ mod tests {
             status,
             window::Id::unique(),
         )
+    }
+
+    #[test]
+    fn editor_close_uses_platform_command_and_leaves_alt_left_alone() {
+        let close = |modifiers| {
+            press(
+                Key::Character("w".into()),
+                Code::KeyW,
+                modifiers,
+                Status::Captured,
+            )
+        };
+        assert!(matches!(
+            close(Modifiers::COMMAND),
+            Some(Message::File(FileMessage::Close))
+        ));
+        assert!(close(Modifiers::COMMAND | Modifiers::SHIFT).is_none());
+        assert!(close(Modifiers::empty()).is_none());
+        assert!(
+            press(
+                Key::Named(Named::ArrowLeft),
+                Code::ArrowLeft,
+                Modifiers::ALT,
+                Status::Ignored
+            )
+            .is_none()
+        );
     }
 
     #[test]

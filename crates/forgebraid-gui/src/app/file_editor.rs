@@ -6,6 +6,7 @@ use super::*;
 pub enum FileMessage {
     Open(PathBuf),
     Edit(text_editor::Action),
+    CheckDraft(Instant),
     Save,
     SaveCopy,
     Compare,
@@ -110,10 +111,13 @@ pub struct FileEditor {
     pub file: Option<Arc<TextFile>>,
     pub content: text_editor::Content,
     pub dirty: bool,
+    pub(super) last_edit: Option<Instant>,
+    pub(super) project_path: Option<PathBuf>,
     pub pending: FilePending,
     pub changed_on_disk: bool,
     pub conflict_detail: Option<String>,
     pub saved_copy: Option<PathBuf>,
+    copied_draft: Option<String>,
     pub comparison: Option<text_editor::Content>,
     pub discard: Option<EditorDestination>,
     pub error: Option<String>,
@@ -140,12 +144,22 @@ impl FileEditor {
             && !self.opening_external
     }
 
+    pub fn can_save_copy(&self) -> bool {
+        self.can_resolve_conflict() && self.saved_copy.is_none()
+    }
+
     fn modified(&mut self) -> bool {
-        self.dirty = self.dirty
-            && self
+        if self.last_edit.take().is_some() {
+            let text = self.content.text().replace("\r\n", "\n");
+            self.dirty = self
                 .file
                 .as_ref()
-                .is_some_and(|file| file.is_modified(&self.content.text().replace("\r\n", "\n")));
+                .is_some_and(|file| file.is_modified(&text));
+            if self.copied_draft.as_ref().is_some_and(|copy| copy != &text) {
+                self.copied_draft = None;
+                self.saved_copy = None;
+            }
+        }
         self.dirty
     }
 }
@@ -200,7 +214,8 @@ impl App {
         }
         let editor = self.file_editor.take();
         self.file_revision += 1;
-        match target {
+        let selection = self.refresh_selection();
+        let navigation = match target {
             EditorDestination::Close => {
                 if editor.is_some_and(|editor| editor.return_to_settings) {
                     self.update_settings(SettingsMessage::Open)
@@ -212,7 +227,8 @@ impl App {
             EditorDestination::Window(id, true) => window::close(id),
             EditorDestination::Window(id, false) => self.request_close(id),
             EditorDestination::Reload => unreachable!(),
-        }
+        };
+        Task::batch([selection, navigation])
     }
 
     pub(super) fn open_file(&mut self, path: PathBuf, return_to_settings: bool) -> Task<Message> {
@@ -220,16 +236,20 @@ impl App {
             && self
                 .selected()
                 .is_some_and(|project| ProjectKind::of(project) == ProjectKind::Work);
+        let project_path = self.selected().map(|project| project.path.clone());
         self.selection_changed();
         self.file_editor = Some(FileEditor {
             path,
             file: None,
             content: text_editor::Content::new(),
             dirty: false,
+            last_edit: None,
+            project_path,
             pending: FilePending::Idle,
             changed_on_disk: false,
             conflict_detail: None,
             saved_copy: None,
+            copied_draft: None,
             comparison: None,
             discard: None,
             error: None,
@@ -273,7 +293,10 @@ impl App {
 
     pub(super) fn update_file(&mut self, message: FileMessage) -> Task<Message> {
         if let FileMessage::Open(path) = message {
-            if self.settings.is_some() || self.management.is_some() || self.close_warning.is_some()
+            if self.settings.is_some()
+                || self.management.is_some()
+                || self.tag_state.managing
+                || self.close_warning.is_some()
             {
                 return Task::none();
             }
@@ -304,12 +327,24 @@ impl App {
                     editor.content.perform(action);
                     if editing {
                         editor.dirty = true;
+                        editor.last_edit = Some(Instant::now());
                     }
                 }
             }
+            FileMessage::CheckDraft(now)
+                if editor.pending == FilePending::Idle
+                    && editor.last_edit.is_some_and(|last| {
+                        now.saturating_duration_since(last) >= Duration::from_millis(250)
+                    }) =>
+            {
+                editor.modified();
+            }
             FileMessage::Save if self.close_warning.is_none() => return self.save_file(),
-            FileMessage::SaveCopy if editor.can_resolve_conflict() => {
-                return self.save_file_copy();
+            FileMessage::SaveCopy if self.close_warning.is_none() => {
+                editor.modified();
+                if editor.can_save_copy() {
+                    return self.save_file_copy();
+                }
             }
             FileMessage::Compare if editor.can_resolve_conflict() => {
                 editor.pending = FilePending::Comparing;
@@ -358,9 +393,6 @@ impl App {
             }
             FileMessage::Loaded(revision, result) if revision == self.file_revision => {
                 editor.pending = FilePending::Idle;
-                if !matches!(editor.discard, Some(EditorDestination::Window(..))) {
-                    editor.discard = None;
-                }
                 let (file, external_notice) = match result {
                     Ok(file) => (Some(file), None),
                     Err(FileError::External(message)) => (None, Some(message)),
@@ -374,11 +406,13 @@ impl App {
                 editor.file = file;
                 editor.external_notice = external_notice;
                 editor.dirty = false;
+                editor.last_edit = None;
                 editor.changed_on_disk = false;
                 editor.conflict_detail = None;
                 editor.saved_copy = None;
-                if let Some(EditorDestination::Window(id, confirmed)) = editor.discard.take() {
-                    return self.finish_editor_navigation(EditorDestination::Window(id, confirmed));
+                editor.copied_draft = None;
+                if let Some(target) = editor.discard.take() {
+                    return self.finish_editor_navigation(target);
                 }
                 if editor.external_notice.is_some() {
                     return self.request_external_file();
@@ -396,7 +430,10 @@ impl App {
             FileMessage::CopySaved(revision, result) if revision == self.file_revision => {
                 editor.pending = FilePending::Idle;
                 match result {
-                    Ok(path) => editor.saved_copy = Some(path),
+                    Ok(path) => {
+                        editor.saved_copy = Some(path);
+                        editor.copied_draft = Some(editor.content.text().replace("\r\n", "\n"));
+                    }
                     Err(error) => editor.error = Some(error.message()),
                 }
             }
@@ -406,6 +443,7 @@ impl App {
                     Ok(file) => {
                         editor.file = Some(file);
                         editor.dirty = false;
+                        editor.last_edit = None;
                         editor.changed_on_disk = false;
                         editor.conflict_detail = None;
                         if let Some(config) = config {
@@ -457,6 +495,7 @@ impl App {
         let text = editor.content.text().replace("\r\n", "\n");
         if !file.is_modified(&text) {
             editor.dirty = false;
+            editor.last_edit = None;
             return Task::none();
         }
         let bytes = text.len()

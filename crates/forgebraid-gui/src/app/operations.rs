@@ -14,6 +14,7 @@ impl App {
         self.saving_settings()
             || self.saving_file()
             || self.layout_saving
+            || self.tag_state.saving()
             || match self.management.as_ref() {
                 Some(Screen::Move(dialog)) => dialog.applying || dialog.rollback.busy,
                 Some(Screen::Journal(dialog)) => dialog.rollback.busy,
@@ -62,14 +63,13 @@ impl App {
                 Operation::New if self.snapshot.is_some() => {
                     self.open_management(Screen::New(NewDialog::default()))
                 }
-                Operation::Move(path) => self.open_move(path),
-                Operation::Adopt if self.snapshot.is_some() => {
-                    self.open_management(Screen::Move(MoveDialog {
+                Operation::Move(path) if !self.tag_state.saving() => self.open_move(path),
+                Operation::Adopt if self.snapshot.is_some() && !self.tag_state.saving() => self
+                    .open_management(Screen::Move(MoveDialog {
                         adopt: true,
                         mode: DestinationMode::Path,
                         ..MoveDialog::default()
-                    }))
-                }
+                    })),
                 Operation::Journal => Task::batch([
                     self.open_management(Screen::Journal(JournalDialog {
                         loading: true,

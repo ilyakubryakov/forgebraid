@@ -5,6 +5,8 @@ mod management;
 mod project;
 mod settings;
 mod splitter;
+mod tags;
+mod tree_labels;
 
 use forgebraid_core::agents::Agent;
 use forgebraid_core::tree::{Node, NodeKind};
@@ -13,7 +15,9 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, pick_list, row, rule, space, svg, text, tooltip};
 use iced::{Element, Fill, Padding, Shrink};
 
-use crate::app::{App, LIST_SCROLL, Message, SEARCH, SettingsMessage, TREE_ROW_HEIGHT, TreeAction};
+use crate::app::{
+    App, LIST_SCROLL, Message, SEARCH, SettingsMessage, TREE_ROW_HEIGHT, TagMessage, TreeAction,
+};
 use crate::catalogue::{GitFilter, ProjectKind};
 use crate::management::Message as Manage;
 use crate::theme::ThemeChoice;
@@ -61,6 +65,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(settings) = &app.settings {
         return settings::view(app, settings);
     }
+    if app.tag_state.managing {
+        return tags::manage(&app.tag_state);
+    }
     column![
         toolbar(app),
         separator(),
@@ -93,9 +100,8 @@ fn toolbar(app: &App) -> Element<'_, Message> {
                 .style(primary_header)
                 .on_press_maybe(app.snapshot.as_ref().map(|_| Message::Manage(Manage::New))),
             header_action(Icon::Adopt, "Adopt folder").on_press_maybe(
-                app.snapshot
-                    .as_ref()
-                    .map(|_| Message::Manage(Manage::Adopt))
+                (app.snapshot.is_some() && !app.tag_state.saving())
+                    .then_some(Message::Manage(Manage::Adopt))
             ),
             header_action(Icon::Journal, "Journal").on_press(Message::Manage(Manage::Journal)),
             header_action(Icon::Build, "Builds").on_press(Message::Manage(Manage::Builds)),
@@ -164,6 +170,7 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         .align_y(Vertical::Center)
         .spacing(4)
         .wrap(),
+        tags::filters(&app.tag_state, &app.filters.tags),
         app.filter_options.then(|| filter_options(app)),
         app.filters.is_active().then(|| {
             labeled_action(Icon::Close, "Clear filters", BODY, Face::Panel)
@@ -310,7 +317,7 @@ fn chip<'a>(
         .on_press(message)
 }
 
-fn tree_row<'a>(app: &App, node: &'a Node, depth: usize) -> Element<'a, Message> {
+fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Message> {
     let project = match node.kind {
         NodeKind::Project(index) => Some(&app.projects()[index]),
         _ => None,
@@ -355,11 +362,18 @@ fn tree_row<'a>(app: &App, node: &'a Node, depth: usize) -> Element<'a, Message>
     } else {
         heading(&node.name, BODY)
     };
+    let tags = &app.tag_state.data.tags;
+    let names = project.map_or_else(Vec::new, |project| tags.of(&project.path));
+    let labels = names
+        .iter()
+        .map(|&name| tags::chip(name, tags.tags.get(name).and_then(|tag| tag.colour)))
+        .collect();
     let content = row![
         icon.draw(BODY, move |theme| face.foreground(theme)),
-        container(label.wrapping(Wrapping::None))
-            .width(Fill)
-            .clip(true),
+        Element::new(tree_labels::Labels::new(
+            label.wrapping(Wrapping::None),
+            labels
+        )),
         (branch && (project.is_none() || !expanded)).then(|| mono_text(node.projects.to_string())),
         project
             .filter(|project| ProjectKind::of(project) == ProjectKind::Work)
@@ -375,11 +389,13 @@ fn tree_row<'a>(app: &App, node: &'a Node, depth: usize) -> Element<'a, Message>
         .clip(true)
         .style(move |theme, status| face.button(theme, status))
         .on_press(Message::Tree(TreeAction::Click(node.relative.clone())));
-    let item = with_hint(
-        item,
-        mono_text(node.relative.display().to_string()),
-        tooltip::Position::Right,
-    );
+    let path = node.relative.display();
+    let hint = if names.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}\nTags: {}", names.join(", "))
+    };
+    let item = with_hint(item, mono_text(hint), tooltip::Position::Right);
     let rail: Element<'a, Message> = if selected {
         rule::vertical(2).style(accent_rule).into()
     } else {
@@ -388,9 +404,17 @@ fn tree_row<'a>(app: &App, node: &'a Node, depth: usize) -> Element<'a, Message>
     container(
         row![
             rail,
-            space::horizontal().width((depth.min(10) * 12) as f32),
+            space::horizontal()
+                .width(((depth.min(10) * 12) as f32).min(app.sidebar_width() - 180.0)),
             indicator,
-            item
+            item,
+            project.map(|project| icon_action(
+                Icon::Stage,
+                "Edit project tags",
+                Message::Tags(TagMessage::EditProject(project.path.clone())),
+                TREE_ROW_HEIGHT,
+                face,
+            )),
         ]
         .height(TREE_ROW_HEIGHT)
         .width(Fill),
@@ -451,6 +475,23 @@ fn workspace(app: &App) -> Element<'_, Message> {
             app.layout_error
                 .as_ref()
                 .map(|error| error_notice("Window preferences", error)),
+            app.tag_state
+                .load_error
+                .as_deref()
+                .filter(|_| {
+                    app.visible_card_project().is_none()
+                        || app.tab != crate::app::ProjectTab::Overview
+                })
+                .map(|error| error_notice("Could not load tags", error)),
+            app.tag_state
+                .update_error
+                .as_deref()
+                .filter(|error| app.tag_state.load_error.as_deref() != Some(*error))
+                .filter(|_| {
+                    app.visible_card_project().is_none()
+                        || app.tab != crate::app::ProjectTab::Overview
+                })
+                .map(|error| error_notice("Could not update tags", error)),
             unreadable(app),
         ]
         .into_iter()
@@ -458,15 +499,7 @@ fn workspace(app: &App) -> Element<'_, Message> {
     )
     .spacing(4);
     let details = match (app.visible_card_project(), app.snapshot.as_ref()) {
-        (Some(selected), Some(snapshot)) => project::card(
-            selected,
-            &snapshot.config,
-            app.selected_group(),
-            app.activity(&selected.path),
-            app.tab,
-            app.self_source() == Some(selected.path.as_path()),
-            app.prefers_builtin_editor(),
-        ),
+        (Some(selected), Some(snapshot)) => project::card(app, selected, &snapshot.config),
         _ => container(status_line(
             if app.scanning {
                 Icon::Pending

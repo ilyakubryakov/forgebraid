@@ -140,6 +140,7 @@ pub struct Filters {
     pub no_upstream: bool,
     pub upstream_gone: bool,
     pub agents: Vec<Agent>,
+    pub tags: BTreeSet<String>,
 }
 
 impl Filters {
@@ -168,6 +169,7 @@ impl Filters {
             || self.hosting != HostingFilter::All
             || GitFilter::ALL.into_iter().any(|filter| self.git(filter))
             || !self.agents.is_empty()
+            || !self.tags.is_empty()
     }
 
     fn matches(&self, project: &Project, group: Option<&Path>, terms: &[&str]) -> bool {
