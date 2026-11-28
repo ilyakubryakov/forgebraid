@@ -9,3 +9,4 @@ AGENTS.override.md
 .claude/worktrees/
 .claude/settings.local.json
 .claude/*.lock
+/dist

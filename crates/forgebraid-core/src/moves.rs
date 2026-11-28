@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::git::{self, CheckoutKind};
+use crate::platform::{self, FileIdentity, Support};
 use crate::references::{self, Form, Kind, Reference, normalize};
 
 pub const PLAN_VERSION: u32 = 1;
@@ -22,7 +23,7 @@ pub struct Plan {
     #[serde(default)]
     pub adopt: bool,
     #[serde(default)]
-    pub from_identity: Option<(u64, u64)>,
+    pub from_identity: Option<FileIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +51,7 @@ pub enum Step {
         from: PathBuf,
         to: PathBuf,
         #[serde(default)]
-        identity: Option<(u64, u64)>,
+        identity: Option<FileIdentity>,
     },
     RepairWorktrees {
         repository: PathBuf,
@@ -225,7 +226,7 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
     if request.projects_root.as_deref().map(normalize).as_deref() == Some(from.as_path()) {
         blockers.push("cannot move the projects root itself".into());
     }
-    if !adopt && !same_filesystem(&from, &to) {
+    if !adopt && !platform::same_filesystem(&from, &to) {
         blockers.push(
             "destination is on another filesystem; copy-verified moves are not supported yet"
                 .into(),
@@ -243,7 +244,8 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
                 .into(),
         );
     }
-    for process in processes_inside(&here) {
+    let (processes, support) = platform::processes_inside(&here);
+    for process in processes {
         blockers.push(format!(
             "process {} ({}) works inside {}; close it first",
             process.pid,
@@ -251,6 +253,7 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
             process.cwd.display()
         ));
     }
+    blockers.extend(unchecked_processes(support));
 
     let checkouts = checkouts_inside(&here);
     let mut git_before = Vec::new();
@@ -587,12 +590,9 @@ fn plan_file(
     };
     let metadata = std::fs::metadata(file).map_err(io(file))?;
     let blocker = {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        if metadata.nlink() > 1 {
+        if platform::hard_links(&metadata) > 1 {
             Some("file has several hard links; edit it by hand so they stay linked")
-        } else if metadata.uid() != uid {
+        } else if !platform::owned_by_current_user(&metadata) {
             Some("file belongs to another user; edit it by hand")
         } else {
             special_file(file).or_else(|| links.iter().find_map(|link| special_file(link)))
@@ -1038,7 +1038,7 @@ pub fn apply(
     {
         blockers.push("the journal folder must be outside the moved folder".into());
     }
-    if !plan.adopt && !same_filesystem(&plan.from, &plan.to) {
+    if !plan.adopt && !platform::same_filesystem(&plan.from, &plan.to) {
         blockers.push("destination is on another filesystem".into());
     }
     if !blockers.is_empty() {
@@ -1071,7 +1071,8 @@ pub fn apply(
             here.display()
         ));
     }
-    for process in processes_inside(here) {
+    let (processes, support) = platform::processes_inside(here);
+    for process in processes {
         blockers.push(format!(
             "process {} ({}) works inside {}",
             process.pid,
@@ -1079,6 +1080,7 @@ pub fn apply(
             process.cwd.display()
         ));
     }
+    blockers.extend(unchecked_processes(support));
     blockers.dedup();
     if !blockers.is_empty() {
         return Err(MoveError::Blocked(blockers));
@@ -1250,34 +1252,19 @@ pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
 }
 
 struct JournalLock {
-    _file: std::fs::File,
+    _lock: platform::DirLock,
 }
 
 const JOURNAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl JournalLock {
     fn take(dir: &Path) -> Result<Self, MoveError> {
-        use std::os::fd::AsRawFd;
         // The lock is on the journal folder itself, so deleting a lock file cannot let a
         // second process in; one move or rollback runs at a time per journal folder.
-        // A child forked by another thread holds a copy of the descriptor until it
-        // execs, and with it the lock, so a busy lock is retried briefly before it
-        // counts as another move or rollback.
-        let deadline = std::time::Instant::now() + JOURNAL_LOCK_WAIT;
-        let file = std::fs::File::open(dir).map_err(io(dir))?;
-        loop {
-            // SAFETY: flock on a file descriptor owned by `file` for its whole lifetime.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Self { _file: file });
-            }
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
-                return Err(io(dir)(error));
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(MoveError::JournalBusy(dir.to_owned()));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
+        match platform::DirLock::try_take(dir, JOURNAL_LOCK_WAIT) {
+            Ok(Some(lock)) => Ok(Self { _lock: lock }),
+            Ok(None) => Err(MoveError::JournalBusy(dir.to_owned())),
+            Err(error) => Err(io(dir)(error)),
         }
     }
 }
@@ -1464,27 +1451,7 @@ fn rollback_locked(journal: &Journal) -> Result<(), MoveError> {
     Ok(())
 }
 
-pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let from_c = CString::new(from.as_os_str().as_bytes())?;
-    let to_c = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both pointers are valid NUL-terminated strings for the duration of the call.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from_c.as_ptr(),
-            libc::AT_FDCWD,
-            to_c.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
+pub use crate::platform::rename_noreplace;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Verification {
@@ -1665,7 +1632,7 @@ fn replace_link(link: &Path, expected: &Path, destination: &Path) -> Result<(), 
         return Err(MoveError::Changed(link.to_owned()));
     }
     let temporary = temporary_name(link);
-    std::os::unix::fs::symlink(destination, &temporary).map_err(io(&temporary))?;
+    platform::symlink(destination, &temporary).map_err(io(&temporary))?;
     std::fs::rename(&temporary, link).map_err(|error| {
         let _ = std::fs::remove_file(&temporary);
         io(link)(error)
@@ -1747,19 +1714,12 @@ fn sync_dir(dir: &Path) -> Result<(), MoveError> {
         .map_err(io(dir))
 }
 
-fn identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    path.symlink_metadata()
-        .ok()
-        .map(|metadata| (metadata.dev(), metadata.ino()))
+fn identity(path: &Path) -> Option<FileIdentity> {
+    platform::file_identity(path)
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(to)?;
+    platform::create_private_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -1768,7 +1728,7 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
             copy_tree(&entry.path(), &target)?;
         } else if kind.is_file() {
             std::fs::copy(entry.path(), &target)?;
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+            platform::set_path_mode(&target, 0o600)?;
         }
     }
     Ok(())
@@ -1874,70 +1834,11 @@ fn checkouts_inside(dir: &Path) -> Vec<(PathBuf, CheckoutKind)> {
     found
 }
 
-struct Process {
-    pid: u32,
-    command: String,
-    cwd: PathBuf,
-}
-
-fn processes_inside(dir: &Path) -> Vec<Process> {
-    let own = std::process::id();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == own {
-            continue;
-        }
-        let cwd = std::fs::read_link(entry.path().join("cwd")).ok();
-        let inside = match &cwd {
-            Some(cwd) if cwd.starts_with(dir) => Some(cwd.clone()),
-            _ => std::fs::read_dir(entry.path().join("fd"))
-                .ok()
-                .and_then(|fds| {
-                    fds.filter_map(Result::ok)
-                        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-                        .find(|target| target.starts_with(dir))
-                }),
-        };
-        if let Some(cwd) = inside {
-            let command = std::fs::read(entry.path().join("cmdline"))
-                .map(|bytes| {
-                    String::from_utf8_lossy(&bytes)
-                        .split('\0')
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default();
-            found.push(Process { pid, command, cwd });
-        }
-    }
-    found.sort_by_key(|process| process.pid);
-    found
-}
-
-fn same_filesystem(from: &Path, to: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let mut existing = to;
-    while !existing.exists() {
-        match existing.parent() {
-            Some(parent) => existing = parent,
-            None => return false,
-        }
-    }
-    match (std::fs::metadata(from), std::fs::metadata(existing)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => false,
-    }
+/// A check that did not run fully never counts as "no process inside": the move is
+/// blocked until the user can confirm it explicitly.
+fn unchecked_processes(support: Support) -> Option<String> {
+    (support != Support::Full)
+        .then(|| "the active-process check is not available on this system".to_owned())
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, MoveError> {
@@ -2002,12 +1903,7 @@ fn digest(bytes: &[u8]) -> String {
 
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut file = platform::create_new_private(path)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
@@ -2037,7 +1933,6 @@ fn write_atomic(
     keep_metadata_of: Option<&Path>,
     expected: Option<&str>,
 ) -> Result<(), MoveError> {
-    use std::os::unix::fs::MetadataExt;
     if path
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.file_type().is_symlink())
@@ -2053,10 +1948,8 @@ fn write_atomic(
         write_new(&temporary, bytes)?;
         if let Some(metadata) = &original {
             std::fs::set_permissions(&temporary, metadata.permissions())?;
-            if std::fs::metadata(&temporary)?.gid() != metadata.gid() {
-                std::os::unix::fs::chown(&temporary, None, Some(metadata.gid()))?;
-            }
-            copy_xattrs(keep_metadata_of.unwrap_or(path), &temporary);
+            platform::match_group_at(&temporary, metadata)?;
+            platform::copy_xattrs(keep_metadata_of.unwrap_or(path), &temporary);
         }
         Ok(())
     })();
@@ -2075,82 +1968,6 @@ fn write_atomic(
         let _ = std::fs::remove_file(&temporary);
         io(path)(error)
     })
-}
-
-fn copy_xattrs(from: &Path, to: &Path) {
-    let _ = try_copy_xattrs(from, to);
-}
-
-/// Copies every extended attribute, ACLs included. Every attribute is tried; the
-/// first failure is returned at the end.
-pub(crate) fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
-    let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
-    let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
-    let unsupported = |error: &std::io::Error| error.raw_os_error() == Some(libc::ENOTSUP);
-    // SAFETY: the paths are valid NUL-terminated strings and every buffer passed to the
-    // xattr calls is allocated with the length given to them.
-    unsafe {
-        let size = libc::llistxattr(from_c.as_ptr(), std::ptr::null_mut(), 0);
-        if size < 0 {
-            let error = std::io::Error::last_os_error();
-            return if unsupported(&error) {
-                Ok(())
-            } else {
-                Err(error)
-            };
-        }
-        if size == 0 {
-            return Ok(());
-        }
-        let mut names = vec![0u8; size as usize];
-        let size = libc::llistxattr(from_c.as_ptr(), names.as_mut_ptr().cast(), names.len());
-        if size < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut first_error = None;
-        for name in names[..size as usize].split(|&byte| byte == 0) {
-            if name.is_empty() {
-                continue;
-            }
-            let Ok(name_c) = CString::new(name) else {
-                first_error.get_or_insert_with(invalid);
-                continue;
-            };
-            let length = libc::lgetxattr(from_c.as_ptr(), name_c.as_ptr(), std::ptr::null_mut(), 0);
-            if length < 0 {
-                first_error.get_or_insert_with(std::io::Error::last_os_error);
-                continue;
-            }
-            let mut value = vec![0u8; length as usize];
-            let length = libc::lgetxattr(
-                from_c.as_ptr(),
-                name_c.as_ptr(),
-                value.as_mut_ptr().cast(),
-                value.len(),
-            );
-            if length < 0 {
-                first_error.get_or_insert_with(std::io::Error::last_os_error);
-                continue;
-            }
-            if libc::lsetxattr(
-                to_c.as_ptr(),
-                name_c.as_ptr(),
-                value.as_ptr().cast(),
-                length as usize,
-                0,
-            ) != 0
-            {
-                first_error.get_or_insert_with(std::io::Error::last_os_error);
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-    }
-    Ok(())
 }
 
 fn plan_id() -> String {

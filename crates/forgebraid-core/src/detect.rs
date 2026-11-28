@@ -2,7 +2,7 @@
 //! tmux sockets in use, and remote hosts and owners seen in the catalogue.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::Serialize;
 
@@ -257,38 +257,12 @@ pub fn which(program: &str) -> Option<PathBuf> {
 }
 
 fn which_in(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path?)
-        .map(|dir| dir.join(program))
-        .find(|candidate| {
-            std::fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
+    crate::platform::which_in(program, path)
 }
 
 /// Sockets in tmux's socket folder (`$TMUX_TMPDIR` or `/tmp`, then `tmux-<uid>`).
 pub fn tmux_sockets() -> Vec<String> {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    let base = std::env::var_os("TMUX_TMPDIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    sockets_in(&base.join(format!("tmux-{uid}")))
-}
-
-fn sockets_in(dir: &Path) -> Vec<String> {
-    use std::os::unix::fs::FileTypeExt;
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect();
-    names.sort();
-    names
+    crate::platform::tmux_sockets()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -367,6 +341,7 @@ pub fn remote_suggestions(catalogue: &Catalogue, config: &Config) -> Vec<RemoteS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn finds_installed_programs_first() {
@@ -419,8 +394,11 @@ mod tests {
         let _default = UnixListener::bind(dir.path().join("default")).unwrap();
         let _agents = UnixListener::bind(dir.path().join("agents")).unwrap();
         std::fs::write(dir.path().join("note"), "").unwrap();
-        assert_eq!(sockets_in(dir.path()), ["agents", "default"]);
-        assert!(sockets_in(&dir.path().join("missing")).is_empty());
+        assert_eq!(
+            crate::platform::sockets_in(dir.path()),
+            ["agents", "default"]
+        );
+        assert!(crate::platform::sockets_in(&dir.path().join("missing")).is_empty());
     }
 
     #[test]

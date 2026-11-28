@@ -73,7 +73,6 @@ impl Drop for TempCopy {
 }
 
 fn temp_dir(temp_root: &Path) -> std::io::Result<TempCopy> {
-    use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -85,7 +84,7 @@ fn temp_dir(temp_root: &Path) -> std::io::Result<TempCopy> {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    crate::platform::create_private_dir(&dir)?;
     Ok(TempCopy(dir))
 }
 

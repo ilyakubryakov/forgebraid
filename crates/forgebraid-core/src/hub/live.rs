@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -99,13 +98,11 @@ impl ProcTable {
     }
 
     pub fn lock_holder(&self, lock_file: &Path, agent: Agent) -> Option<u32> {
-        let metadata = std::fs::metadata(lock_file).ok()?;
-        let (major, minor) = split_dev(metadata.dev());
+        let (dev, inode) = crate::platform::identity_of(&std::fs::metadata(lock_file).ok()?);
+        let (major, minor) = split_dev(dev);
         self.locks
             .iter()
-            .filter(|lock| {
-                lock.inode == metadata.ino() && lock.major == major && lock.minor == minor
-            })
+            .filter(|lock| lock.inode == inode && lock.major == major && lock.minor == minor)
             .map(|lock| lock.pid)
             .find(|&pid| self.same_agent_still_running(pid, agent))
     }

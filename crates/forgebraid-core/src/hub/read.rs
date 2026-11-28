@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::platform::{self, OpenedFile};
+
 const SECRET_SUFFIXES: &[&str] = &[
     ".key",
     ".pem",
@@ -39,15 +41,14 @@ enum Kind {
 }
 
 pub fn is_secret(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
     let in_secret_dir = path.components().any(|component| {
         SECRET_DIRS
             .iter()
-            .any(|dir| component.as_os_str().as_bytes() == dir.as_bytes())
+            .any(|dir| platform::os_str_bytes(component.as_os_str()) == dir.as_bytes())
     });
     in_secret_dir
         || path.file_name().is_some_and(|name| {
-            let name = name.as_bytes();
+            let name = platform::os_str_bytes(name);
             SECRET_NAMES.iter().any(|secret| name == secret.as_bytes())
                 || SECRET_PREFIXES
                     .iter()
@@ -59,9 +60,8 @@ pub fn is_secret(path: &Path) -> bool {
 }
 
 pub fn is_document(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
     let named_like_document = path.file_name().is_some_and(|name| {
-        !name.as_bytes().starts_with(b".")
+        !platform::os_str_bytes(name).starts_with(b".")
             && Path::new(name)
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -86,7 +86,7 @@ fn openable(kind: Kind, path: &Path) -> Option<PathBuf> {
         return None;
     }
     let real = std::fs::canonicalize(path).ok()?;
-    if !allowed(kind, &real) || real.starts_with("/proc") || real.starts_with("/sys") {
+    if !allowed(kind, &real) || platform::is_pseudo_path(&real) {
         return None;
     }
     if kind == Kind::Document && !trusted_link_target(path, &real) {
@@ -129,15 +129,11 @@ pub fn open_document(path: &Path) -> io::Result<File> {
 }
 
 fn open_as(kind: Kind, path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
     let real = openable(kind, path).ok_or_else(refused)?;
     if !std::fs::symlink_metadata(&real)?.is_file() {
         return Err(refused());
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&real)?;
+    let file = platform::open_nofollow(&real)?;
     verify_opened(kind, &file)?;
     Ok(file)
 }
@@ -149,35 +145,12 @@ fn verify_opened(kind: Kind, file: &File) -> io::Result<()> {
     verify_descriptor(kind, file)
 }
 
-#[cfg(target_os = "linux")]
 fn verify_descriptor(kind: Kind, file: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let descriptor = file.as_raw_fd();
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatfs(descriptor, &mut stat) } != 0 {
-        return Err(io::Error::last_os_error());
+    match platform::check_descriptor(file)? {
+        OpenedFile::Path(opened) if opened.is_absolute() && allowed(kind, &opened) => Ok(()),
+        OpenedFile::Path(_) | OpenedFile::Refused => Err(refused()),
+        OpenedFile::Unknown => Ok(()),
     }
-    let magic = i128::from(stat.f_type);
-    let pseudo = [
-        libc::PROC_SUPER_MAGIC,
-        libc::SYSFS_MAGIC,
-        libc::DEBUGFS_MAGIC,
-        libc::SECURITYFS_MAGIC,
-    ];
-    if pseudo.into_iter().any(|kind| i128::from(kind) == magic) {
-        return Err(refused());
-    }
-    let opened =
-        std::fs::read_link(format!("/proc/self/fd/{descriptor}")).map_err(|_| refused())?;
-    if !opened.is_absolute() || !allowed(kind, &opened) {
-        return Err(refused());
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn verify_descriptor(_kind: Kind, _file: &File) -> io::Result<()> {
-    Ok(())
 }
 
 pub fn document_text(path: &Path, cap: u64) -> Option<String> {

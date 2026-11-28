@@ -1,6 +1,5 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
@@ -104,11 +103,10 @@ fn validate_id(id: &str) -> Result<(), LaunchError> {
 }
 
 pub fn session_name(agent: Agent, dir: &Path, mode: &Mode) -> String {
-    use std::os::unix::ffi::OsStrExt;
     let mut suffix = format!(
         "-{}-{}",
         command_name(agent),
-        short_hash(dir.as_os_str().as_bytes(), 3)
+        short_hash(crate::platform::os_str_bytes(dir.as_os_str()), 3)
     );
     match mode {
         Mode::Resume(id) => {
@@ -148,12 +146,9 @@ fn tmux_safe(text: &str) -> String {
 }
 
 pub fn usable_shell(shell: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
     shell.is_absolute()
-        && !shell.as_os_str().as_bytes().ends_with(b";")
-        && std::fs::metadata(shell)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        && !crate::platform::os_str_bytes(shell.as_os_str()).ends_with(b";")
+        && std::fs::metadata(shell).is_ok_and(|metadata| crate::platform::is_executable(&metadata))
 }
 
 fn posix_shell(shell: &Path) -> bool {
@@ -260,26 +255,7 @@ pub fn spawn(plan: &LaunchPlan) -> Result<u32, LaunchError> {
     })
 }
 
-/// Starts a program in its own process group with no stdio and reaps it from a
-/// thread, so a long-running app does not collect zombies.
-pub(crate) fn spawn_detached(
-    program: &OsString,
-    args: &[OsString],
-    dir: &Path,
-) -> std::io::Result<u32> {
-    use std::os::unix::process::CommandExt;
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
-    let id = child.id();
-    std::thread::spawn(move || child.wait());
-    Ok(id)
-}
+pub(crate) use crate::platform::spawn_detached;
 
 #[cfg(test)]
 mod tests {

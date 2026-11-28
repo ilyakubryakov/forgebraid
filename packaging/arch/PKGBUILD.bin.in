@@ -1,0 +1,25 @@
+# Maintainer: Ilya Kubryakov (k3lmiir_0x) <ilya.kubryakov@gmail.com>
+pkgname=forgebraid-bin
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc="Desktop project manager for git repositories and coding agents"
+arch=('x86_64')
+url="@URL@"
+license=('MIT')
+depends=('git' 'wayland' 'libxkbcommon' 'vulkan-icd-loader')
+optdepends=('kitty: default terminal for agent sessions' 'tmux: detachable agent sessions')
+provides=('forgebraid')
+conflicts=('forgebraid')
+source=("@ASSET_URL@")
+sha256sums=('@SHA256@')
+
+package() {
+  cd "forgebraid-@VERSION@-x86_64-linux"
+  install -Dm755 forgebraid "$pkgdir/usr/bin/forgebraid"
+  install -Dm755 fbraid "$pkgdir/usr/bin/fbraid"
+  install -Dm644 forgebraid.desktop "$pkgdir/usr/share/applications/forgebraid.desktop"
+  install -Dm644 forgebraid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/forgebraid.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 THIRD_PARTY.md "$pkgdir/usr/share/doc/$pkgname/THIRD_PARTY.md"
+  install -Dm644 THIRD_PARTY_LICENSES.html "$pkgdir/usr/share/doc/$pkgname/THIRD_PARTY_LICENSES.html"
+}

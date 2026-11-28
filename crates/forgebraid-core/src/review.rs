@@ -360,8 +360,7 @@ fn disposable_copy(project: &Path, copy: &Path, target: &Target) -> Result<(), S
             .split(|&byte| byte == 0)
             .filter(|name| !name.is_empty())
         {
-            use std::os::unix::ffi::OsStrExt;
-            let relative = Path::new(std::ffi::OsStr::from_bytes(name));
+            let relative = Path::new(crate::platform::os_str_from_bytes(name));
             let source = project.join(relative);
             let target = copy.join(relative);
             if source.is_file() && !source.is_symlink() {
@@ -383,56 +382,9 @@ fn disposable_copy(project: &Path, copy: &Path, target: &Target) -> Result<(), S
     Ok(())
 }
 
-fn run_group(
-    mut command: Command,
-    timeout: Duration,
-) -> Result<std::process::Output, git::GitError> {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    use std::process::Stdio;
-    let mut child = command
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let group = child.id() as i32;
-    let kill_group = || {
-        // SAFETY: kill with a negative pid signals the process group created above.
-        unsafe {
-            libc::kill(-group, libc::SIGKILL);
-        }
-    };
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let out = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stdout.read_to_end(&mut buffer);
-        buffer
-    });
-    let err = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stderr.read_to_end(&mut buffer);
-        buffer
-    });
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            kill_group();
-            let _ = child.wait();
-            return Err(git::GitError::Timeout(timeout.as_secs()));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    kill_group();
-    Ok(std::process::Output {
-        status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
-    })
+fn run_group(command: Command, timeout: Duration) -> Result<std::process::Output, git::GitError> {
+    crate::platform::run_killable(command, timeout)?
+        .ok_or(git::GitError::Timeout(timeout.as_secs()))
 }
 
 struct Lock(PathBuf);
@@ -460,24 +412,13 @@ impl Drop for Lock {
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), ReviewError> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(io(dir))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io(dir))
+    crate::platform::create_private_dir_all(dir).map_err(io(dir))?;
+    crate::platform::set_path_mode(dir, 0o700).map_err(io(dir))
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ReviewError> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(io(path))?;
+    let mut file = crate::platform::create_new_private(path).map_err(io(path))?;
     file.write_all(bytes).map_err(io(path))
 }
 

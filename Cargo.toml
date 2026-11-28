@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/forgebraid-core", "crates/forgebraid-cli", "crates/forgebraid-gui"]
+members = ["crates/forgebraid-core", "crates/forgebraid-cli", "crates/forgebraid-gui", "xtask"]
 
 [workspace.package]
 edition = "2024"

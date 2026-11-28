@@ -284,7 +284,6 @@ fn lexical(path: &Path) -> Option<PathBuf> {
 }
 
 fn file_uri_path(uri: &str) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
     let rest = uri.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     if !rest.starts_with('/') {
@@ -307,7 +306,7 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
         decoded.push(bytes[index]);
         index += 1;
     }
-    let path = PathBuf::from(std::ffi::OsString::from_vec(decoded));
+    let path = PathBuf::from(crate::platform::os_string_from_vec(decoded));
     Some(match path.to_str() {
         Some(text) if text.len() > 1 => PathBuf::from(text.trim_end_matches('/')),
         _ => path,

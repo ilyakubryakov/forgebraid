@@ -19,7 +19,7 @@ impl AgentHomes {
             claude_json: home.join(".claude.json"),
             codex: home.join(".codex"),
             gemini: home.join(".gemini"),
-            proc_root: PathBuf::from("/proc"),
+            proc_root: PathBuf::from(crate::platform::PROC_ROOT),
             claude_memory_override: false,
         }
     }

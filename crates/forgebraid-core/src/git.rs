@@ -190,8 +190,7 @@ pub fn changed_files(dir: &Path) -> Result<Vec<ChangedFile>, GitError> {
 }
 
 fn raw(bytes: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    crate::platform::path_from_bytes(bytes)
 }
 
 fn parse_changed_files(output: &[u8]) -> Vec<ChangedFile> {

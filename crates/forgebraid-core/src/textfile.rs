@@ -221,16 +221,11 @@ pub fn save(file: &TextFile, text: &str) -> Result<TextFile, TextError> {
 /// committed or read by others, whatever the original's ignore rules and mode were.
 pub fn save_copy(file: &TextFile, text: &str, folder: &Path) -> Result<PathBuf, TextError> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let write = |path: &Path, source| TextError::Write {
         path: path.to_owned(),
         source,
     };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(folder)
-        .map_err(|source| write(folder, source))?;
+    crate::platform::create_private_dir_all(folder).map_err(|source| write(folder, source))?;
     let name = file
         .target
         .file_name()
@@ -246,11 +241,7 @@ pub fn save_copy(file: &TextFile, text: &str, folder: &Path) -> Result<PathBuf, 
     };
     for attempt in 1..1000 {
         let copy = folder.join(format!("{stamp}-{attempt}-{name}"));
-        let created = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&copy);
+        let created = crate::platform::create_new_private(&copy);
         match created {
             Ok(mut out) => {
                 out.write_all(raw.as_bytes())

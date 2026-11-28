@@ -1,0 +1,285 @@
+//! Linux only: renameat2, the l*xattr calls, procfs and fstatfs.
+
+use std::ffi::CString;
+use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use super::{OpenedFile, Process, Support};
+
+/// Where the kernel's process table is mounted.
+pub const PROC_ROOT: &str = "/proc";
+
+/// Renames `from` to `to`, failing instead of replacing anything already at `to`.
+pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let from_c = CString::new(from.as_os_str().as_bytes())?;
+    let to_c = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are valid NUL-terminated strings for the duration of the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The umask of this process, read without changing it.
+pub fn umask() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Umask:"))
+                .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
+        })
+        .unwrap_or(0o022)
+}
+
+/// Copies what extended attributes it can and ignores failures.
+pub fn copy_xattrs(from: &Path, to: &Path) {
+    let _ = try_copy_xattrs(from, to);
+}
+
+/// Copies every extended attribute, ACLs included. Every attribute is tried; the
+/// first failure is returned at the end.
+pub fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let unsupported = |error: &std::io::Error| error.raw_os_error() == Some(libc::ENOTSUP);
+    // SAFETY: the paths are valid NUL-terminated strings and every buffer passed to the
+    // xattr calls is allocated with the length given to them.
+    unsafe {
+        let size = libc::llistxattr(from_c.as_ptr(), std::ptr::null_mut(), 0);
+        if size < 0 {
+            let error = std::io::Error::last_os_error();
+            return if unsupported(&error) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        let mut names = vec![0u8; size as usize];
+        let size = libc::llistxattr(from_c.as_ptr(), names.as_mut_ptr().cast(), names.len());
+        if size < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut first_error = None;
+        for name in names[..size as usize].split(|&byte| byte == 0) {
+            if name.is_empty() {
+                continue;
+            }
+            let Ok(name_c) = CString::new(name) else {
+                first_error.get_or_insert_with(invalid);
+                continue;
+            };
+            let length = libc::lgetxattr(from_c.as_ptr(), name_c.as_ptr(), std::ptr::null_mut(), 0);
+            if length < 0 {
+                first_error.get_or_insert_with(std::io::Error::last_os_error);
+                continue;
+            }
+            let mut value = vec![0u8; length as usize];
+            let length = libc::lgetxattr(
+                from_c.as_ptr(),
+                name_c.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            );
+            if length < 0 {
+                first_error.get_or_insert_with(std::io::Error::last_os_error);
+                continue;
+            }
+            if libc::lsetxattr(
+                to_c.as_ptr(),
+                name_c.as_ptr(),
+                value.as_ptr().cast(),
+                length as usize,
+                0,
+            ) != 0
+            {
+                first_error.get_or_insert_with(std::io::Error::last_os_error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub fn xattr_names(path: &Path) -> std::io::Result<Vec<CString>> {
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: the path is NUL-terminated and the buffer has the length passed.
+    unsafe {
+        let size = libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0);
+        if size < 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENOTSUP) {
+                Ok(Vec::new())
+            } else {
+                Err(error)
+            };
+        }
+        let mut names = vec![0u8; size as usize];
+        let size = libc::llistxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len());
+        if size < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(names[..size as usize]
+            .split(|&byte| byte == 0)
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| CString::new(name).ok())
+            .collect())
+    }
+}
+
+/// Gives `to` exactly the extended attributes of `from`: copies them all, then removes
+/// what `to` has beyond them, such as an ACL inherited from the folder's default ACL.
+pub fn sync_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
+    try_copy_xattrs(from, to)?;
+    let wanted = xattr_names(from)?;
+    let to_c = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    for name in xattr_names(to)? {
+        if !wanted.contains(&name) {
+            // SAFETY: both strings are NUL-terminated.
+            if unsafe { libc::lremovexattr(to_c.as_ptr(), name.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Processes, other than this one, whose working folder or an open file is inside
+/// `dir`, sorted by pid.
+pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
+    let own = std::process::id();
+    let Ok(entries) = std::fs::read_dir(PROC_ROOT) else {
+        return (Vec::new(), Support::Full);
+    };
+    let mut found = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        let cwd = std::fs::read_link(entry.path().join("cwd")).ok();
+        let inside = match &cwd {
+            Some(cwd) if cwd.starts_with(dir) => Some(cwd.clone()),
+            _ => std::fs::read_dir(entry.path().join("fd"))
+                .ok()
+                .and_then(|fds| {
+                    fds.filter_map(Result::ok)
+                        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                        .find(|target| target.starts_with(dir))
+                }),
+        };
+        if let Some(cwd) = inside {
+            let command = std::fs::read(entry.path().join("cmdline"))
+                .map(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .split('\0')
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            found.push(Process { pid, command, cwd });
+        }
+    }
+    found.sort_by_key(|process| process.pid);
+    (found, Support::Full)
+}
+
+/// Paths under the kernel's pseudo filesystems, which are never read as data.
+pub fn is_pseudo_path(path: &Path) -> bool {
+    path.starts_with(PROC_ROOT) || path.starts_with("/sys")
+}
+
+/// Checks an opened descriptor: refuses pseudo filesystems and reports the path the
+/// descriptor really refers to, so a path swapped after the check is caught.
+pub fn check_descriptor(file: &File) -> std::io::Result<OpenedFile> {
+    use std::os::fd::AsRawFd;
+    let descriptor = file.as_raw_fd();
+    // SAFETY: statfs is plain data, and fstatfs fills it for an open descriptor.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(descriptor, &mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let magic = i128::from(stat.f_type);
+    let pseudo = [
+        libc::PROC_SUPER_MAGIC,
+        libc::SYSFS_MAGIC,
+        libc::DEBUGFS_MAGIC,
+        libc::SECURITYFS_MAGIC,
+    ];
+    if pseudo.into_iter().any(|kind| i128::from(kind) == magic) {
+        return Ok(OpenedFile::Refused);
+    }
+    Ok(
+        match std::fs::read_link(format!("{PROC_ROOT}/self/fd/{descriptor}")) {
+            Ok(opened) => OpenedFile::Path(opened),
+            Err(_) => OpenedFile::Refused,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_xattr(path: &Path, name: &str, value: &[u8]) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: both strings are NUL-terminated and the value length is passed.
+        unsafe {
+            libc::lsetxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            ) == 0
+        }
+    }
+
+    #[test]
+    fn attributes_end_up_exactly_like_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::write(&from, "").unwrap();
+        std::fs::write(&to, "").unwrap();
+        if !set_xattr(&from, "user.kept", b"1") || !set_xattr(&to, "user.inherited", b"2") {
+            return;
+        }
+        sync_xattrs(&from, &to).unwrap();
+        let names: Vec<String> = xattr_names(&to)
+            .unwrap()
+            .into_iter()
+            .map(|name| name.into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["user.kept"]);
+    }
+}

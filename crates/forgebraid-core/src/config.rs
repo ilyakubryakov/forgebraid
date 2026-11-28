@@ -1,8 +1,8 @@
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::platform::dirs;
 use crate::remote::{Ownership, RemoteLocation};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -79,7 +79,10 @@ impl Config {
             source,
         };
         let bytes = match std::fs::metadata(path) {
-            Ok(metadata) if !metadata.is_file() && !metadata.file_type().is_char_device() => {
+            Ok(metadata)
+                if !metadata.is_file()
+                    && !crate::platform::is_char_device(&metadata.file_type()) =>
+            {
                 return Err(read(std::io::Error::other("not a regular file")));
             }
             Ok(metadata) if metadata.is_file() => {
@@ -293,19 +296,15 @@ impl Config {
     }
 
     pub fn default_path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home_dir().map(|home| home.join(".config")))?;
-        Some(base.join("forgebraid").join("config.toml"))
+        dirs::config_file()
     }
 
     pub fn data_dir() -> Option<PathBuf> {
-        xdg_dir("XDG_DATA_HOME", ".local/share")
+        dirs::data_dir()
     }
 
     pub fn cache_dir() -> Option<PathBuf> {
-        xdg_dir("XDG_CACHE_HOME", ".cache")
+        dirs::cache_dir()
     }
 
     pub fn resolved_source_dir(&self, built_from: &Path) -> PathBuf {
@@ -316,11 +315,7 @@ impl Config {
     }
 
     pub fn state_dir() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home_dir().map(|home| home.join(".local").join("state")))?;
-        Some(base.join("forgebraid"))
+        dirs::state_dir()
     }
 
     pub fn resolved_projects_root(&self) -> Option<PathBuf> {
@@ -337,7 +332,7 @@ impl Config {
             Some(roots) => roots.iter().map(|root| expand_home(root)).collect(),
             None => home_dir()
                 .map(|home| {
-                    DEFAULT_REFERENCE_ROOTS
+                    dirs::DEFAULT_REFERENCE_ROOTS
                         .iter()
                         .map(|relative| home.join(relative))
                         .filter(|path| path.exists())
@@ -375,25 +370,6 @@ impl Config {
         }
     }
 }
-
-const DEFAULT_REFERENCE_ROOTS: &[&str] = &[
-    ".config",
-    ".local/share/applications",
-    ".local/bin",
-    ".profile",
-    ".bashrc",
-    ".bash_profile",
-    ".zshrc",
-    ".zshenv",
-    ".zprofile",
-    ".codex/config.toml",
-    ".claude/settings.json",
-    ".claude.json",
-    ".gitconfig",
-    ".gemini/antigravity-cli/settings.json",
-    ".gemini/antigravity-cli/cache/last_conversations.json",
-    ".gemini/config",
-];
 
 /// Checks a `personal_remotes` pattern and returns it in the form remotes are matched
 /// in: `host`, `host/owner` or `host/group/subgroup`, an IPv6 host without brackets,
@@ -720,16 +696,8 @@ fn matches_personal(pattern: &str, host: &str, path: &str) -> bool {
     }
 }
 
-fn xdg_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
-    let base = std::env::var_os(variable)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|home| home.join(fallback)))?;
-    Some(base.join("forgebraid"))
-}
-
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::home_dir()
+    dirs::home_dir()
 }
 
 fn expand_home(path: &Path) -> PathBuf {

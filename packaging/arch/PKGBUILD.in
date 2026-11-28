@@ -1,0 +1,41 @@
+# Maintainer: Ilya Kubryakov (k3lmiir_0x) <ilya.kubryakov@gmail.com>
+pkgname=forgebraid
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc="Desktop project manager for git repositories and coding agents"
+arch=('x86_64' 'aarch64')
+url="@URL@"
+license=('MIT')
+depends=('git' 'wayland' 'libxkbcommon' 'vulkan-icd-loader')
+makedepends=('cargo')
+optdepends=('kitty: default terminal for agent sessions' 'tmux: detachable agent sessions')
+source=("$pkgname-@VERSION@.tar.gz::@URL@/archive/refs/tags/v@VERSION@.tar.gz")
+sha256sums=('@SOURCE_SHA256@')
+
+prepare() {
+  cd "$pkgname-@VERSION@"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-@VERSION@"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p forgebraid-cli -p forgebraid-gui
+}
+
+check() {
+  cd "$pkgname-@VERSION@"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen -p forgebraid-core
+}
+
+package() {
+  cd "$pkgname-@VERSION@"
+  install -Dm755 target/release/forgebraid "$pkgdir/usr/bin/forgebraid"
+  install -Dm755 target/release/fbraid "$pkgdir/usr/bin/fbraid"
+  install -Dm644 packaging/linux/forgebraid.desktop "$pkgdir/usr/share/applications/forgebraid.desktop"
+  install -Dm644 packaging/icons/forgebraid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/forgebraid.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

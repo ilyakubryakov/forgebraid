@@ -534,7 +534,7 @@ fn run_retrying(
             // A binary written a moment ago can still be open in a child that another
             // thread is forking; exec then fails with ETXTBSY until that child execs.
             Err(crate::git::GitError::Spawn(error))
-                if error.raw_os_error() == Some(libc::ETXTBSY) && attempts < 50 =>
+                if crate::platform::is_text_file_busy(&error) && attempts < 50 =>
             {
                 attempts += 1;
                 std::thread::sleep(Duration::from_millis(20));
@@ -566,7 +566,7 @@ fn swap_link(link: &Path, target: &Path) -> Result<(), BuildError> {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&temporary);
-    std::os::unix::fs::symlink(target, &temporary).map_err(io(&temporary))?;
+    crate::platform::symlink(target, &temporary).map_err(io(&temporary))?;
     std::fs::rename(&temporary, link).map_err(io(link))
 }
 

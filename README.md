@@ -17,6 +17,15 @@ Linux first. Windows and macOS later.
 
 Both use the same library, `forgebraid-core`.
 
+## Install
+
+- Nix: `nix run github:<owner>/forgebraid` (or `nix profile install`).
+- Debian, Ubuntu: the `.deb` from the release page; Fedora, openSUSE: the `.rpm`.
+- Arch: `forgebraid-bin` or `forgebraid` from the AUR.
+- Any Linux: the `x86_64-linux.tar.gz` (glibc 2.28 or newer).
+
+How releases are made: [docs/RELEASE.md](docs/RELEASE.md).
+
 ## Build
 
 You need a Rust toolchain (stable, edition 2024) and `git`.

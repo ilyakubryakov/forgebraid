@@ -1,0 +1,54 @@
+# Filled from the environment by `cargo xtask release`: VERSION, ARCH (amd64/arm64 for
+# deb; nfpm maps it for rpm), BIN_DIR (the folder with the release binaries),
+# LICENSES (the generated licence report of the Rust dependencies).
+name: forgebraid
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: devel
+priority: optional
+maintainer: Ilya Kubryakov (k3lmiir_0x) <ilya.kubryakov@gmail.com>
+description: |
+  Desktop project manager for git repositories and coding agents.
+  Finds every project under a projects root, shows git state, agent setup,
+  sessions and memory, and moves projects with every reference updated.
+vendor: ForgeBraid
+license: MIT
+depends:
+  - git
+recommends:
+  - kitty
+  - tmux
+overrides:
+  deb:
+    depends:
+      - git
+      - libwayland-client0
+      - libxkbcommon0
+      - libvulkan1 | libgl1
+  rpm:
+    depends:
+      - git
+      - libwayland-client
+      - libxkbcommon
+      - vulkan-loader
+contents:
+  - src: ${BIN_DIR}/forgebraid
+    dst: /usr/bin/forgebraid
+    file_info:
+      mode: 0755
+  - src: ${BIN_DIR}/fbraid
+    dst: /usr/bin/fbraid
+    file_info:
+      mode: 0755
+  - src: ./packaging/linux/forgebraid.desktop
+    dst: /usr/share/applications/forgebraid.desktop
+  - src: ./packaging/icons/forgebraid.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/forgebraid.svg
+  - src: ./LICENSE
+    dst: /usr/share/licenses/forgebraid/LICENSE
+  - src: ./THIRD_PARTY.md
+    dst: /usr/share/doc/forgebraid/THIRD_PARTY.md
+  - src: ${LICENSES}
+    dst: /usr/share/doc/forgebraid/THIRD_PARTY_LICENSES.html
