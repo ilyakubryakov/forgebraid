@@ -54,6 +54,14 @@ pub enum LaunchError {
     NotADirectory(PathBuf),
     #[error("the terminal command is empty")]
     EmptyTerminal,
+    #[error(
+        "kitty is required to open terminals on macOS and was not found: install kitty.app, or set `terminal` in the settings to another terminal's command"
+    )]
+    KittyMissing,
+    #[error(
+        "Windows Terminal (wt.exe) is required to open terminals and was not found: install Windows Terminal, or set `terminal` in the settings to another terminal's command"
+    )]
+    WindowsTerminalMissing,
     #[error("cannot start {program}: {source}")]
     Spawn {
         program: String,
@@ -160,6 +168,187 @@ fn posix_shell(shell: &Path) -> bool {
 
 pub const TERMINAL_PLACEHOLDERS: &[&str] = &["{dir}", "{title}", "{class}"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Os {
+    Unix,
+    Mac,
+    Windows,
+}
+
+impl Os {
+    pub(crate) const CURRENT: Os = if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Mac
+    } else {
+        Os::Unix
+    };
+}
+
+/// The terminal used when `terminal` is not set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DefaultTerminal {
+    Kitty,
+    /// kitty started through `open`, which hands the arguments after `--args` to kitty;
+    /// `--class` has no effect there.
+    KittyApp(PathBuf),
+    WindowsTerminal,
+}
+
+impl DefaultTerminal {
+    pub(crate) fn locate() -> Result<Self, LaunchError> {
+        match Os::CURRENT {
+            Os::Unix => Ok(Self::Kitty),
+            Os::Mac => kitty_app()
+                .map(Self::KittyApp)
+                .ok_or(LaunchError::KittyMissing),
+            Os::Windows => windows_terminal_installed()
+                .then_some(Self::WindowsTerminal)
+                .ok_or(LaunchError::WindowsTerminalMissing),
+        }
+    }
+
+    fn argv(&self, dir: &Path, title: &str, class: &str) -> Vec<OsString> {
+        let mut argv: Vec<OsString> = match self {
+            Self::Kitty => vec!["kitty".into(), "--class".into(), class.into()],
+            Self::KittyApp(app) => vec![
+                "/usr/bin/open".into(),
+                "-n".into(),
+                "-a".into(),
+                app.into(),
+                "--args".into(),
+            ],
+            Self::WindowsTerminal => {
+                return vec![
+                    "wt.exe".into(),
+                    "-w".into(),
+                    "new".into(),
+                    "new-tab".into(),
+                    "-d".into(),
+                    dir.into(),
+                    "--title".into(),
+                    title.into(),
+                ];
+            }
+        };
+        argv.extend(["-d".into(), dir.into(), "-T".into(), title.into()]);
+        argv
+    }
+}
+
+/// The kitty application bundle: the one the `kitty` command on `PATH` belongs to, or
+/// one in the usual application folders.
+fn kitty_app() -> Option<PathBuf> {
+    crate::detect::which("kitty")
+        .and_then(|program| crate::platform::canonicalize(program).ok())
+        .and_then(|program| {
+            program
+                .ancestors()
+                .find(|folder| {
+                    folder
+                        .extension()
+                        .is_some_and(|extension| extension == "app")
+                })
+                .map(Path::to_owned)
+        })
+        .or_else(|| crate::detect::app_bundle("kitty.app", &crate::detect::application_folders()))
+}
+
+fn windows_terminal_installed() -> bool {
+    crate::detect::alias_in("wt", std::env::var_os("PATH").as_deref()).is_some()
+}
+
+/// What a plan depends on besides its arguments, so the plan for every system can be
+/// built and tested on any of them.
+#[derive(Clone, Copy)]
+pub(crate) struct Host {
+    pub os: Os,
+    pub default_terminal: fn() -> Result<DefaultTerminal, LaunchError>,
+    pub which: fn(&str) -> Option<PathBuf>,
+}
+
+impl Host {
+    pub(crate) fn current() -> Self {
+        Self {
+            os: Os::CURRENT,
+            default_terminal: DefaultTerminal::locate,
+            which: crate::detect::which,
+        }
+    }
+
+    /// The configured terminal template, or the default terminal of this system.
+    pub(crate) fn terminal(
+        &self,
+        terminal: Option<&[String]>,
+        dir: &Path,
+        title: &str,
+        class: &str,
+    ) -> Result<Vec<OsString>, LaunchError> {
+        match terminal {
+            Some(terminal) => terminal_argv(terminal, dir, title, class),
+            None => Ok((self.default_terminal)()?.argv(dir, title, class)),
+        }
+    }
+
+    /// Makes a command line ready for this system. On Windows, bare program names, both
+    /// the program and the command a terminal runs from `command_start`, are resolved
+    /// with `PATHEXT`: agents and editors are often `.cmd` shims, which `CreateProcess`
+    /// does not find by name. Windows Terminal reads `;` in any argument as a command
+    /// separator, so it is escaped there.
+    pub(crate) fn finish(&self, mut argv: Vec<OsString>, command_start: usize) -> Vec<OsString> {
+        if self.os != Os::Windows {
+            return argv;
+        }
+        for index in [0, command_start] {
+            if let Some(resolved) = argv
+                .get(index)
+                .filter(is_bare_program)
+                .and_then(|program| program.to_str())
+                .and_then(self.which)
+            {
+                argv[index] = resolved.into();
+            }
+        }
+        if argv.first().is_some_and(is_windows_terminal) {
+            for argument in &mut argv[1..] {
+                *argument = escape_semicolons(argument);
+            }
+        }
+        argv
+    }
+}
+
+fn is_bare_program(program: &&OsString) -> bool {
+    let bytes = program.as_encoded_bytes();
+    !bytes.is_empty() && !bytes.iter().any(|byte| matches!(byte, b'/' | b'\\' | b':'))
+}
+
+fn is_windows_terminal(program: &OsString) -> bool {
+    let bytes = program.as_encoded_bytes();
+    let name = bytes
+        .rsplit(|byte| matches!(byte, b'/' | b'\\'))
+        .next()
+        .unwrap_or_default();
+    name.eq_ignore_ascii_case(b"wt") || name.eq_ignore_ascii_case(b"wt.exe")
+}
+
+fn escape_semicolons(argument: &OsString) -> OsString {
+    let bytes = argument.as_encoded_bytes();
+    if !bytes.contains(&b';') {
+        return argument.clone();
+    }
+    let mut escaped = Vec::with_capacity(bytes.len() + 4);
+    for &byte in bytes {
+        if byte == b';' {
+            escaped.push(b'\\');
+        }
+        escaped.push(byte);
+    }
+    // SAFETY: the bytes come from an `OsStr` and only ASCII bytes were inserted, next to
+    // an ASCII byte, which keeps the encoding valid.
+    unsafe { OsString::from_encoded_bytes_unchecked(escaped) }
+}
+
 pub(crate) fn terminal_argv(
     terminal: &[String],
     dir: &Path,
@@ -186,7 +375,20 @@ pub(crate) fn terminal_argv(
         .collect()
 }
 
+/// Plans an agent terminal. On Linux and macOS the agent runs in a tmux session, through
+/// the user's shell when one is given. Windows has no tmux: the agent runs directly in a
+/// new terminal window, and the socket and shell options do not apply.
 pub fn plan(
+    agent: Agent,
+    dir: &Path,
+    mode: Mode,
+    options: &LaunchOptions,
+) -> Result<LaunchPlan, LaunchError> {
+    plan_on(&Host::current(), agent, dir, mode, options)
+}
+
+pub(crate) fn plan_on(
+    host: &Host,
     agent: Agent,
     dir: &Path,
     mode: Mode,
@@ -195,7 +397,9 @@ pub fn plan(
     if !dir.is_dir() {
         return Err(LaunchError::NotADirectory(dir.to_owned()));
     }
-    if let Some(shell) = &options.shell
+    let tmux = host.os != Os::Windows;
+    if tmux
+        && let Some(shell) = &options.shell
         && !usable_shell(shell)
     {
         return Err(LaunchError::InvalidShell(shell.clone()));
@@ -209,33 +413,26 @@ pub fn plan(
             .unwrap_or_else(|| dir.display().to_string()),
         agent.name()
     );
-    let mut argv: Vec<OsString> = match &options.terminal {
-        Some(terminal) => terminal_argv(terminal, dir, &title, APP_ID)?,
-        None => vec![
-            "kitty".into(),
-            "--class".into(),
-            APP_ID.into(),
-            "-d".into(),
-            dir.into(),
-            "-T".into(),
-            title.clone().into(),
-        ],
-    };
-    argv.push("tmux".into());
-    if let Some(socket) = &options.tmux_socket {
-        argv.push("-L".into());
-        argv.push(socket.into());
-    }
-    argv.extend([
-        "new-session".into(),
-        "-A".into(),
-        "-s".into(),
-        session_name.clone().into(),
-    ]);
-    if let Some(shell) = options.shell.as_ref().filter(|shell| posix_shell(shell)) {
-        argv.extend([shell.into(), "-ic".into(), "\"$@\"".into(), "fbraid".into()]);
+    let mut argv = host.terminal(options.terminal.as_deref(), dir, &title, APP_ID)?;
+    let command_start = argv.len();
+    if tmux {
+        argv.push("tmux".into());
+        if let Some(socket) = &options.tmux_socket {
+            argv.push("-L".into());
+            argv.push(socket.into());
+        }
+        argv.extend([
+            "new-session".into(),
+            "-A".into(),
+            "-s".into(),
+            session_name.clone().into(),
+        ]);
+        if let Some(shell) = options.shell.as_ref().filter(|shell| posix_shell(shell)) {
+            argv.extend([shell.into(), "-ic".into(), "\"$@\"".into(), "fbraid".into()]);
+        }
     }
     argv.extend(agent_argv.iter().cloned());
+    let argv = host.finish(argv, command_start);
     Ok(LaunchPlan {
         agent,
         mode,
@@ -347,5 +544,220 @@ mod tests {
         assert!(!posix_shell(Path::new("/usr/bin/fish")));
         assert!(!usable_shell(Path::new("zsh")));
         assert!(!usable_shell(Path::new("/nonexistent/zsh")));
+    }
+
+    fn host(os: Os, default_terminal: fn() -> Result<DefaultTerminal, LaunchError>) -> Host {
+        Host {
+            os,
+            default_terminal,
+            which: |program| (program == "codex").then(|| PathBuf::from(r"C:\npm\codex.cmd")),
+        }
+    }
+
+    fn strings(argv: &[OsString]) -> Vec<String> {
+        argv.iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn options(shell: Option<PathBuf>, terminal: Option<Vec<String>>) -> LaunchOptions {
+        LaunchOptions {
+            tmux_socket: Some("agents".into()),
+            shell,
+            terminal,
+        }
+    }
+
+    #[test]
+    fn default_terminal_argv_per_system() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().to_string_lossy().into_owned();
+        let mode = || Mode::Resume("abc-1".into());
+        let session = session_name(Agent::Codex, project.path(), &mode());
+        let title = format!(
+            "{} - Codex",
+            project.path().file_name().unwrap().to_string_lossy()
+        );
+        let tmux = ["tmux", "-L", "agents", "new-session", "-A", "-s", &session];
+        let agent = ["codex", "resume", "abc-1"];
+
+        let linux = plan_on(
+            &host(Os::Unix, || Ok(DefaultTerminal::Kitty)),
+            Agent::Codex,
+            project.path(),
+            mode(),
+            &options(None, None),
+        )
+        .unwrap();
+        let mut expected = vec!["kitty", "--class", APP_ID, "-d", &dir, "-T", &title];
+        expected.extend(tmux);
+        expected.extend(agent);
+        assert_eq!(strings(&linux.argv), expected);
+
+        let macos = plan_on(
+            &host(Os::Mac, || {
+                Ok(DefaultTerminal::KittyApp("/Applications/kitty.app".into()))
+            }),
+            Agent::Codex,
+            project.path(),
+            mode(),
+            &options(None, None),
+        )
+        .unwrap();
+        let mut expected = vec![
+            "/usr/bin/open",
+            "-n",
+            "-a",
+            "/Applications/kitty.app",
+            "--args",
+            "-d",
+            &dir,
+            "-T",
+            &title,
+        ];
+        expected.extend(tmux);
+        expected.extend(agent);
+        assert_eq!(strings(&macos.argv), expected);
+
+        let windows = plan_on(
+            &host(Os::Windows, || Ok(DefaultTerminal::WindowsTerminal)),
+            Agent::Codex,
+            project.path(),
+            mode(),
+            &options(Some("/bin/zsh".into()), None),
+        )
+        .unwrap();
+        let dir_for_wt = dir.replace(';', r"\;");
+        let title_for_wt = title.replace(';', r"\;");
+        assert_eq!(
+            strings(&windows.argv),
+            [
+                "wt.exe",
+                "-w",
+                "new",
+                "new-tab",
+                "-d",
+                &dir_for_wt,
+                "--title",
+                &title_for_wt,
+                r"C:\npm\codex.cmd",
+                "resume",
+                "abc-1"
+            ]
+        );
+        assert_eq!(strings(&windows.agent_argv), agent);
+    }
+
+    #[test]
+    fn a_missing_default_terminal_is_a_clear_error() {
+        let project = tempfile::tempdir().unwrap();
+        for (os, missing) in [
+            (Os::Mac, (|| Err(LaunchError::KittyMissing)) as fn() -> _),
+            (Os::Windows, || Err(LaunchError::WindowsTerminalMissing)),
+        ] {
+            let error = plan_on(
+                &host(os, missing),
+                Agent::ClaudeCode,
+                project.path(),
+                Mode::New,
+                &options(None, None),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("`terminal`"), "{error}");
+        }
+        let custom = plan_on(
+            &host(Os::Mac, || Err(LaunchError::KittyMissing)),
+            Agent::ClaudeCode,
+            project.path(),
+            Mode::New,
+            &options(None, Some(vec!["my-term".into(), "{dir}".into()])),
+        )
+        .unwrap();
+        assert_eq!(custom.argv[0], "my-term");
+    }
+
+    #[test]
+    fn windows_terminal_semicolons_are_escaped() {
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("a;b");
+        std::fs::create_dir(&project).unwrap();
+        let plan = plan_on(
+            &host(Os::Windows, || Ok(DefaultTerminal::WindowsTerminal)),
+            Agent::ClaudeCode,
+            &project,
+            Mode::Continue,
+            &options(None, None),
+        )
+        .unwrap();
+        let argv = strings(&plan.argv);
+        let dir = project.to_string_lossy().replace(';', r"\;");
+        assert_eq!(argv[5], dir);
+        assert!(argv[5].ends_with(r"a\;b"), "{}", argv[5]);
+        assert_eq!(argv[7], r"a\;b - Claude Code");
+        assert!(
+            argv.iter().all(|arg| !arg.replace(r"\;", "").contains(';')),
+            "{argv:?}"
+        );
+        assert_eq!(argv[8..], ["claude", "--continue"]);
+
+        let custom = plan_on(
+            &host(Os::Windows, || Err(LaunchError::WindowsTerminalMissing)),
+            Agent::ClaudeCode,
+            &project,
+            Mode::New,
+            &options(
+                None,
+                Some(vec![r"C:\Tools\WT.EXE".into(), "-d".into(), "{dir}".into()]),
+            ),
+        )
+        .unwrap();
+        assert!(strings(&custom.argv)[2].ends_with(r"a\;b"));
+        let other = plan_on(
+            &host(Os::Windows, || Err(LaunchError::WindowsTerminalMissing)),
+            Agent::ClaudeCode,
+            &project,
+            Mode::New,
+            &options(None, Some(vec!["wezterm".into(), "{dir}".into()])),
+        )
+        .unwrap();
+        assert!(strings(&other.argv)[1].ends_with("a;b"));
+        assert!(!strings(&other.argv).contains(&"tmux".to_owned()));
+    }
+
+    #[test]
+    fn semicolon_escaping_keeps_other_text() {
+        assert_eq!(escape_semicolons(&"a;;b".into()), r"a\;\;b");
+        assert_eq!(escape_semicolons(&"plain".into()), "plain");
+        assert!(is_windows_terminal(&r"C:\x\wt.exe".into()));
+        assert!(is_windows_terminal(&"WT".into()));
+        assert!(!is_windows_terminal(&"wta.exe".into()));
+        assert!(is_bare_program(&&"claude".into()));
+        assert!(!is_bare_program(&&r"C:\npm\claude.cmd".into()));
+        assert!(!is_bare_program(&&"./claude".into()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keeps_kitty_without_looking_for_it() {
+        assert_eq!(DefaultTerminal::locate().unwrap(), DefaultTerminal::Kitty);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_uses_the_kitty_app_or_explains() {
+        match DefaultTerminal::locate() {
+            Ok(DefaultTerminal::KittyApp(app)) => assert!(app.is_dir(), "{}", app.display()),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => assert!(matches!(error, LaunchError::KittyMissing)),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uses_windows_terminal_or_explains() {
+        match DefaultTerminal::locate() {
+            Ok(terminal) => assert_eq!(terminal, DefaultTerminal::WindowsTerminal),
+            Err(error) => assert!(matches!(error, LaunchError::WindowsTerminalMissing)),
+        }
     }
 }

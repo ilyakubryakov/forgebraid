@@ -110,6 +110,34 @@ fn quote(word: &str) -> String {
     }
 }
 
+/// Quotes a word as a PowerShell single-quoted string, which expands nothing; PowerShell
+/// also reads the typographic single quotes as quotes, so they are doubled too.
+pub fn powershell_quote(word: &str) -> String {
+    let mut quoted = String::with_capacity(word.len() + 2);
+    quoted.push('\'');
+    for character in word.chars() {
+        if matches!(
+            character,
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}'
+        ) {
+            quoted.push(character);
+        }
+        quoted.push(character);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// A PowerShell line that changes to `dir` and runs `words` with the call operator.
+pub fn powershell_command<S: AsRef<str>>(dir: &str, words: &[S]) -> String {
+    let mut line = format!("Set-Location -LiteralPath {}; &", powershell_quote(dir));
+    for word in words {
+        line.push(' ');
+        line.push_str(&powershell_quote(word.as_ref()));
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +172,18 @@ mod tests {
         assert_eq!(join(&["tool=editor", "a=b"]), "'tool=editor' a=b");
         assert_eq!(join(&["if", "if"]), "'if' if");
         assert_eq!(join(&["{path}", "~/x", "a{b,c}"]), "{path} '~/x' 'a{b,c}'");
+    }
+
+    #[test]
+    fn powershell_words_are_single_quoted() {
+        assert_eq!(powershell_quote("it's"), "'it''s'");
+        assert_eq!(
+            powershell_quote("a\u{2019}b $x;y"),
+            "'a\u{2019}\u{2019}b $x;y'"
+        );
+        assert_eq!(
+            powershell_command(r"C:\p q", &["code", "-n"]),
+            r"Set-Location -LiteralPath 'C:\p q'; & 'code' '-n'"
+        );
     }
 }

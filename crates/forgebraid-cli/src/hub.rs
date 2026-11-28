@@ -167,6 +167,13 @@ pub fn run(command: HubCommand, config: &Config) -> Result<()> {
             let plan = launch::plan(agent.into(), &project, mode, &options)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else if dry_run && cfg!(windows) {
+                let words: Vec<String> = plan
+                    .argv
+                    .iter()
+                    .map(|arg| forgebraid_core::args::powershell_quote(&arg.to_string_lossy()))
+                    .collect();
+                println!("& {}", words.join(" "));
             } else if dry_run {
                 let words: Vec<String> = plan
                     .argv
@@ -177,11 +184,15 @@ pub fn run(command: HubCommand, config: &Config) -> Result<()> {
             }
             if !dry_run {
                 let pid = launch::spawn(&plan)?;
-                eprintln!(
-                    "started {} in tmux session {} (pid {pid})",
-                    plan.agent.name(),
-                    plan.session_name
-                );
+                if cfg!(windows) {
+                    eprintln!("started {} (pid {pid})", plan.agent.name());
+                } else {
+                    eprintln!(
+                        "started {} in tmux session {} (pid {pid})",
+                        plan.agent.name(),
+                        plan.session_name
+                    );
+                }
             }
         }
     }

@@ -1511,7 +1511,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config.toml");
-        fs::write(&config, "").unwrap();
+        fs::write(&config, "terminal = [\"test-terminal\"]\n").unwrap();
         let project = temp.path().join("project");
         fs::create_dir(&project).unwrap();
         fs::write(project.join(".project.toml"), "").unwrap();
@@ -2727,6 +2727,7 @@ mod tests {
             ),
         )
         .unwrap();
+        fs::write(root.join("config.toml"), "terminal = [\"test-terminal\"]\n").unwrap();
         let (mut app, _) = App::new(test_args(&root), None);
         let snapshot = load_catalogue(app.args.clone(), None).unwrap();
         let report = agent_hub::load(&project, &snapshot.config, Some(&homes)).unwrap();

@@ -67,6 +67,7 @@ pub(super) fn view<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message
         .as_deref()
         .map_or_else(|| "No config path".into(), path_text);
     let edit = draft.editable();
+    let tmux_settings = !cfg!(windows);
     let idle = draft.pending == Pending::Idle && draft.folder_picker.is_none();
     let reference_roots = config.reference_roots.as_ref();
     let project_hint = app.root_override().map(|path| {
@@ -120,14 +121,14 @@ pub(super) fn view<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message
                     TextField::Terminal,
                 )),
                 (draft.terminal_choice != CommandChoice::Custom).then(|| issues(draft, "terminal")),
-                socket_picker(draft),
-                checkbox(config.launch_via_shell())
+                tmux_settings.then(|| socket_picker(draft)),
+                tmux_settings.then(|| checkbox(config.launch_via_shell())
                     .label("Launch agents through an interactive shell")
                     .text_size(BODY)
                     .on_toggle_maybe(edit.then_some(|enabled| Message::Settings(Edit::Toggle(
                         ToggleField::LaunchViaShell,
                         enabled
-                    )))),
+                    ))))),
             ]
             .spacing(8)
             .into()
@@ -404,16 +405,18 @@ fn command_picker(draft: &Settings, kind: CommandKind) -> Element<'_, Message> {
         .filter(|_| kind == CommandKind::Editor)
         .map(|(choice, label)| (choice, label.to_owned(), true))
         .chain(installed.iter().map(|choice| {
-            let label = match (choice.id, choice.installed.is_some()) {
-                ("kitty", true) => "kitty (default)".into(),
-                ("kitty", false) => "kitty (default, not found)".into(),
-                (_, true) => choice.name.to_owned(),
-                (_, false) => format!("{} (not found)", choice.name),
+            let default = kind == CommandKind::Terminal && choice.argv.is_none();
+            let label = match (choice.unsupported, default, choice.installed.is_some()) {
+                (Some(_), _, _) => format!("{} (not supported yet)", choice.name),
+                (None, true, true) => format!("{} (default)", choice.name),
+                (None, true, false) => format!("{} (default, not found)", choice.name),
+                (None, false, true) => choice.name.to_owned(),
+                (None, false, false) => format!("{} (not found)", choice.name),
             };
             (
                 CommandChoice::Known(choice.id),
                 label,
-                choice.installed.is_some() || choice.id == "kitty",
+                choice.unsupported.is_none() && (choice.installed.is_some() || default),
             )
         }))
         .chain([(CommandChoice::Custom, "Custom…".into(), true)])

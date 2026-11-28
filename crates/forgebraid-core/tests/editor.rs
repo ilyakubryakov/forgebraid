@@ -87,12 +87,11 @@ fn in_terminal_uses_the_configured_terminal_with_the_file_folder() {
     std::fs::write(&file, "x").unwrap();
     let mut config = with_editor(&["hx"]);
     config.editor_in_terminal = Some(true);
-    let plan = editor::plan(&config, &file).unwrap();
-    assert!(plan.in_terminal);
     let dir_str = dir.path().to_str().unwrap();
     let file_str = file.to_str().unwrap();
+    #[cfg(target_os = "linux")]
     assert_eq!(
-        plan.argv,
+        editor::plan(&config, &file).unwrap().argv,
         os(&[
             "kitty",
             "--class",

@@ -471,7 +471,11 @@ pub(crate) mod tests {
             ambiguous_with: Vec::new(),
             hidden_non_interactive: 0,
         };
-        let report = build_report(&homes, sessions, procs, &LaunchOptions::default());
+        let options = LaunchOptions {
+            terminal: Some(vec!["test-terminal".into()]),
+            ..LaunchOptions::default()
+        };
+        let report = build_report(&homes, sessions, procs, &options);
         (report, pid_dir)
     }
 

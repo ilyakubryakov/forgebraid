@@ -130,7 +130,7 @@ impl Settings {
             open_choices: None,
             theme_picker: false,
             editor_choice: CommandChoice::Environment,
-            terminal_choice: CommandChoice::Known("kitty"),
+            terminal_choice: CommandChoice::Known(forgebraid_core::detect::DEFAULT_TERMINAL),
             upstreams: Vec::new(),
             upstreams_loading: false,
             upstream_source: None,
@@ -487,21 +487,23 @@ impl Settings {
     }
 
     fn choose_command(&mut self, kind: CommandKind, choice: CommandChoice) {
-        let (argv, in_terminal) =
-            match choice {
-                CommandChoice::Known(id) => {
-                    let Some(known) = self.choices.commands(kind).iter().find(|known| {
-                        known.id == id && (known.installed.is_some() || id == "kitty")
-                    }) else {
-                        return;
-                    };
-                    (known.argv.clone(), known.in_terminal)
-                }
-                CommandChoice::Environment if kind == CommandKind::Editor => (None, true),
-                CommandChoice::BuiltIn if kind == CommandKind::Editor => (None, false),
-                CommandChoice::Custom => (None, false),
-                _ => return,
-            };
+        let (argv, in_terminal) = match choice {
+            CommandChoice::Known(id) => {
+                let Some(known) = self.choices.commands(kind).iter().find(|known| {
+                    known.id == id
+                        && known.unsupported.is_none()
+                        && (known.installed.is_some()
+                            || (kind == CommandKind::Terminal && known.argv.is_none()))
+                }) else {
+                    return;
+                };
+                (known.argv.clone(), known.in_terminal)
+            }
+            CommandChoice::Environment if kind == CommandKind::Editor => (None, true),
+            CommandChoice::BuiltIn if kind == CommandKind::Editor => (None, false),
+            CommandChoice::Custom => (None, false),
+            _ => return,
+        };
         self.open_choices = None;
         match kind {
             CommandKind::Editor => {

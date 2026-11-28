@@ -227,8 +227,8 @@ fn config_check_reports_a_config_it_cannot_read() {
     assert!(text.contains("colour"), "{text}");
 }
 
+#[cfg(not(windows))]
 #[test]
-#[cfg_attr(windows, ignore = "agent terminals and shells on Windows are phase b3")]
 fn edit_dry_run_prints_a_shell_safe_command() {
     let home = Home::new();
     let project = home.home.join("it's a project");
@@ -248,6 +248,25 @@ fn edit_dry_run_prints_a_shell_safe_command() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn edit_dry_run_prints_a_powershell_safe_command() {
+    let home = Home::new();
+    let project = home.home.join("it's a project");
+    std::fs::create_dir_all(&project).unwrap();
+    home.write_default_config("editor = [\"code\", \"--new-window\"]\n");
+    let line = stdout(&home.run(&["edit", project.to_str().unwrap(), "--dry-run"]));
+    let quoted = project.to_str().unwrap().replace('\'', "''");
+    let code = forgebraid_core::detect::which("code")
+        .map(|path| path.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_else(|| "code".into());
+    assert_eq!(
+        line.trim_end(),
+        format!("Set-Location -LiteralPath '{quoted}'; & '{code}' '--new-window' '{quoted}'")
+    );
+}
+
+#[cfg(not(windows))]
 fn shell_words(line: &str) -> Vec<String> {
     let output = Command::new("sh")
         .arg("-c")
@@ -296,6 +315,7 @@ fn edit_falls_back_to_visual_then_editor_in_a_terminal() {
     let home = Home::new();
     let project = home.home.join("proj");
     std::fs::create_dir_all(&project).unwrap();
+    home.write_default_config("terminal = [\"kitty\", \"--class\", \"{class}\"]\n");
     let run = |visual: Option<&str>, editor: Option<&str>| {
         let mut command = home.command(&project, &["edit", "--dry-run", "--json"]);
         if let Some(visual) = visual {

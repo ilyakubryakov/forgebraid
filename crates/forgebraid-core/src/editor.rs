@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::Config;
-use crate::hub::launch::{self, LaunchError};
+use crate::hub::launch::{self, Host, LaunchError};
 use crate::lossy;
 
 pub const PLACEHOLDERS: &[&str] = &["{path}"];
@@ -62,10 +62,13 @@ pub enum EditorError {
 /// terminal editors by convention and so open in a terminal unless
 /// `editor_in_terminal = false`.
 pub fn plan(config: &Config, path: &Path) -> Result<EditorPlan, EditorError> {
-    plan_with_env(config, path, |name| std::env::var(name).ok())
+    plan_with_env(&Host::current(), config, path, |name| {
+        std::env::var(name).ok()
+    })
 }
 
 fn plan_with_env(
+    host: &Host,
     config: &Config,
     path: &Path,
     env: impl Fn(&str) -> Option<String>,
@@ -110,22 +113,12 @@ fn plan_with_env(
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string())
         );
-        let mut argv = match &config.terminal {
-            Some(terminal) => launch::terminal_argv(terminal, &dir, &title, APP_ID)?,
-            None => vec![
-                "kitty".into(),
-                "--class".into(),
-                APP_ID.into(),
-                "-d".into(),
-                dir.clone().into(),
-                "-T".into(),
-                title.into(),
-            ],
-        };
+        let mut argv = host.terminal(config.terminal.as_deref(), &dir, &title, APP_ID)?;
+        let command_start = argv.len();
         argv.extend(editor_argv);
-        argv
+        host.finish(argv, command_start)
     } else {
-        editor_argv
+        host.finish(editor_argv, 0)
     };
     Ok(EditorPlan {
         path,
@@ -191,6 +184,15 @@ pub fn spawn(plan: &EditorPlan) -> Result<u32, EditorError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub::launch::{DefaultTerminal, Os};
+
+    fn linux() -> Host {
+        Host {
+            os: Os::Unix,
+            default_terminal: || Ok(DefaultTerminal::Kitty),
+            which: |_| None,
+        }
+    }
 
     fn config(editor: Option<&[&str]>, in_terminal: Option<bool>) -> Config {
         Config {
@@ -204,13 +206,20 @@ mod tests {
     fn configured_editor_gets_the_path_appended_or_placed() {
         let dir = tempfile::tempdir().unwrap();
         let no_env = |_: &str| None;
-        let plan = plan_with_env(&config(Some(&["code", "-n"]), None), dir.path(), no_env).unwrap();
+        let plan = plan_with_env(
+            &linux(),
+            &config(Some(&["code", "-n"]), None),
+            dir.path(),
+            no_env,
+        )
+        .unwrap();
         assert_eq!(
             plan.argv,
             ["code".into(), "-n".into(), OsString::from(dir.path())]
         );
         assert!(!plan.in_terminal);
         let plan = plan_with_env(
+            &linux(),
             &config(Some(&["zed", "{path}", "--wait"]), None),
             dir.path(),
             no_env,
@@ -219,6 +228,7 @@ mod tests {
         assert_eq!(plan.argv[1], OsString::from(dir.path()));
         assert!(matches!(
             plan_with_env(
+                &linux(),
                 &config(Some(&["e", "--dir={path}"]), None),
                 dir.path(),
                 no_env
@@ -226,16 +236,21 @@ mod tests {
             Err(EditorError::EmbeddedPlaceholder(_))
         ));
         assert!(matches!(
-            plan_with_env(&config(Some(&[""]), None), dir.path(), no_env),
+            plan_with_env(&linux(), &config(Some(&[""]), None), dir.path(), no_env),
             Err(EditorError::Empty)
         ));
         assert!(matches!(
-            plan_with_env(&config(Some(&["{path}"]), None), dir.path(), no_env),
+            plan_with_env(
+                &linux(),
+                &config(Some(&["{path}"]), None),
+                dir.path(),
+                no_env
+            ),
             Err(EditorError::PlaceholderProgram)
         ));
         let from_env = |_: &str| Some("{path} x".to_owned());
         assert!(matches!(
-            plan_with_env(&Config::default(), dir.path(), from_env),
+            plan_with_env(&linux(), &Config::default(), dir.path(), from_env),
             Err(EditorError::PlaceholderProgram)
         ));
     }
@@ -246,7 +261,7 @@ mod tests {
         let file = dir.path().join("AGENTS.md");
         std::fs::write(&file, "x").unwrap();
         let env = |name: &str| (name == "EDITOR").then(|| "nvim -p".to_owned());
-        let plan = plan_with_env(&Config::default(), &file, env).unwrap();
+        let plan = plan_with_env(&linux(), &Config::default(), &file, env).unwrap();
         assert_eq!(plan.origin, Origin::Environment);
         assert!(plan.in_terminal);
         assert_eq!(plan.dir, dir.path());
@@ -257,14 +272,73 @@ mod tests {
             ["nvim".into(), "-p".into(), OsString::from(&file)]
         );
         let mut custom = config(None, Some(false));
-        let plan = plan_with_env(&custom, &file, env).unwrap();
+        let plan = plan_with_env(&linux(), &custom, &file, env).unwrap();
         assert_eq!(plan.argv[0], "nvim");
         custom.editor_in_terminal = Some(true);
         custom.terminal = Some(vec!["foot".into(), "--app-id".into(), "{class}".into()]);
-        let plan = plan_with_env(&custom, &file, env).unwrap();
+        let plan = plan_with_env(&linux(), &custom, &file, env).unwrap();
         assert_eq!(
             plan.argv[..3],
             [OsString::from("foot"), "--app-id".into(), APP_ID.into()]
+        );
+    }
+
+    #[test]
+    fn terminal_editors_use_the_terminal_of_each_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes;1.md");
+        std::fs::write(&file, "x").unwrap();
+        let env = |name: &str| (name == "EDITOR").then(|| "nvim".to_owned());
+        let windows = Host {
+            os: Os::Windows,
+            default_terminal: || Ok(DefaultTerminal::WindowsTerminal),
+            which: |program| {
+                ["nvim", "code"]
+                    .contains(&program)
+                    .then(|| PathBuf::from(format!(r"C:\bin\{program}.cmd")))
+            },
+        };
+        let plan = plan_with_env(&windows, &Config::default(), &file, env).unwrap();
+        let argv: Vec<String> = plan
+            .argv
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv[..4], ["wt.exe", "-w", "new", "new-tab"]);
+        assert_eq!(argv[8], r"C:\bin\nvim.cmd");
+        assert_eq!(argv[9], file.to_string_lossy().replace(';', r"\;"));
+        assert_eq!(argv[7], r"notes\;1.md - editor");
+
+        let direct = plan_with_env(&windows, &config(Some(&["code"]), None), &file, env).unwrap();
+        assert_eq!(
+            direct.argv,
+            [OsString::from(r"C:\bin\code.cmd"), OsString::from(&file)]
+        );
+
+        let macos = Host {
+            os: Os::Mac,
+            default_terminal: || Err(LaunchError::KittyMissing),
+            which: |_| None,
+        };
+        assert!(matches!(
+            plan_with_env(&macos, &Config::default(), &file, env),
+            Err(EditorError::Terminal(LaunchError::KittyMissing))
+        ));
+        let gui = plan_with_env(
+            &macos,
+            &config(Some(&["open", "-a", "Zed"]), None),
+            &file,
+            env,
+        )
+        .unwrap();
+        assert_eq!(
+            gui.argv,
+            [
+                "open".into(),
+                "-a".into(),
+                "Zed".into(),
+                OsString::from(&file)
+            ]
         );
     }
 
@@ -279,7 +353,8 @@ mod tests {
         crate::platform::symlink(dir.path().join("real/inner"), dir.path().join("links/to"))
             .unwrap();
         let through = dir.path().join("links").join("to").join("..");
-        let plan = plan_with_env(&config(Some(&["e"]), None), &through, |_| None).unwrap();
+        let plan =
+            plan_with_env(&linux(), &config(Some(&["e"]), None), &through, |_| None).unwrap();
         assert_eq!(plan.argv[1], OsString::from(&through));
         assert_eq!(
             crate::platform::canonicalize(&plan.dir).unwrap(),
@@ -310,11 +385,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let blank = |_: &str| Some("  ".to_owned());
         assert!(matches!(
-            plan_with_env(&Config::default(), dir.path(), blank),
+            plan_with_env(&linux(), &Config::default(), dir.path(), blank),
             Err(EditorError::NotConfigured)
         ));
         assert!(matches!(
             plan_with_env(
+                &linux(),
                 &config(Some(&["code"]), None),
                 &dir.path().join("gone"),
                 blank

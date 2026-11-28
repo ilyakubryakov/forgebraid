@@ -16,12 +16,15 @@ pub struct Choice {
     pub id: &'static str,
     pub name: &'static str,
     /// The value for the config key (`editor` or `terminal`); `None` means "leave the
-    /// key unset" (kitty is the built-in terminal).
+    /// key unset" (the built-in terminal of this system: kitty, or Windows Terminal on
+    /// Windows).
     pub argv: Option<Vec<String>>,
     /// For editors: whether it runs inside a terminal.
     pub in_terminal: bool,
     #[serde(serialize_with = "lossy::option")]
     pub installed: Option<PathBuf>,
+    /// Why ForgeBraid cannot start it yet, for a known program it does not support.
+    pub unsupported: Option<&'static str>,
 }
 
 struct Known {
@@ -30,125 +33,144 @@ struct Known {
     program: &'static str,
     argv: &'static [&'static str],
     in_terminal: bool,
+    /// The application bundle on macOS, found in the application folders.
+    app: Option<&'static str>,
+    unsupported: Option<&'static str>,
 }
 
-const EDITORS: &[Known] = &[
+const fn known(
+    id: &'static str,
+    name: &'static str,
+    program: &'static str,
+    argv: &'static [&'static str],
+) -> Known {
     Known {
-        id: "code",
-        name: "Visual Studio Code",
-        program: "code",
-        argv: &["code"],
+        id,
+        name,
+        program,
+        argv,
         in_terminal: false,
-    },
-    Known {
-        id: "codium",
-        name: "VSCodium",
-        program: "codium",
-        argv: &["codium"],
-        in_terminal: false,
-    },
-    Known {
-        id: "zed",
-        name: "Zed",
-        program: "zed",
-        argv: &["zed"],
-        in_terminal: false,
-    },
-    Known {
-        id: "subl",
-        name: "Sublime Text",
-        program: "subl",
-        argv: &["subl"],
-        in_terminal: false,
-    },
-    Known {
-        id: "cursor",
-        name: "Cursor",
-        program: "cursor",
-        argv: &["cursor"],
-        in_terminal: false,
-    },
-    Known {
-        id: "idea",
-        name: "IntelliJ IDEA",
-        program: "idea",
-        argv: &["idea"],
-        in_terminal: false,
-    },
-    Known {
-        id: "rustrover",
-        name: "RustRover",
-        program: "rustrover",
-        argv: &["rustrover"],
-        in_terminal: false,
-    },
-    Known {
-        id: "kate",
-        name: "Kate",
-        program: "kate",
-        argv: &["kate"],
-        in_terminal: false,
-    },
-    Known {
-        id: "gnome-text-editor",
-        name: "GNOME Text Editor",
-        program: "gnome-text-editor",
-        argv: &["gnome-text-editor"],
-        in_terminal: false,
-    },
-    Known {
-        id: "gedit",
-        name: "gedit",
-        program: "gedit",
-        argv: &["gedit"],
-        in_terminal: false,
-    },
-    Known {
-        id: "emacs",
-        name: "Emacs",
-        program: "emacs",
-        argv: &["emacs"],
-        in_terminal: false,
-    },
-    Known {
-        id: "nvim",
-        name: "Neovim",
-        program: "nvim",
-        argv: &["nvim"],
-        in_terminal: true,
-    },
-    Known {
-        id: "vim",
-        name: "Vim",
-        program: "vim",
-        argv: &["vim"],
-        in_terminal: true,
-    },
-    Known {
-        id: "hx",
-        name: "Helix",
-        program: "hx",
-        argv: &["hx"],
-        in_terminal: true,
-    },
+        app: None,
+        unsupported: None,
+    }
+}
+
+impl Known {
+    const fn in_terminal(mut self) -> Self {
+        self.in_terminal = true;
+        self
+    }
+
+    const fn app(mut self, bundle: &'static str) -> Self {
+        self.app = Some(bundle);
+        self
+    }
+
+    const fn unsupported(mut self, reason: &'static str) -> Self {
+        self.unsupported = Some(reason);
+        self
+    }
+}
+
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+const LINUX_EDITORS: &[Known] = &[
+    known("code", "Visual Studio Code", "code", &["code"]),
+    known("codium", "VSCodium", "codium", &["codium"]),
+    known("zed", "Zed", "zed", &["zed"]),
+    known("subl", "Sublime Text", "subl", &["subl"]),
+    known("cursor", "Cursor", "cursor", &["cursor"]),
+    known("idea", "IntelliJ IDEA", "idea", &["idea"]),
+    known("rustrover", "RustRover", "rustrover", &["rustrover"]),
+    known("kate", "Kate", "kate", &["kate"]),
+    known(
+        "gnome-text-editor",
+        "GNOME Text Editor",
+        "gnome-text-editor",
+        &["gnome-text-editor"],
+    ),
+    known("gedit", "gedit", "gedit", &["gedit"]),
+    known("emacs", "Emacs", "emacs", &["emacs"]),
+    known("nvim", "Neovim", "nvim", &["nvim"]).in_terminal(),
+    known("vim", "Vim", "vim", &["vim"]).in_terminal(),
+    known("hx", "Helix", "hx", &["hx"]).in_terminal(),
 ];
 
-/// Templates follow the `terminal` rules: placeholders are whole arguments, and the
-/// command to run is appended. Terminals start in the project folder anyway, so the
-/// ones that cannot take `{dir}` as a separate argument rely on that.
-const TERMINALS: &[Known] = &[
-    Known {
-        id: "kitty",
-        name: "kitty",
-        program: "kitty",
-        argv: &[],
-        in_terminal: false,
-    },
-    Known {
-        id: "foot",
-        name: "foot",
-        program: "foot",
-        argv: &[
+/// Applications started from the command line through `open -a`, which opens the path
+/// in them whether or not their own command is on `PATH`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_EDITORS: &[Known] = &[
+    known(
+        "code",
+        "Visual Studio Code",
+        "code",
+        &["open", "-a", "Visual Studio Code"],
+    )
+    .app("Visual Studio Code.app"),
+    known("codium", "VSCodium", "codium", &["open", "-a", "VSCodium"]).app("VSCodium.app"),
+    known("zed", "Zed", "zed", &["open", "-a", "Zed"]).app("Zed.app"),
+    known(
+        "subl",
+        "Sublime Text",
+        "subl",
+        &["open", "-a", "Sublime Text"],
+    )
+    .app("Sublime Text.app"),
+    known("cursor", "Cursor", "cursor", &["open", "-a", "Cursor"]).app("Cursor.app"),
+    known(
+        "idea",
+        "IntelliJ IDEA",
+        "idea",
+        &["open", "-a", "IntelliJ IDEA"],
+    )
+    .app("IntelliJ IDEA.app"),
+    known(
+        "idea-ce",
+        "IntelliJ IDEA CE",
+        "idea",
+        &["open", "-a", "IntelliJ IDEA CE"],
+    )
+    .app("IntelliJ IDEA CE.app"),
+    known(
+        "rustrover",
+        "RustRover",
+        "rustrover",
+        &["open", "-a", "RustRover"],
+    )
+    .app("RustRover.app"),
+    known("bbedit", "BBEdit", "bbedit", &["open", "-a", "BBEdit"]).app("BBEdit.app"),
+    known("emacs", "Emacs", "emacs", &["open", "-a", "Emacs"]).app("Emacs.app"),
+    known("nvim", "Neovim", "nvim", &["nvim"]).in_terminal(),
+    known("vim", "Vim", "vim", &["vim"]).in_terminal(),
+    known("hx", "Helix", "hx", &["hx"]).in_terminal(),
+];
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_EDITORS: &[Known] = &[
+    known("code", "Visual Studio Code", "code", &["code"]),
+    known("codium", "VSCodium", "codium", &["codium"]),
+    known("cursor", "Cursor", "cursor", &["cursor"]),
+    known("zed", "Zed", "zed", &["zed"]),
+    known("subl", "Sublime Text", "subl", &["subl"]),
+    known("notepad++", "Notepad++", "notepad++", &["notepad++"]),
+    known("idea", "IntelliJ IDEA", "idea64", &["idea64"]),
+    known("rustrover", "RustRover", "rustrover64", &["rustrover64"]),
+    known("notepad", "Notepad", "notepad", &["notepad"]),
+    known("nvim", "Neovim", "nvim", &["nvim"]).in_terminal(),
+    known("vim", "Vim", "vim", &["vim"]).in_terminal(),
+    known("hx", "Helix", "hx", &["hx"]).in_terminal(),
+];
+
+// Templates follow the `terminal` rules: placeholders are whole arguments, and the
+// command to run is appended. Terminals start in the project folder anyway, so the
+// ones that cannot take `{dir}` as a separate argument rely on that.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+const LINUX_TERMINALS: &[Known] = &[
+    known("kitty", "kitty", "kitty", &[]),
+    known(
+        "foot",
+        "foot",
+        "foot",
+        &[
             "foot",
             "--app-id",
             "{class}",
@@ -157,13 +179,12 @@ const TERMINALS: &[Known] = &[
             "--working-directory",
             "{dir}",
         ],
-        in_terminal: false,
-    },
-    Known {
-        id: "alacritty",
-        name: "Alacritty",
-        program: "alacritty",
-        argv: &[
+    ),
+    known(
+        "alacritty",
+        "Alacritty",
+        "alacritty",
+        &[
             "alacritty",
             "--class",
             "{class}",
@@ -173,36 +194,32 @@ const TERMINALS: &[Known] = &[
             "{dir}",
             "-e",
         ],
-        in_terminal: false,
-    },
-    Known {
-        id: "wezterm",
-        name: "WezTerm",
-        program: "wezterm",
-        argv: &[
+    ),
+    known(
+        "wezterm",
+        "WezTerm",
+        "wezterm",
+        &[
             "wezterm", "start", "--class", "{class}", "--cwd", "{dir}", "--",
         ],
-        in_terminal: false,
-    },
-    Known {
-        id: "ghostty",
-        name: "Ghostty",
-        program: "ghostty",
-        argv: &["ghostty", "--working-directory=inherit", "-e"],
-        in_terminal: false,
-    },
-    Known {
-        id: "konsole",
-        name: "Konsole",
-        program: "konsole",
-        argv: &["konsole", "--workdir", "{dir}", "-e"],
-        in_terminal: false,
-    },
-    Known {
-        id: "gnome-terminal",
-        name: "GNOME Terminal",
-        program: "gnome-terminal",
-        argv: &[
+    ),
+    known(
+        "ghostty",
+        "Ghostty",
+        "ghostty",
+        &["ghostty", "--working-directory=inherit", "-e"],
+    ),
+    known(
+        "konsole",
+        "Konsole",
+        "konsole",
+        &["konsole", "--workdir", "{dir}", "-e"],
+    ),
+    known(
+        "gnome-terminal",
+        "GNOME Terminal",
+        "gnome-terminal",
+        &[
             "gnome-terminal",
             "--title",
             "{title}",
@@ -210,18 +227,124 @@ const TERMINALS: &[Known] = &[
             "{dir}",
             "--",
         ],
-        in_terminal: false,
-    },
-    Known {
-        id: "xterm",
-        name: "xterm",
-        program: "xterm",
-        argv: &["xterm", "-T", "{title}", "-e"],
-        in_terminal: false,
-    },
+    ),
+    known("xterm", "xterm", "xterm", &["xterm", "-T", "{title}", "-e"]),
 ];
 
-fn choices(known: &[Known], path: Option<&std::ffi::OsStr>, unset_when_empty: bool) -> Vec<Choice> {
+// Terminals started through `open` do not inherit the working folder, so each one must
+// take the project folder as an argument.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_TERMINALS: &[Known] = &[
+    known("kitty", "kitty", "kitty", &[]).app("kitty.app"),
+    known("iterm2", "iTerm2", "iterm2", &[])
+        .app("iTerm.app")
+        .unsupported(
+            "iTerm2 can only be scripted through AppleScript, which ForgeBraid does not use yet",
+        ),
+    known(
+        "wezterm",
+        "WezTerm",
+        "wezterm",
+        &[
+            "open", "-n", "-a", "WezTerm", "--args", "start", "--cwd", "{dir}", "--",
+        ],
+    )
+    .app("WezTerm.app"),
+    known(
+        "alacritty",
+        "Alacritty",
+        "alacritty",
+        &[
+            "open",
+            "-n",
+            "-a",
+            "Alacritty",
+            "--args",
+            "--title",
+            "{title}",
+            "--working-directory",
+            "{dir}",
+            "-e",
+        ],
+    )
+    .app("Alacritty.app"),
+    known("ghostty", "Ghostty", "ghostty", &[])
+        .app("Ghostty.app")
+        .unsupported("Ghostty cannot be given the project folder as a separate argument"),
+];
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_TERMINALS: &[Known] = &[
+    known("windows-terminal", "Windows Terminal", "wt", &[]),
+    known(
+        "wezterm",
+        "WezTerm",
+        "wezterm",
+        &["wezterm", "start", "--cwd", "{dir}", "--"],
+    ),
+    known(
+        "alacritty",
+        "Alacritty",
+        "alacritty",
+        &[
+            "alacritty",
+            "--title",
+            "{title}",
+            "--working-directory",
+            "{dir}",
+            "-e",
+        ],
+    ),
+];
+
+#[cfg(target_os = "macos")]
+const EDITORS: &[Known] = MACOS_EDITORS;
+#[cfg(windows)]
+const EDITORS: &[Known] = WINDOWS_EDITORS;
+#[cfg(not(any(target_os = "macos", windows)))]
+const EDITORS: &[Known] = LINUX_EDITORS;
+
+/// The id of the terminal used when `terminal` is not set.
+#[cfg(windows)]
+pub const DEFAULT_TERMINAL: &str = "windows-terminal";
+#[cfg(not(windows))]
+pub const DEFAULT_TERMINAL: &str = "kitty";
+
+#[cfg(target_os = "macos")]
+const TERMINALS: &[Known] = MACOS_TERMINALS;
+#[cfg(windows)]
+const TERMINALS: &[Known] = WINDOWS_TERMINALS;
+#[cfg(not(any(target_os = "macos", windows)))]
+const TERMINALS: &[Known] = LINUX_TERMINALS;
+
+/// Where macOS applications are usually installed, including the folders nix-darwin
+/// and Home Manager link theirs into.
+pub(crate) fn application_folders() -> Vec<PathBuf> {
+    let mut folders = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/Applications/Utilities"),
+        PathBuf::from("/Applications/Nix Apps"),
+    ];
+    if let Some(home) = crate::config::home_dir() {
+        folders.push(home.join("Applications"));
+        folders.push(home.join("Applications/Home Manager Apps"));
+    }
+    folders
+}
+
+pub(crate) fn app_bundle(bundle: &str, folders: &[PathBuf]) -> Option<PathBuf> {
+    folders
+        .iter()
+        .map(|folder| folder.join(bundle))
+        .find(|candidate| candidate.is_dir())
+}
+
+fn choices(
+    known: &[Known],
+    path: Option<&std::ffi::OsStr>,
+    app_folders: &[PathBuf],
+    unset_when_empty: bool,
+) -> Vec<Choice> {
     let mut choices: Vec<Choice> = known
         .iter()
         .map(|known| Choice {
@@ -230,26 +353,50 @@ fn choices(known: &[Known], path: Option<&std::ffi::OsStr>, unset_when_empty: bo
             argv: (!(unset_when_empty && known.argv.is_empty()))
                 .then(|| known.argv.iter().map(|word| word.to_string()).collect()),
             in_terminal: known.in_terminal,
-            installed: which_in(known.program, path),
+            installed: which_in(known.program, path)
+                .or_else(|| alias_in(known.program, path))
+                .or_else(|| known.app.and_then(|bundle| app_bundle(bundle, app_folders))),
+            unsupported: known.unsupported,
         })
         .collect();
     choices.sort_by_key(|choice| choice.installed.is_none());
     choices
 }
 
-/// Known editors, installed ones first.
-pub fn editors() -> Vec<Choice> {
-    choices(EDITORS, std::env::var_os("PATH").as_deref(), false)
+fn app_folders() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        application_folders()
+    } else {
+        Vec::new()
+    }
 }
 
-/// Known terminals, installed ones first; kitty, the default, has `argv: None`.
+/// Known editors, installed ones first.
+pub fn editors() -> Vec<Choice> {
+    choices(
+        EDITORS,
+        std::env::var_os("PATH").as_deref(),
+        &app_folders(),
+        false,
+    )
+}
+
+/// Known terminals, installed ones first; the default one has `argv: None`.
 pub fn terminals() -> Vec<Choice> {
-    choices(TERMINALS, std::env::var_os("PATH").as_deref(), true)
+    choices(
+        TERMINALS,
+        std::env::var_os("PATH").as_deref(),
+        &app_folders(),
+        true,
+    )
 }
 
 /// The known choice whose argv the config holds, if any.
 pub fn matching<'a>(choices: &'a [Choice], argv: Option<&Vec<String>>) -> Option<&'a Choice> {
-    choices.iter().find(|choice| choice.argv.as_ref() == argv)
+    choices
+        .iter()
+        .filter(|choice| choice.unsupported.is_none())
+        .find(|choice| choice.argv.as_ref() == argv)
 }
 
 pub fn which(program: &str) -> Option<PathBuf> {
@@ -258,6 +405,18 @@ pub fn which(program: &str) -> Option<PathBuf> {
 
 fn which_in(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     crate::platform::which_in(program, path)
+}
+
+/// On Windows, `program.exe` as an app execution alias (Windows Terminal, apps from the
+/// Store): a reparse point that cannot be opened as a file, so only its presence counts.
+pub(crate) fn alias_in(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(format!("{program}.exe")))
+        .find(|candidate| std::fs::symlink_metadata(candidate).is_ok())
 }
 
 /// Sockets in tmux's socket folder (`$TMUX_TMPDIR` or `/tmp`, then `tmux-<uid>`).
@@ -356,7 +515,7 @@ mod tests {
             std::fs::set_permissions(&hx, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(dir.path().join("zed"), "not executable").unwrap();
-        let editors = choices(EDITORS, Some(dir.path().as_os_str()), false);
+        let editors = choices(LINUX_EDITORS, Some(dir.path().as_os_str()), &[], false);
         assert_eq!(editors[0].id, "hx");
         assert_eq!(editors[0].installed.as_deref(), Some(hx.as_path()));
         assert!(editors[0].in_terminal);
@@ -366,7 +525,7 @@ mod tests {
                 .skip(1)
                 .all(|choice| choice.installed.is_none())
         );
-        let terminals = choices(TERMINALS, Some(dir.path().as_os_str()), true);
+        let terminals = choices(LINUX_TERMINALS, Some(dir.path().as_os_str()), &[], true);
         let kitty = terminals
             .iter()
             .find(|choice| choice.id == "kitty")
@@ -377,7 +536,10 @@ mod tests {
 
     #[test]
     fn terminal_templates_pass_the_config_check() {
-        for terminal in TERMINALS {
+        for terminal in [LINUX_TERMINALS, MACOS_TERMINALS, WINDOWS_TERMINALS]
+            .into_iter()
+            .flatten()
+        {
             let config = Config {
                 terminal: (!terminal.argv.is_empty())
                     .then(|| terminal.argv.iter().map(|word| word.to_string()).collect()),
@@ -390,6 +552,82 @@ mod tests {
                 .collect();
             assert!(problems.is_empty(), "{}: {problems:?}", terminal.id);
         }
+    }
+
+    #[test]
+    fn the_default_terminal_is_known_here() {
+        let default = TERMINALS
+            .iter()
+            .find(|known| known.id == DEFAULT_TERMINAL)
+            .unwrap();
+        assert!(default.argv.is_empty());
+    }
+
+    #[test]
+    fn every_system_has_one_default_terminal_and_unique_ids() {
+        for (terminals, default) in [
+            (LINUX_TERMINALS, "kitty"),
+            (MACOS_TERMINALS, "kitty"),
+            (WINDOWS_TERMINALS, "windows-terminal"),
+        ] {
+            let choices = choices(terminals, None, &[], true);
+            assert_eq!(matching(&choices, None).unwrap().id, default);
+            let defaults: Vec<_> = terminals
+                .iter()
+                .filter(|known| known.argv.is_empty() && known.unsupported.is_none())
+                .collect();
+            assert_eq!(defaults.len(), 1);
+        }
+        for list in [
+            LINUX_EDITORS,
+            MACOS_EDITORS,
+            WINDOWS_EDITORS,
+            LINUX_TERMINALS,
+            MACOS_TERMINALS,
+            WINDOWS_TERMINALS,
+        ] {
+            let mut ids: Vec<_> = list.iter().map(|known| known.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), list.len());
+        }
+    }
+
+    #[test]
+    fn macos_finds_application_bundles_and_marks_unsupported_terminals() {
+        let apps = tempfile::tempdir().unwrap();
+        std::fs::create_dir(apps.path().join("iTerm.app")).unwrap();
+        std::fs::create_dir(apps.path().join("WezTerm.app")).unwrap();
+        std::fs::create_dir(apps.path().join("Zed.app")).unwrap();
+        let folders = [apps.path().to_owned()];
+        let terminals = choices(MACOS_TERMINALS, None, &folders, true);
+        let iterm = terminals
+            .iter()
+            .find(|choice| choice.id == "iterm2")
+            .unwrap();
+        assert_eq!(iterm.installed, Some(apps.path().join("iTerm.app")));
+        assert!(iterm.unsupported.is_some());
+        let wezterm = terminals
+            .iter()
+            .find(|choice| choice.id == "wezterm")
+            .unwrap();
+        assert_eq!(
+            wezterm.argv.as_ref().unwrap()[..4],
+            ["open", "-n", "-a", "WezTerm"]
+        );
+        assert!(wezterm.installed.is_some());
+        assert_eq!(matching(&terminals, None).unwrap().id, "kitty");
+        let editors = choices(MACOS_EDITORS, None, &folders, false);
+        assert_eq!(editors[0].id, "zed");
+        assert_eq!(
+            editors[0].argv.as_deref(),
+            Some(&["open".to_owned(), "-a".into(), "Zed".into()][..])
+        );
+        assert_eq!(
+            app_bundle("Zed.app", &folders),
+            Some(apps.path().join("Zed.app"))
+        );
+        assert_eq!(app_bundle("kitty.app", &folders), None);
     }
 
     // Unix domain sockets and tmux exist only on Unix.

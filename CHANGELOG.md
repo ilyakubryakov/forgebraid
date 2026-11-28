@@ -24,6 +24,14 @@
   follow a project through a safe move.
 - Moves: the journal lock covers the live checks, and a busy lock is retried briefly
   (a child process could hold it until it started).
+- Terminals per system: macOS starts kitty.app through `open -n -a` (a clear error names
+  kitty and the `terminal` key when it is missing); Windows opens a new Windows Terminal
+  window running the agent directly, with `;` escaped for `wt.exe` and `.cmd` agents and
+  editors resolved through `PATHEXT`. Editor and terminal choices per system, with iTerm2
+  and Ghostty on macOS marked as not supported yet. `fbraid edit --dry-run` prints a
+  PowerShell line on Windows.
+- macOS: the desktop app reads `PATH` from the login shell at start, so git and the agents
+  are found when it is opened from the Finder.
 
 ## 1.0.0-rc.2
 
