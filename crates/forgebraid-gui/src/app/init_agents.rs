@@ -222,10 +222,7 @@ impl InitDialog {
 
 fn preview(request: &InitAgents, snapshot: &Snapshot) -> Result<InitPreview, String> {
     let work = in_work_checkout(&request.dir, snapshot);
-    let actual = request
-        .dir
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
+    let actual = forgebraid_core::canonicalize(&request.dir).map_err(|error| error.to_string())?;
     if actual != request.dir {
         return Err("The project path has changed. Refresh the catalogue and try again.".into());
     }

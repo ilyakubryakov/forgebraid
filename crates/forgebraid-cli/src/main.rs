@@ -402,7 +402,7 @@ fn main() -> Result<()> {
             inside,
             json,
         } => {
-            let target = std::fs::canonicalize(&project)
+            let target = forgebraid_core::canonicalize(&project)
                 .with_context(|| format!("cannot resolve {}", project.display()))?;
             let projects_root = root
                 .or_else(|| config.resolved_projects_root())
@@ -473,7 +473,7 @@ fn main() -> Result<()> {
                 .context("cannot find a state folder")?
                 .join("reviews");
             if history {
-                let project = std::fs::canonicalize(&project)?;
+                let project = forgebraid_core::canonicalize(&project)?;
                 for record in review::history(&store, &project) {
                     println!(
                         "{}  cycle {} ({})  {:?}  {}  {}",
@@ -628,7 +628,8 @@ fn tag_command(action: TagAction) -> Result<()> {
         .transpose()
     };
     let project = |dir: &std::path::Path| {
-        std::fs::canonicalize(dir).with_context(|| format!("cannot resolve {}", dir.display()))
+        forgebraid_core::canonicalize(dir)
+            .with_context(|| format!("cannot resolve {}", dir.display()))
     };
     match action {
         TagAction::List { project: dir, json } => {

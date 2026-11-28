@@ -226,7 +226,7 @@ fn trust_comes_from_config() {
     write(
         &homes.codex.join("config.toml"),
         &format!(
-            "model = \"x\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+            "model = \"x\"\n[projects.'{}']\ntrust_level = \"trusted\"\n[projects.'{}']\ntrust_level = \"untrusted\"\n",
             trusted.display(),
             untrusted.display()
         ),

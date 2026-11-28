@@ -1,3 +1,5 @@
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -12,7 +14,7 @@ struct Home {
 impl Home {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = forgebraid_core::canonicalize(dir.path()).unwrap();
         let home = root.join("home dir");
         let xdg_config = root.join("xdg config");
         std::fs::create_dir_all(&home).unwrap();
@@ -40,6 +42,8 @@ impl Home {
             .args(args)
             .current_dir(cwd)
             .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", self.home.join("AppData").join("Roaming"))
             .env("XDG_CONFIG_HOME", &self.xdg_config)
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .env("XDG_DATA_HOME", self.home.join(".local/share"))
@@ -120,23 +124,22 @@ fn config_path_follows_the_flag_then_xdg_then_home() {
     let home = Home::new();
     let explicit = home.home.join("elsewhere/my config.toml");
     let path = stdout(&home.run(&["--config", explicit.to_str().unwrap(), "config", "path"]));
-    assert_eq!(path.trim_end(), explicit.to_str().unwrap());
+    assert_eq!(Path::new(path.trim_end()), explicit);
 
     let path = stdout(&home.run(&["config", "path"]));
-    assert_eq!(path.trim_end(), home.default_config().to_str().unwrap());
+    assert_eq!(Path::new(path.trim_end()), home.default_config());
 
     let output = home
         .command(&home.home, &["config", "path"])
         .env("XDG_CONFIG_HOME", "")
         .output()
         .unwrap();
-    assert_eq!(
-        stdout(&output).trim_end(),
-        home.home
-            .join(".config/forgebraid/config.toml")
-            .to_str()
-            .unwrap()
-    );
+    let fallback = if cfg!(windows) {
+        home.home.join("AppData/Roaming/forgebraid/config.toml")
+    } else {
+        home.home.join(".config/forgebraid/config.toml")
+    };
+    assert_eq!(Path::new(stdout(&output).trim_end()), fallback);
 }
 
 #[test]
@@ -144,7 +147,7 @@ fn config_path_works_even_when_the_config_is_broken() {
     let home = Home::new();
     home.write_default_config("colour = \"blue\"\n");
     let path = stdout(&home.run(&["config", "path"]));
-    assert_eq!(path.trim_end(), home.default_config().to_str().unwrap());
+    assert_eq!(Path::new(path.trim_end()), home.default_config());
 }
 
 #[test]
@@ -225,6 +228,7 @@ fn config_check_reports_a_config_it_cannot_read() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "agent terminals and shells on Windows are phase b3")]
 fn edit_dry_run_prints_a_shell_safe_command() {
     let home = Home::new();
     let project = home.home.join("it's a project");
@@ -268,7 +272,7 @@ fn edit_json_with_a_relative_file_resolves_against_the_working_directory() {
         .output()
         .unwrap();
     let plan = json(&output);
-    let file = project.join("docs/notes.md");
+    let file = project.join("docs").join("notes.md");
     assert_eq!(plan["path"], file.to_str().unwrap());
     assert_eq!(plan["dir"], project.join("docs").to_str().unwrap());
     assert_eq!(plan["origin"], "config");
@@ -410,7 +414,7 @@ fn list_tree_shows_groups_folders_and_nested_projects() {
     assert_eq!(api["children"][0]["kind"]["type"], "folder");
     assert_eq!(
         api["children"][0]["children"][0]["relative"],
-        "work/api/plugins/extra"
+        support::native("work/api/plugins/extra")
     );
 
     let catalogue = &value;

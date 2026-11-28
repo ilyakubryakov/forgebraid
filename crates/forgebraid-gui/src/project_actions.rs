@@ -532,7 +532,7 @@ pub fn find_references(
         config
             .resolved_reference_roots()
             .into_iter()
-            .map(|path| std::fs::canonicalize(&path).unwrap_or(path)),
+            .map(|path| forgebraid_core::canonicalize(&path).unwrap_or(path)),
     );
     references::find(&Search {
         aliases: references::aliases_of(&target, &written),
@@ -577,7 +577,7 @@ pub fn open(path: &Path, action: OpenAction, config: &Config) -> Result<(), Open
     if !path.exists() {
         return Err(display_error(format!("{} no longer exists.", path.display())).into());
     }
-    let mut command = Command::new(if cfg!(target_os = "macos") {
+    let mut command = forgebraid_core::command(if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(windows) {
         "explorer.exe"
@@ -589,11 +589,7 @@ pub fn open(path: &Path, action: OpenAction, config: &Config) -> Result<(), Open
 }
 
 pub fn spawn_detached(mut command: Command) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    forgebraid_core::detach(&mut command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -947,7 +943,7 @@ mod tests {
     #[test]
     fn reference_search_includes_the_projects_root_and_configured_roots() {
         let dir = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = forgebraid_core::canonicalize(dir.path()).unwrap();
         let projects = root.join("projects");
         let external = root.join("external");
         let target = projects.join("group").join("project");
@@ -981,7 +977,9 @@ mod tests {
     #[test]
     fn references_match_a_written_root_alias_and_walk_the_canonical_root() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().join("projects");
+        let root = forgebraid_core::canonicalize(dir.path())
+            .unwrap()
+            .join("projects");
         let alias = dir.path().join("projects-link");
         let target = root.join("team/project");
         fs::create_dir_all(&target).unwrap();

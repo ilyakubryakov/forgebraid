@@ -11,7 +11,7 @@ struct Sandbox {
 impl Sandbox {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = forgebraid_core::canonicalize(dir.path()).unwrap();
         for sub in ["home", "proc", "xdg", "project"] {
             std::fs::create_dir_all(root.join(sub)).unwrap();
         }
@@ -35,6 +35,7 @@ impl Sandbox {
             .arg(&config)
             .args(args)
             .env("HOME", self.root.join("home"))
+            .env("USERPROFILE", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("xdg"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")

@@ -92,7 +92,7 @@ fn finds_projects_groups_agents_and_git_state() {
     let names: Vec<_> = catalogue
         .projects
         .iter()
-        .map(|project| project.relative.to_string_lossy().into_owned())
+        .map(|project| project.relative.to_string_lossy().replace('\\', "/"))
         .collect();
     assert_eq!(
         names,
@@ -262,7 +262,7 @@ fn group_folder_with_agent_files_stays_a_group() {
     let names: Vec<_> = catalogue
         .projects
         .iter()
-        .map(|project| project.relative.to_string_lossy().into_owned())
+        .map(|project| project.relative.to_string_lossy().replace('\\', "/"))
         .collect();
     assert_eq!(names, ["solo", "team/service"]);
     assert_eq!(

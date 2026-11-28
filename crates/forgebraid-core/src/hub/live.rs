@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Serialize;
 
@@ -112,7 +111,7 @@ impl ProcTable {
     }
 
     pub fn lock_holder(&self, lock_file: &Path, agent: Agent) -> Option<u32> {
-        let (dev, inode) = crate::platform::identity_of(&std::fs::metadata(lock_file).ok()?);
+        let (dev, inode) = crate::platform::identity_following(lock_file)?;
         let (major, minor) = split_dev(dev);
         self.locks
             .iter()
@@ -243,7 +242,7 @@ pub fn parse_panes(text: &str) -> Vec<Pane> {
 }
 
 pub fn tmux_panes(socket: Option<&str>) -> Vec<Pane> {
-    let mut command = Command::new("tmux");
+    let mut command = crate::platform::command("tmux");
     if let Some(socket) = socket {
         command.arg("-L").arg(socket);
     }

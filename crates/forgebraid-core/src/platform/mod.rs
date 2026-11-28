@@ -18,16 +18,21 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod fallback;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub use fallback::*;
 
 /// How fully a check could run on this system. Anything but `Full` means the check did
 /// not run completely, so an empty result must not be read as "nothing found".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // On Linux every check runs fully; the other variants come from the other backends.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 pub enum Support {
     Full,
     Partial(&'static str),
@@ -35,7 +40,7 @@ pub enum Support {
 }
 
 /// What identifies a file on its filesystem, as stored in plan files: on Unix the
-/// device and inode numbers.
+/// device and inode numbers, on Windows the volume serial number and the file index.
 pub type FileIdentity = (u64, u64);
 
 /// A process whose working folder or an open file is inside a given folder.
@@ -54,6 +59,9 @@ pub enum OpenedFile {
     /// A pseudo filesystem or a descriptor whose path cannot be read back.
     Refused,
     /// This system cannot tell what the descriptor refers to.
-    #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "macos", windows),
+        allow(dead_code)
+    )]
     Unknown,
 }

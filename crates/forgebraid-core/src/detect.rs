@@ -346,10 +346,15 @@ mod tests {
     #[test]
     fn finds_installed_programs_first() {
         let dir = tempfile::tempdir().unwrap();
-        let hx = dir.path().join("hx");
+        let hx = dir
+            .path()
+            .join(format!("hx{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&hx, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hx, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hx, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(dir.path().join("zed"), "not executable").unwrap();
         let editors = choices(EDITORS, Some(dir.path().as_os_str()), false);
         assert_eq!(editors[0].id, "hx");
@@ -387,6 +392,8 @@ mod tests {
         }
     }
 
+    // Unix domain sockets and tmux exist only on Unix.
+    #[cfg(unix)]
     #[test]
     fn lists_only_sockets() {
         use std::os::unix::net::UnixListener;

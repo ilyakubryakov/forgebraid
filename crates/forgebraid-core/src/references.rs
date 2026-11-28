@@ -125,7 +125,7 @@ pub fn aliases_of(target: &Path, written: &[PathBuf]) -> Vec<PathBuf> {
     let mut aliases = Vec::new();
     for prefix in written {
         let prefix = absolute(prefix);
-        let Ok(canonical) = std::fs::canonicalize(&prefix) else {
+        let Ok(canonical) = crate::platform::canonicalize(&prefix) else {
             continue;
         };
         if canonical != prefix
@@ -154,7 +154,7 @@ pub fn find(search: &Search) -> Report {
     let mut collected = Collected::default();
     for root in &search.roots {
         let root = absolute(root);
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let root = crate::platform::canonicalize(&root).unwrap_or(root);
         collect(&root, &mut collected, true);
     }
     collected.files.sort();
@@ -249,7 +249,7 @@ pub fn find_outgoing(project: &Path) -> Report {
             continue;
         }
         let base = link.parent().unwrap_or(Path::new("/"));
-        let resolved = std::fs::canonicalize(base.join(&destination))
+        let resolved = crate::platform::canonicalize(base.join(&destination))
             .unwrap_or_else(|_| normalize(&base.join(&destination)));
         if resolved.starts_with(&project) {
             continue;
@@ -344,7 +344,7 @@ fn collect(path: &Path, collected: &mut Collected, is_root: bool) {
     };
     if metadata.is_file() {
         let file = if link.file_type().is_symlink() {
-            let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            let target = crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_owned());
             if is_history(path) {
                 collected.history_links.insert(target.clone());
             }
@@ -370,7 +370,7 @@ fn collect(path: &Path, collected: &mut Collected, is_root: bool) {
     if link.file_type().is_symlink() && !is_root {
         return;
     }
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let canonical = crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if !collected.visited.insert(canonical) {
         return;
     }
@@ -419,7 +419,7 @@ impl Matcher {
         let home_rest = match search.home.as_deref().map(absolute) {
             Some(home) => {
                 let mut homes = vec![home.clone()];
-                if let Ok(canonical) = std::fs::canonicalize(&home)
+                if let Ok(canonical) = crate::platform::canonicalize(&home)
                     && canonical != home
                 {
                     homes.push(canonical);
@@ -439,7 +439,8 @@ impl Matcher {
         };
         Self {
             target: target.to_owned(),
-            real_target: std::fs::canonicalize(target).unwrap_or_else(|_| target.to_owned()),
+            real_target: crate::platform::canonicalize(target)
+                .unwrap_or_else(|_| target.to_owned()),
             aliases,
             absolutes,
             home_rest,
@@ -546,7 +547,7 @@ impl Matcher {
         }
         for (literal, written) in &self.absolutes {
             for (start, _) in line.match_indices(literal.as_str()) {
-                let run_start = runs.start(start);
+                let run_start = runs.start(start).min(start);
                 let prefix = &line[run_start..start];
                 let allowed = prefix.is_empty()
                     || (prefix.chars().all(|character| character == '/')
@@ -828,8 +829,8 @@ fn lexical_matches_filesystem(base: &Path, candidate: &str, lexical: &Path) -> b
         return true;
     }
     match (
-        std::fs::canonicalize(base.join(candidate)),
-        std::fs::canonicalize(lexical),
+        crate::platform::canonicalize(base.join(candidate)),
+        crate::platform::canonicalize(lexical),
     ) {
         (Ok(real), Ok(expected)) => real == expected,
         _ => true,
@@ -970,6 +971,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
     fn finds_each_form_once() {
         let found = scan(
             "/home/user/Projects/personal/other/notes.md",
@@ -1034,6 +1036,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows path forms in references are phase b4")]
     fn trailing_punctuation_is_not_part_of_the_path() {
         let found = scan(
             "/x/notes.md",

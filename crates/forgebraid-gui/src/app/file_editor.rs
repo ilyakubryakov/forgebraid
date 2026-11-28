@@ -23,7 +23,7 @@ pub enum FileMessage {
     Saved(
         u64,
         Result<Arc<TextFile>, FileError>,
-        Option<Result<Config, String>>,
+        Option<Result<Box<Config>, String>>,
     ),
     CopySaved(u64, Result<PathBuf, FileError>),
     Compared(u64, Result<Arc<TextFile>, FileError>),
@@ -448,7 +448,7 @@ impl App {
                         editor.conflict_detail = None;
                         if let Some(config) = config {
                             match config {
-                                Ok(config) => return self.apply_config(config),
+                                Ok(config) => return self.apply_config(*config),
                                 Err(error) => {
                                     editor.error = Some(format!(
                                         "Config saved, but ForgeBraid could not load it: {error}"
@@ -535,7 +535,7 @@ impl App {
                         .map_err(FileError::from)
                 })();
                 let config = (is_config && result.is_ok())
-                    .then(|| load_config(&args).map_err(display_error));
+                    .then(|| load_config(&args).map(Box::new).map_err(display_error));
                 (result, config)
             }),
             move |result| {

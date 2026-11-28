@@ -20,6 +20,7 @@ fn isolated(command: &mut Command, home: &Path) {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", "/nonexistent");
 }
 
@@ -103,10 +104,8 @@ impl Fixture {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        self.git(
-            repo,
-            &["config", "core.sshCommand", script.to_str().unwrap()],
-        );
+        let command = script.to_str().unwrap().replace('\\', "/");
+        self.git(repo, &["config", "core.sshCommand", &command]);
     }
 
     fn fbraid(&self, repo: &Path, args: &[&str]) -> Output {

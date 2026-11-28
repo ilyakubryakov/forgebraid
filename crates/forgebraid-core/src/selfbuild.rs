@@ -174,8 +174,13 @@ pub fn pending_marker(install_root: &Path) -> PathBuf {
     install_root.join(PENDING_NAME)
 }
 
+/// The file name of a binary on this system (`fbraid.exe` on Windows).
+pub fn binary_file(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
 pub fn current_binary(install_root: &Path, name: &str) -> PathBuf {
-    current_link(install_root).join(name)
+    current_link(install_root).join(binary_file(name))
 }
 
 pub fn restart_command(install_root: &Path, name: &str, args: &[OsString]) -> Vec<OsString> {
@@ -247,7 +252,8 @@ pub fn recover(install_root: &Path, grace: Duration) -> Option<PathBuf> {
 }
 
 fn same_dir(left: &Path, right: &Path) -> bool {
-    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let canonical =
+        |path: &Path| crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     canonical(left) == canonical(right)
 }
 
@@ -258,6 +264,9 @@ impl Builder {
         }
         if !is_source(&self.source) {
             return Err(BuildError::NotSource(self.source.clone()));
+        }
+        if cfg!(windows) {
+            return Err(io(&self.install_root)(swap_unsupported()));
         }
         let dirty_source = crate::git::status(&self.source)
             .map(|status| !status.changes.is_clean())
@@ -275,9 +284,9 @@ impl Builder {
         std::fs::create_dir_all(&staging).map_err(io(&staging))?;
         let release = self.target_dir.join("release");
         for binary in BINARIES {
-            let built = release.join(binary);
+            let built = release.join(binary_file(binary));
             if built.is_file() {
-                let installed = staging.join(binary);
+                let installed = staging.join(binary_file(binary));
                 std::fs::copy(&built, &installed).map_err(io(&installed))?;
             }
         }
@@ -305,7 +314,7 @@ impl Builder {
 
     fn cargo_step(&self, step: &str, args: &[&str]) -> Result<String, BuildError> {
         let make = || {
-            let mut command = Command::new(&self.cargo);
+            let mut command = crate::platform::command(&self.cargo);
             command
                 .current_dir(&self.source)
                 .args(args)
@@ -337,17 +346,17 @@ impl Builder {
 }
 
 pub fn health_check(dir: &Path) -> Result<(), BuildError> {
-    let cli = dir.join("fbraid");
+    let cli = dir.join(binary_file("fbraid"));
     if !cli.is_file() {
         return Err(BuildError::Unhealthy("fbraid is missing".into()));
     }
     for binary in BINARIES {
-        let path = dir.join(binary);
+        let path = dir.join(binary_file(binary));
         if !path.is_file() {
             continue;
         }
         let make = || {
-            let mut command = Command::new(&path);
+            let mut command = crate::platform::command(&path);
             command.arg("--version");
             command
         };
@@ -553,7 +562,7 @@ fn run_retrying(
 
 fn version(program: &Path) -> Option<String> {
     let make = || {
-        let mut command = Command::new(program);
+        let mut command = crate::platform::command(program);
         command.arg("--version");
         command
     };
@@ -564,7 +573,17 @@ fn version(program: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+fn swap_unsupported() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "switching between installed builds is not available on Windows yet",
+    )
+}
+
 fn swap_link(link: &Path, target: &Path) -> Result<(), BuildError> {
+    if cfg!(windows) {
+        return Err(io(link)(swap_unsupported()));
+    }
     let parent = link.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(io(parent))?;
     let temporary = parent.join(format!(

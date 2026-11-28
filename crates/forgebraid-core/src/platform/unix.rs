@@ -15,10 +15,6 @@ pub fn os_str_bytes(text: &OsStr) -> &[u8] {
     text.as_bytes()
 }
 
-pub fn os_str_from_bytes(bytes: &[u8]) -> &OsStr {
-    OsStr::from_bytes(bytes)
-}
-
 pub fn os_string_from_vec(bytes: Vec<u8>) -> OsString {
     OsString::from_vec(bytes)
 }
@@ -29,6 +25,29 @@ pub fn path_from_bytes(bytes: &[u8]) -> PathBuf {
 
 pub fn identity_of(metadata: &Metadata) -> FileIdentity {
     (metadata.dev(), metadata.ino())
+}
+
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+/// A command for a child process; on Windows the same call keeps console windows hidden.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    Command::new(program)
+}
+
+/// Starts the command in its own process group, so it outlives this process's
+/// terminal session and a signal to this group does not reach it.
+pub fn detach(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+/// The identity of what `path` refers to, symlinks followed.
+pub fn identity_following(path: &Path) -> Option<FileIdentity> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| identity_of(&metadata))
 }
 
 /// The identity of `path` itself; a symlink is not followed.
@@ -53,8 +72,8 @@ pub fn same_filesystem(from: &Path, to: &Path) -> bool {
     }
 }
 
-pub fn hard_links(metadata: &Metadata) -> u64 {
-    metadata.nlink()
+pub fn hard_links(path: &Path) -> std::io::Result<u64> {
+    Ok(std::fs::metadata(path)?.nlink())
 }
 
 pub fn owned_by_current_user(metadata: &Metadata) -> bool {
@@ -103,7 +122,7 @@ pub fn match_group_at(path: &Path, original: &Metadata) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
@@ -180,6 +199,21 @@ pub fn check_replaceable(target: &Path) -> Result<(), String> {
         return Err("its folder is read-only, so the file cannot be replaced".into());
     }
     Ok(())
+}
+
+/// Puts `temporary` in place of `target`, replacing it if it exists.
+pub fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::rename(temporary, target)
+}
+
+/// A rename either happens or leaves the target as it was.
+pub fn replacement_kept(_error: &std::io::Error) -> bool {
+    false
+}
+
+/// Writes a finished temporary file over `target` with [`replace_file`].
+pub fn persist_replacing(file: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
+    file.persist(target).map(drop).map_err(|error| error.error)
 }
 
 /// An exclusive lock on a folder itself, held until dropped. Deleting a file cannot

@@ -100,4 +100,5 @@ for example `["github.com/alice", "git.example.org"]`, `reference_roots`, `tmux_
 `launch_via_shell`, `terminal`, `editor`, `editor_in_terminal`, `source_dir`,
 `upstream_remote`); the GUI writes it through `Config::save`, which keeps comments. User tags live in
 `$XDG_CONFIG_HOME/forgebraid/tags.toml`. Move journals live in
-`$XDG_STATE_HOME/forgebraid/journal`.
+`$XDG_STATE_HOME/forgebraid/journal`. On Windows, unless `XDG_*` is set, the config folder is
+`%APPDATA%\forgebraid` and state, data and cache are `%LOCALAPPDATA%\forgebraid\{state,data,cache}`.

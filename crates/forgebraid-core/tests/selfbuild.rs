@@ -1,6 +1,10 @@
+mod support;
+
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
 
 use forgebraid_core::selfbuild::{self, BuildError, Builder, UpdateError};
@@ -11,11 +15,13 @@ fn fake_source(dir: &Path) {
     std::fs::write(dir.join("crates/forgebraid-core/Cargo.toml"), "").unwrap();
 }
 
+#[cfg(unix)]
 fn script(path: &Path, body: &str) {
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(unix)]
 fn fake_cargo(dir: &Path, binary_body: &str, fail_tests: bool) -> PathBuf {
     let cargo = dir.join("cargo");
     let binary = dir.join("binary-template");
@@ -40,6 +46,7 @@ cp "{binary}" "$target/release/forgebraid"
     cargo
 }
 
+#[cfg(unix)]
 fn builder(root: &Path, cargo: PathBuf) -> Builder {
     let source = root.join("source");
     fake_source(&source);
@@ -52,6 +59,9 @@ fn builder(root: &Path, cargo: PathBuf) -> Builder {
     }
 }
 
+// The fake cargo is a shell script, and installed builds are switched through
+// symlinks, which Windows does not do yet.
+#[cfg(unix)]
 #[test]
 fn rebuild_swaps_current_and_keeps_previous_then_rolls_back() {
     let root = tempfile::tempdir().unwrap();
@@ -79,6 +89,9 @@ fn rebuild_swaps_current_and_keeps_previous_then_rolls_back() {
     assert_eq!(status.builds.len(), 2);
 }
 
+// The fake cargo is a shell script, and installed builds are switched through
+// symlinks, which Windows does not do yet.
+#[cfg(unix)]
 #[test]
 fn failing_tests_or_unhealthy_build_leave_current_untouched() {
     let root = tempfile::tempdir().unwrap();
@@ -105,7 +118,7 @@ fn failing_tests_or_unhealthy_build_leave_current_untouched() {
 #[test]
 fn refuses_a_folder_that_is_not_the_source() {
     let root = tempfile::tempdir().unwrap();
-    let cargo = fake_cargo(root.path(), "echo ok", false);
+    let cargo = root.path().join("cargo");
     let builder = Builder {
         source: root.path().to_owned(),
         install_root: root.path().join("install"),
@@ -120,6 +133,9 @@ fn refuses_a_folder_that_is_not_the_source() {
     ));
 }
 
+// The fake cargo is a shell script, and installed builds are switched through
+// symlinks, which Windows does not do yet.
+#[cfg(unix)]
 #[test]
 fn confirmed_start_clears_the_pending_marker() {
     let root = tempfile::tempdir().unwrap();
@@ -144,6 +160,9 @@ fn confirmed_start_clears_the_pending_marker() {
     );
 }
 
+// The fake cargo is a shell script, and installed builds are switched through
+// symlinks, which Windows does not do yet.
+#[cfg(unix)]
 #[test]
 fn unconfirmed_marker_older_than_grace_rolls_back() {
     let root = tempfile::tempdir().unwrap();
@@ -172,6 +191,9 @@ fn unconfirmed_marker_older_than_grace_rolls_back() {
     );
 }
 
+// The fake cargo is a shell script, and installed builds are switched through
+// symlinks, which Windows does not do yet.
+#[cfg(unix)]
 #[test]
 fn fresh_marker_is_left_alone() {
     let root = tempfile::tempdir().unwrap();
@@ -191,14 +213,36 @@ fn fresh_marker_is_left_alone() {
     assert!(selfbuild::pending(&builder.install_root).is_some());
 }
 
+#[cfg(windows)]
+#[test]
+fn switching_builds_is_refused_before_building() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fake_source(&source);
+    let builder = Builder {
+        source,
+        install_root: root.path().join("install"),
+        target_dir: root.path().join("target"),
+        cargo: root.path().join("cargo-that-must-not-run"),
+        run_tests: false,
+    };
+    assert!(matches!(
+        builder.rebuild(),
+        Err(BuildError::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::Unsupported
+    ));
+    assert!(!root.path().join("target").exists());
+}
+
 #[test]
 fn restart_command_runs_the_current_link() {
-    let root = Path::new("/install");
-    let argv = selfbuild::restart_command(root, "fbraid", &["list".into()]);
+    let root = support::abs("/install");
+    let argv = selfbuild::restart_command(&root, "fbraid", &["list".into()]);
     assert_eq!(
         argv,
         [
-            std::ffi::OsString::from("/install/current/fbraid"),
+            root.join("current")
+                .join(selfbuild::binary_file("fbraid"))
+                .into_os_string(),
             "list".into()
         ]
     );

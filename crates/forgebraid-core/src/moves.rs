@@ -112,7 +112,7 @@ impl PlanRequest {
         let mut pairs = vec![(from.to_owned(), to.to_owned())];
         for written in self.projects_root.iter().chain(self.home.iter()) {
             let written = references::absolute(written);
-            let Ok(canonical) = std::fs::canonicalize(&written) else {
+            let Ok(canonical) = crate::platform::canonicalize(&written) else {
                 continue;
             };
             if canonical == written {
@@ -190,7 +190,7 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
     if request.adopt {
         return plan_adopt(request);
     }
-    let from = std::fs::canonicalize(&request.from).map_err(io(&request.from))?;
+    let from = crate::platform::canonicalize(&request.from).map_err(io(&request.from))?;
     let to = absolute(&request.to)?;
     for path in [&from, &to] {
         if path.to_str().is_none() {
@@ -201,7 +201,7 @@ pub fn plan(request: &PlanRequest) -> Result<Plan, MoveError> {
 }
 
 fn plan_adopt(request: &PlanRequest) -> Result<Plan, MoveError> {
-    let to = std::fs::canonicalize(&request.to).map_err(io(&request.to))?;
+    let to = crate::platform::canonicalize(&request.to).map_err(io(&request.to))?;
     let from = absolute(&request.from)?;
     for path in [&from, &to] {
         if path.to_str().is_none() {
@@ -614,7 +614,7 @@ fn plan_file(
     };
     let metadata = std::fs::metadata(file).map_err(io(file))?;
     let blocker = {
-        if platform::hard_links(&metadata) > 1 {
+        if platform::hard_links(file).map_err(io(file))? > 1 {
             Some("file has several hard links; edit it by hand so they stay linked")
         } else if !platform::owned_by_current_user(&metadata) {
             Some("file belongs to another user; edit it by hand")
@@ -1315,8 +1315,9 @@ const JOURNAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2)
 
 impl JournalLock {
     fn take(dir: &Path) -> Result<Self, MoveError> {
-        // The lock is on the journal folder itself, so deleting a lock file cannot let a
-        // second process in; one move or rollback runs at a time per journal folder.
+        // Neither backend's lock can be released by deleting a file (a flock on the folder
+        // itself, or a lock file nobody else can open), so one move or rollback runs at a
+        // time per journal folder.
         match platform::DirLock::try_take(dir, JOURNAL_LOCK_WAIT) {
             Ok(Some(lock)) => Ok(Self { _lock: lock }),
             Ok(None) => Err(MoveError::JournalBusy(dir.to_owned())),
@@ -1761,7 +1762,7 @@ fn linked_worktrees(repository: &Path) -> Result<Vec<PathBuf>, MoveError> {
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
     let mut existing = path.to_owned();
     let mut rest = Vec::new();
-    while std::fs::canonicalize(&existing).is_err() {
+    while crate::platform::canonicalize(&existing).is_err() {
         match (existing.file_name(), existing.parent()) {
             (Some(name), Some(parent)) => {
                 rest.push(name.to_owned());
@@ -1770,7 +1771,7 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
             _ => return path.to_owned(),
         }
     }
-    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let mut resolved = crate::platform::canonicalize(&existing).unwrap_or(existing);
     for name in rest.into_iter().rev() {
         resolved.push(name);
     }
@@ -1951,7 +1952,7 @@ fn absolute(path: &Path) -> Result<PathBuf, MoveError> {
             _ => break,
         }
     }
-    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let mut resolved = crate::platform::canonicalize(&existing).unwrap_or(existing);
     for name in rest.into_iter().rev() {
         resolved.push(name);
     }
@@ -2057,8 +2058,10 @@ fn write_atomic(
             return Err(MoveError::Changed(path.to_owned()));
         }
     }
-    std::fs::rename(&temporary, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
+    platform::replace_file(&temporary, path).map_err(|error| {
+        if !platform::replacement_kept(&error) {
+            let _ = std::fs::remove_file(&temporary);
+        }
         io(path)(error)
     })
 }

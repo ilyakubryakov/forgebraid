@@ -44,10 +44,10 @@ pub fn read_summaries(homes: &AgentHomes) -> Result<Vec<Summary>, DbError> {
     if !db.is_file() {
         return Ok(Vec::new());
     }
-    let temp_root = std::fs::canonicalize(std::env::temp_dir())?;
+    let temp_root = crate::platform::canonicalize(std::env::temp_dir())?;
     let homes_list = [&homes.claude, &homes.codex, &homes.gemini];
     for home in homes_list {
-        let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.clone());
+        let home = crate::platform::canonicalize(home).unwrap_or_else(|_| home.clone());
         if temp_root.starts_with(&home) {
             return Err(DbError::TempInsideHome(temp_root));
         }

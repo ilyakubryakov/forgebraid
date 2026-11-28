@@ -132,6 +132,8 @@ fn tabs_newlines_and_unicode_spaces_separate_words() {
     }
 }
 
+// Needs a POSIX sh on PATH.
+#[cfg(unix)]
 #[test]
 fn joined_words_survive_a_real_shell() {
     let words = [

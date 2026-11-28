@@ -1,6 +1,9 @@
+mod support;
+
 mod hub_common;
 
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use forgebraid_core::agents::Agent;
@@ -479,6 +482,7 @@ fn live_registry_checks_process_start_and_never_opens_keys() {
     );
     let key = sessions_dir.join("101.deadbeef.key");
     write(&key, "secret");
+    #[cfg(unix)]
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o000)).unwrap();
     fake.process(103, &["claude"], &project, 7000);
     write(
@@ -500,14 +504,14 @@ fn live_registry_checks_process_start_and_never_opens_keys() {
         &planted_key,
         &json!({"pid": 104, "sessionId": "live1", "procStart": 8000}).to_string(),
     );
-    std::os::unix::fs::symlink(&planted_key, sessions_dir.join("104.json")).unwrap();
+    support::symlink(&planted_key, sessions_dir.join("104.json")).unwrap();
     fake.process(105, &["claude"], &project, 9000);
     let environ = fake.proc_root().join("105/environ");
     write(
         &environ,
         &json!({"pid": 105, "sessionId": "live1", "procStart": 9000}).to_string(),
     );
-    std::os::unix::fs::symlink(&environ, sessions_dir.join("105.json")).unwrap();
+    support::symlink(&environ, sessions_dir.join("105.json")).unwrap();
 
     let procs = ProcTable::read(&fake.proc_root());
     let before = snapshot(&homes.claude);
@@ -538,6 +542,7 @@ fn live_registry_checks_process_start_and_never_opens_keys() {
             (105, None)
         ]
     );
+    #[cfg(unix)]
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 

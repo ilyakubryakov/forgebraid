@@ -189,7 +189,7 @@ pub fn run(command: HubCommand, config: &Config) -> Result<()> {
 }
 
 fn resolve(dir: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(dir).with_context(|| format!("cannot resolve {}", dir.display()))
+    forgebraid_core::canonicalize(dir).with_context(|| format!("cannot resolve {}", dir.display()))
 }
 
 fn quote(word: &str) -> String {

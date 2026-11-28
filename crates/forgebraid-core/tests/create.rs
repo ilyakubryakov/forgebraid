@@ -51,7 +51,7 @@ fn memory_dir(claude_home: &Path, project: &Path) -> std::path::PathBuf {
 #[test]
 fn creates_the_claude_memory_folder_under_the_given_home() {
     let base = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(base.path()).unwrap();
+    let base = forgebraid_core::canonicalize(base.path()).unwrap();
     let projects = base.join("projects");
     let claude_home = base.join("home/.claude");
     let mut new = request(&projects, "group/tool", Source::Empty);
@@ -74,7 +74,7 @@ fn creates_the_claude_memory_folder_under_the_given_home() {
 #[test]
 fn keeps_an_existing_memory_folder() {
     let base = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(base.path()).unwrap();
+    let base = forgebraid_core::canonicalize(base.path()).unwrap();
     let projects = base.join("projects");
     let claude_home = base.join("claude");
     let memory = memory_dir(&claude_home, &projects.join("tool"));
@@ -94,7 +94,7 @@ fn keeps_an_existing_memory_folder() {
 #[test]
 fn dry_run_lists_everything_and_creates_nothing() {
     let base = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(base.path()).unwrap();
+    let base = forgebraid_core::canonicalize(base.path()).unwrap();
     let projects = base.join("projects");
     let claude_home = base.join("claude");
     let mut new = request(&projects, "group/tool", Source::Init);
@@ -180,8 +180,11 @@ fn clone_keeps_existing_agent_files() {
     ))
     .unwrap();
     let path = projects.join("forks/upstream");
+    // Git for Windows checks text files out with CRLF unless the user changed that.
     assert_eq!(
-        std::fs::read_to_string(path.join("AGENTS.md")).unwrap(),
+        std::fs::read_to_string(path.join("AGENTS.md"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "theirs\n"
     );
     assert!(created.kept.contains(&"AGENTS.md".into()));

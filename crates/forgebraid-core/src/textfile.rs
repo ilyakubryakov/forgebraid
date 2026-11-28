@@ -74,7 +74,7 @@ pub fn open(path: &Path) -> Result<TextFile, TextError> {
         path: path.to_owned(),
         source,
     };
-    let target = match std::fs::canonicalize(path) {
+    let target = match crate::platform::canonicalize(path) {
         Ok(real) => real,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if path.symlink_metadata().is_ok() {
@@ -307,7 +307,7 @@ mod tests {
         let real = dir.path().join("real.md");
         let link = dir.path().join("CLAUDE.md");
         std::fs::write(&real, "a\n").unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        crate::platform::symlink(&real, &link).unwrap();
         let file = open(&link).unwrap();
         save(&file, "b\n").unwrap();
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
@@ -331,13 +331,18 @@ mod tests {
 
     #[test]
     fn a_read_only_file_opens_read_only_and_is_not_saved() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("locked.md");
         std::fs::write(&path, "a\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let set_read_only = |read_only: bool| {
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(read_only);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        };
+        set_read_only(true);
         let file = open(&path).unwrap();
         // SAFETY: geteuid has no preconditions and cannot fail.
+        #[cfg(unix)]
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
@@ -347,6 +352,7 @@ mod tests {
             Err(TextError::NotWritable { .. })
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\n");
+        set_read_only(false);
     }
 
     #[test]
@@ -369,7 +375,7 @@ mod tests {
         let target = dir.path().join("target.md");
         let link = dir.path().join("CLAUDE.md");
         std::fs::write(&target, "t\n").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        crate::platform::symlink(&target, &link).unwrap();
         let file = open(&link).unwrap();
         std::fs::remove_file(&link).unwrap();
         assert!(matches!(save(&file, "mine\n"), Err(TextError::Changed(_))));
@@ -378,11 +384,14 @@ mod tests {
 
     #[test]
     fn a_conflicting_version_is_kept_as_a_private_copy_outside_the_project() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".env");
         std::fs::write(&path, "one\r\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let file = open(&path).unwrap();
         std::fs::write(&path, "theirs\r\n").unwrap();
         assert!(matches!(save(&file, "mine\n"), Err(TextError::Changed(_))));
@@ -396,9 +405,13 @@ mod tests {
                 .ends_with("-.env")
         );
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "mine\r\n");
-        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&copy), 0o600);
-        assert_eq!(mode(&conflicts), 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&copy), 0o600);
+            assert_eq!(mode(&conflicts), 0o700);
+        }
         let second = save_copy(&file, "again\n", &conflicts).unwrap();
         assert_ne!(second, copy);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\r\n");

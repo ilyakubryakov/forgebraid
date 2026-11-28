@@ -1,3 +1,6 @@
+mod support;
+
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use forgebraid_core::Config;
@@ -17,6 +20,7 @@ fn save_keeps_comments_and_layout_of_untouched_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, ORIGINAL).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut config = Config::load(&path).unwrap();
     config.personal_remotes.push("git.example.org".to_owned());
@@ -37,8 +41,11 @@ fn save_keeps_comments_and_layout_of_untouched_keys() {
     assert!(text.contains("git.example.org"), "{text}");
     assert!(!text.contains("tmux_socket"), "{text}");
     assert_eq!(Config::load(&path).unwrap(), config);
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let leftovers: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -64,7 +71,7 @@ fn save_creates_missing_folders_and_writes_through_symlinks() {
     let real = dotfiles.join("forgebraid.toml");
     std::fs::write(&real, ORIGINAL).unwrap();
     let link = dir.path().join("config.toml");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    support::symlink(&real, &link).unwrap();
     let mut changed = Config::load(&link).unwrap();
     changed.launch_via_shell = Some(false);
     changed.save(&link).unwrap();
@@ -76,7 +83,7 @@ fn save_creates_missing_folders_and_writes_through_symlinks() {
     );
 
     let dangling = dir.path().join("dangling.toml");
-    std::os::unix::fs::symlink(dir.path().join("gone/x.toml"), &dangling).unwrap();
+    support::symlink(dir.path().join("gone/x.toml"), &dangling).unwrap();
     assert!(matches!(
         Config::default().save(&dangling),
         Err(ConfigError::Edit { .. })

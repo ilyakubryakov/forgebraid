@@ -106,7 +106,7 @@ pub struct Catalogue {
 }
 
 pub fn scan(root: &Path, config: &Config, options: &ScanOptions) -> Result<Catalogue, ScanError> {
-    let root = std::fs::canonicalize(root).map_err(|source| ScanError::Root {
+    let root = crate::platform::canonicalize(root).map_err(|source| ScanError::Root {
         path: root.to_owned(),
         source,
     })?;

@@ -268,19 +268,22 @@ mod tests {
         );
     }
 
+    // Windows resolves `..` in a path before following links, so there is nothing to
+    // leave to the file system there.
+    #[cfg(unix)]
     #[test]
     fn dot_dot_is_left_to_the_file_system() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("real/inner")).unwrap();
         std::fs::create_dir_all(dir.path().join("links")).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("real/inner"), dir.path().join("links/to"))
+        crate::platform::symlink(dir.path().join("real/inner"), dir.path().join("links/to"))
             .unwrap();
-        let through = dir.path().join("links/to/..");
+        let through = dir.path().join("links").join("to").join("..");
         let plan = plan_with_env(&config(Some(&["e"]), None), &through, |_| None).unwrap();
         assert_eq!(plan.argv[1], OsString::from(&through));
         assert_eq!(
-            std::fs::canonicalize(&plan.dir).unwrap(),
-            std::fs::canonicalize(dir.path().join("real")).unwrap()
+            crate::platform::canonicalize(&plan.dir).unwrap(),
+            crate::platform::canonicalize(dir.path().join("real")).unwrap()
         );
     }
 
