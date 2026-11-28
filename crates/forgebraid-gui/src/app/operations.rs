@@ -15,6 +15,7 @@ impl App {
             || self.saving_file()
             || self.layout_saving
             || self.tag_state.saving()
+            || self.initializing_agents()
             || match self.management.as_ref() {
                 Some(Screen::Move(dialog)) => dialog.applying || dialog.rollback.busy,
                 Some(Screen::Journal(dialog)) => dialog.rollback.busy,
@@ -598,6 +599,7 @@ mod tests {
                 unreadable: Vec::new(),
                 skipped_symlinks: Vec::new(),
             },
+            without_agents: HashSet::new(),
             written_root: root.clone(),
             config: Config {
                 reference_roots: Some(Vec::new()),

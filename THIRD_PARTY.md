@@ -25,3 +25,15 @@ color themes such as Nord, Solarized and Dracula, curated by
 The individual assets carry their own notices. See the versioned
 [two-face acknowledgements](https://github.com/CosmicHorrorDev/two-face/blob/v0.4.5/generated/acknowledgements_full.md)
 for the asset names, authors and licenses.
+
+## Interface palettes
+
+ForgeBraid bundles palettes adapted from [Omarchy](https://github.com/omacom/omarchy),
+which is MIT-licensed and copyright (c) David Heinemeier Hansson. See the
+[Omarchy license](crates/forgebraid-gui/assets/themes/LICENSE.omarchy). The
+Omarchy palettes include adaptations of Catppuccin, Gruvbox, Nord, Everforest,
+Kanagawa, Rosé Pine, Tokyo Night and Flexoki, all under the MIT license.
+
+Kanagawa Dragon and Kanagawa Lotus are based on the MIT-licensed
+[rebelot/kanagawa.nvim](https://github.com/rebelot/kanagawa.nvim), copyright (c)
+2021 Tommaso Laurenzi. Graphite and Omnissiah are original ForgeBraid palettes.

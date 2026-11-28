@@ -20,18 +20,23 @@ pub enum OpenRequest {
 }
 
 impl OpenRequest {
-    pub fn run(&self, project: &Path, config: &Config) -> Result<(), OpenError> {
+    pub fn run(
+        &self,
+        project: &Path,
+        config: &Config,
+        homes: Option<&AgentHomes>,
+    ) -> Result<(), OpenError> {
         match self {
             Self::Launch(plan) => {
                 if let Mode::Resume(id) = &plan.mode {
-                    let homes = AgentHomes::from_env().ok_or_else(|| {
+                    let homes = homes.ok_or_else(|| {
                         OpenError::Other(
                             "Cannot check if the agent session is still running.".into(),
                         )
                     })?;
                     let procs = ProcTable::read(&homes.proc_root);
                     let mut report = hub::sessions(
-                        &homes,
+                        homes,
                         project,
                         &procs,
                         &SessionOptions {
@@ -40,7 +45,7 @@ impl OpenRequest {
                         },
                     );
                     report.retain_running(&procs);
-                    unverified_pids(&homes, &mut report, &procs);
+                    unverified_pids(homes, &mut report, &procs);
                     if let Some(session) = report.sessions.iter().find(|session| session.id == *id)
                     {
                         if session.live.is_some() || session.live_unverified {
@@ -57,7 +62,7 @@ impl OpenRequest {
             Self::Start(agent) => {
                 let agent = match agent {
                     Some(agent) => *agent,
-                    None => load(project, config)?.most_used_agent(),
+                    None => load(project, config, homes)?.most_used_agent(),
                 };
                 let plan = launch::plan(agent, project, Mode::New, &launch_options(config))
                     .map_err(display_error)?;
@@ -220,12 +225,15 @@ pub struct HubActivity {
     pub report: Option<Result<Arc<HubReport>, String>>,
 }
 
-pub fn load(path: &Path, config: &Config) -> Result<Arc<HubReport>, String> {
-    let homes = AgentHomes::from_env()
-        .ok_or("Cannot find agent homes. Set the home directory and refresh.")?;
+pub fn load(
+    path: &Path,
+    config: &Config,
+    homes: Option<&AgentHomes>,
+) -> Result<Arc<HubReport>, String> {
+    let homes = homes.ok_or("Cannot find agent homes. Set the home directory and refresh.")?;
     let procs = ProcTable::read(&homes.proc_root);
     let mut sessions = hub::sessions(
-        &homes,
+        homes,
         path,
         &procs,
         &SessionOptions {
@@ -237,7 +245,7 @@ pub fn load(path: &Path, config: &Config) -> Result<Arc<HubReport>, String> {
     let procs = ProcTable::read(&homes.proc_root);
     sessions.retain_running(&procs);
     Ok(Arc::new(build_report(
-        &homes,
+        homes,
         sessions,
         procs,
         &launch_options(config),

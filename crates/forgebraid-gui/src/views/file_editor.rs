@@ -257,6 +257,6 @@ fn syntax(path: &Path, text: &str) -> &'static str {
 
 pub(super) fn dark(theme: Option<Theme>, system: iced::theme::Mode) -> bool {
     theme.map_or(system == iced::theme::Mode::Dark, |theme| {
-        iced::theme::palette::is_dark(theme.palette().background)
+        theme.extended_palette().is_dark
     })
 }

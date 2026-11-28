@@ -214,7 +214,9 @@ fn resolved(path: &Path) -> PathBuf {
 
 fn create_memory(dir: &Path) -> Result<PathBuf, CreateError> {
     let created_dirs = missing_parents(dir);
+    let dir_was_missing = dir.symlink_metadata().is_err();
     let index = dir.join(MEMORY_INDEX);
+    let mut wrote_index = false;
     let result = std::fs::create_dir_all(dir)
         .map_err(|source| CreateError::Io {
             path: dir.to_owned(),
@@ -226,6 +228,7 @@ fn create_memory(dir: &Path) -> Result<PathBuf, CreateError> {
                 .create_new(true)
                 .open(&index)
                 .and_then(|mut file| {
+                    wrote_index = true;
                     std::io::Write::write_all(&mut file, MEMORY_TEMPLATE.as_bytes())
                 })
                 .map_err(|source| CreateError::Io {
@@ -234,8 +237,14 @@ fn create_memory(dir: &Path) -> Result<PathBuf, CreateError> {
                 })
         });
     if result.is_err() {
-        let _ = std::fs::remove_file(&index);
-        let _ = std::fs::remove_dir(dir);
+        // Only what this call created is removed: an index another process wrote in
+        // the meantime, or a folder that already existed, stays.
+        if wrote_index {
+            let _ = std::fs::remove_file(&index);
+        }
+        if dir_was_missing {
+            let _ = std::fs::remove_dir(dir);
+        }
         for created in created_dirs.iter().rev() {
             let _ = std::fs::remove_dir(created);
         }

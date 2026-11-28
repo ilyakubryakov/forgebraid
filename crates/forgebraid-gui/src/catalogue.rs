@@ -140,6 +140,7 @@ pub struct Filters {
     pub no_upstream: bool,
     pub upstream_gone: bool,
     pub agents: Vec<Agent>,
+    pub no_agents: bool,
     pub tags: BTreeSet<String>,
 }
 
@@ -169,6 +170,7 @@ impl Filters {
             || self.hosting != HostingFilter::All
             || GitFilter::ALL.into_iter().any(|filter| self.git(filter))
             || !self.agents.is_empty()
+            || self.no_agents
             || !self.tags.is_empty()
     }
 

@@ -12,13 +12,14 @@ use crate::theme::ThemeChoice;
 
 use super::design::*;
 
-pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
+pub(super) fn view<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message> {
     if let Some(target) = draft.discard {
         let close_window = matches!(target, DiscardTarget::Window(..));
         return container(
             column![
                 row![
-                    Icon::Conflict.draw(TITLE, |theme| theme.extended_palette().warning.base.color),
+                    Icon::Conflict.draw(TITLE, |theme| Face::Workspace
+                        .role_ink(theme, theme.palette().warning)),
                     heading("Discard unsaved settings?", TITLE)
                 ]
                 .spacing(8)
@@ -74,23 +75,8 @@ pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
             tooltip::Position::Bottom,
         )
     });
-    let theme = pick_list(
-        ThemeChoice::options(app.theme_file.is_some()),
-        Some(app.theme_choice),
-        Message::Theme,
-    )
-    .text_size(SMALL)
-    .text_line_height(PICKER_LINE)
-    .style(picker_style)
-    .padding([8, 8]);
     let body = column![
-        group(
-            "Appearance",
-            row![heading("Theme", BODY), theme]
-                .spacing(12)
-                .align_y(Vertical::Center)
-                .into()
-        ),
+        group("Appearance", theme_picker(app, draft)),
         group(
             "Editor and terminal",
             column![
@@ -348,6 +334,59 @@ fn text_field<'a>(
         entry = entry.on_input(move |value| Message::Settings(Edit::Text(field, value)));
     }
     entry
+}
+
+fn theme_picker<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message> {
+    let option = |choice: ThemeChoice| {
+        let selected = app.theme_choice == choice;
+        labeled_action(
+            if selected {
+                Icon::Confirm
+            } else {
+                Icon::Settings
+            },
+            choice.to_string(),
+            BODY,
+            Face::Panel.selected(selected),
+        )
+        .width(Fill)
+        .on_press(Message::Theme(choice))
+        .into()
+    };
+    let group = |label, choices: Vec<ThemeChoice>| {
+        column![
+            container(caption(label, SMALL)).padding([4, 8]),
+            column(choices.into_iter().map(option)),
+        ]
+    };
+    column![
+        heading("Theme", BODY),
+        action(Icon::Expanded, app.theme_choice.to_string())
+            .width(Fill)
+            .style(choice_button_style)
+            .on_press(Message::ToggleThemePicker),
+        draft.theme_picker.then(|| {
+            let choices = column![
+                column(ThemeChoice::standard_options(app.theme_file.is_some()).map(option)),
+                group(
+                    "Dark palettes",
+                    ThemeChoice::bundled_options(true).collect()
+                ),
+                group(
+                    "Light palettes",
+                    ThemeChoice::bundled_options(false).collect()
+                ),
+            ];
+            container(scroll_area(choices).height(240))
+                .width(Fill)
+                .style(surface)
+        }),
+        app.layout_error
+            .as_deref()
+            .map(|error| error_notice("Window preferences", error)),
+    ]
+    .spacing(4)
+    .into()
 }
 
 fn command_picker(draft: &Settings, kind: CommandKind) -> Element<'_, Message> {

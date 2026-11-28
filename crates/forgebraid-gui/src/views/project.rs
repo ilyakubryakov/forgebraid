@@ -32,6 +32,7 @@ pub(super) fn card<'a>(
     let self_source = app.self_source() == Some(project.path.as_path());
     let builtin = app.prefers_builtin_editor();
     let kind = ProjectKind::of(project);
+    let without_agents = app.without_agents(&project.path);
     let status = project.git.as_ref().and_then(|git| git.status.as_ref());
     let header = column![
         row![
@@ -147,6 +148,7 @@ pub(super) fn card<'a>(
     let body: Element<'a, Message> = match tab {
         ProjectTab::Overview => column![
             row![
+                without_agents.then(|| super::init_agents::action_for(app, &project.path)),
                 open_actions(&project.path, activity),
                 action(Icon::Move, "Move project…").on_press_maybe(
                     (!app.tag_state.saving())
@@ -195,9 +197,16 @@ pub(super) fn card<'a>(
         ]
         .spacing(16)
         .into(),
-        ProjectTab::Agents => column![hub::panel(project, activity, builtin), agents(project),]
-            .spacing(16)
-            .into(),
+        ProjectTab::Agents => column![
+            without_agents.then(|| section(
+                "No agents",
+                super::init_agents::action_for(app, &project.path)
+            )),
+            hub::panel(project, activity, builtin),
+            agents(project),
+        ]
+        .spacing(16)
+        .into(),
         ProjectTab::References => incoming_references(&project.path, activity),
     };
     column![

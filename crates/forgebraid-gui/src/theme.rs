@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -21,23 +22,54 @@ pub enum ThemeChoice {
     Nord,
     SolarizedLight,
     File,
+    Bundled(u8),
 }
 
 impl ThemeChoice {
-    const BUILT_INS: [Self; 5] = [
-        Self::System,
-        Self::Light,
-        Self::Dark,
-        Self::Nord,
-        Self::SolarizedLight,
-    ];
+    pub fn standard_options(has_file: bool) -> impl Iterator<Item = Self> {
+        [
+            Self::System,
+            Self::Light,
+            Self::Dark,
+            Self::Nord,
+            Self::SolarizedLight,
+        ]
+        .into_iter()
+        .chain(has_file.then_some(Self::File))
+    }
 
-    pub fn options(has_file: bool) -> Vec<Self> {
-        let mut options = Self::BUILT_INS.to_vec();
-        if has_file {
-            options.push(Self::File);
+    pub fn bundled_options(dark: bool) -> impl Iterator<Item = Self> {
+        BUNDLED
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, theme)| {
+                (theme.extended_palette().is_dark == dark).then_some(Self::Bundled(
+                    u8::try_from(index).expect("bundled theme index"),
+                ))
+            })
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::Nord => "iced-nord",
+            Self::SolarizedLight => "solarized-light",
+            Self::File => "file",
+            Self::Bundled(index) => BUNDLED_SOURCES[usize::from(index)].0,
         }
-        options
+    }
+
+    pub fn from_id(id: &str, has_file: bool) -> Option<Self> {
+        Self::standard_options(has_file)
+            .find(|choice| choice.id() == id)
+            .or_else(|| {
+                BUNDLED_SOURCES
+                    .iter()
+                    .position(|(key, _, _)| *key == id)
+                    .map(|index| Self::Bundled(u8::try_from(index).expect("bundled theme index")))
+            })
     }
 
     pub fn resolve(self, imported: Option<&Theme>) -> Option<Theme> {
@@ -48,6 +80,7 @@ impl ThemeChoice {
             Self::Nord => Some(Theme::Nord),
             Self::SolarizedLight => Some(Theme::SolarizedLight),
             Self::File => imported.cloned(),
+            Self::Bundled(index) => BUNDLED.get(usize::from(index)).cloned(),
         }
     }
 }
@@ -61,15 +94,83 @@ impl fmt::Display for ThemeChoice {
             Self::Nord => "Nord",
             Self::SolarizedLight => "Solarized Light",
             Self::File => "Theme file",
+            Self::Bundled(index) => BUNDLED_SOURCES[usize::from(*index)].1,
         })
     }
+}
+
+macro_rules! bundled_sources {
+    ($($slug:literal => $name:literal),+ $(,)?) => {
+        &[$(($slug, $name, include_str!(concat!("../assets/themes/", $slug, ".toml")))),+]
+    };
+}
+
+const BUNDLED_SOURCES: &[(&str, &str, &str)] = bundled_sources![
+    "catppuccin" => "Catppuccin",
+    "catppuccin-latte" => "Catppuccin Latte",
+    "ethereal" => "Ethereal",
+    "everforest" => "Everforest",
+    "flexoki-light" => "Flexoki Light",
+    "graphite" => "Graphite",
+    "gruvbox" => "Gruvbox",
+    "hackerman" => "Hackerman",
+    "jade-horse" => "Jade Horse",
+    "kanagawa" => "Kanagawa",
+    "kanagawa-dragon" => "Kanagawa Dragon",
+    "kanagawa-lotus" => "Kanagawa Lotus",
+    "last-horizon" => "Last Horizon",
+    "lumon" => "Lumon",
+    "lupine" => "Lupine",
+    "matte-black" => "Matte Black",
+    "miasma" => "Miasma",
+    "nord" => "Nord (Omarchy)",
+    "omnissiah" => "Omnissiah",
+    "retro-82" => "Retro 82",
+    "ristretto" => "Ristretto",
+    "rose-pine" => "Rosé Pine",
+    "solitude" => "Solitude",
+    "starship" => "Starship",
+    "tokyo-night" => "Tokyo Night",
+    "vantablack" => "Vantablack",
+    "white" => "White",
+];
+
+static BUNDLED: LazyLock<Vec<Theme>> = LazyLock::new(|| {
+    BUNDLED_SOURCES
+        .iter()
+        .map(|(_, name, source)| {
+            let parse = || -> Result<Theme> {
+                let mut bundled: BundledRoles = toml::from_str(source)?;
+                bundled.roles.foreground = bundled.roles.foreground.or(bundled.white);
+                bundled.roles.accent = bundled.roles.accent.or(bundled.blue);
+                bundled.roles.into_theme(name, Some(bundled.mode))
+            };
+            parse().unwrap_or_else(|error| panic!("Invalid bundled theme {name}: {error:#}"))
+        })
+        .collect()
+});
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Dark,
+    Light,
+}
+
+#[derive(Deserialize)]
+struct BundledRoles {
+    mode: Mode,
+    white: Option<String>,
+    blue: Option<String>,
+    #[serde(flatten)]
+    roles: SemanticRoles,
 }
 
 #[derive(Deserialize)]
 struct SemanticRoles {
     background: String,
-    foreground: String,
-    accent: String,
+    foreground: Option<String>,
+    accent: Option<String>,
     #[serde(alias = "window_background", alias = "windowBackground")]
     surface: Option<String>,
     selection: Option<String>,
@@ -100,33 +201,79 @@ fn optional_color(value: Option<String>, role: &str) -> Result<Option<Color>> {
     value.as_deref().map(|value| color(value, role)).transpose()
 }
 
-impl SemanticRoles {
-    fn into_theme(self) -> Result<Theme> {
-        let background = color(&self.background, "background")?;
-        let defaults = if iced::theme::palette::is_dark(background) {
-            Palette::DARK
+pub fn ensure_text_contrast(mut pair: Pair) -> Pair {
+    if pair.text.relative_contrast(pair.color) < 4.5 {
+        pair.text = if Color::WHITE.relative_contrast(pair.color)
+            >= Color::BLACK.relative_contrast(pair.color)
+        {
+            Color::WHITE
         } else {
-            Palette::LIGHT
+            Color::BLACK
         };
+    }
+    pair
+}
+
+impl SemanticRoles {
+    fn into_theme(self, name: &'static str, mode: Option<Mode>) -> Result<Theme> {
+        let background = color(&self.background, "background")?;
+        let dark = mode.map_or_else(
+            || iced::theme::palette::is_dark(background),
+            |mode| matches!(mode, Mode::Dark),
+        );
+        let defaults = if dark { Palette::DARK } else { Palette::LIGHT };
         let selection = optional_color(self.selection, "selection")?;
         let surface = optional_color(self.surface, "surface")?;
         let palette = Palette {
             background,
-            text: color(&self.foreground, "foreground")?,
-            primary: color(&self.accent, "accent")?,
+            text: color(
+                self.foreground
+                    .as_deref()
+                    .context("Missing foreground color")?,
+                "foreground",
+            )?,
+            primary: color(
+                self.accent.as_deref().context("Missing accent color")?,
+                "accent",
+            )?,
             success: optional_color(self.success.or(self.green), "success")?
                 .unwrap_or(defaults.success),
             warning: optional_color(self.warning.or(self.yellow), "warning")?
                 .unwrap_or(defaults.warning),
             danger: optional_color(self.danger.or(self.red), "danger")?.unwrap_or(defaults.danger),
         };
-        Ok(Theme::custom_with_fn("Theme file", palette, |palette| {
+        Ok(Theme::custom_with_fn(name, palette, |palette| {
             let mut extended = Extended::generate(palette);
+            extended.is_dark = dark;
             if let Some(surface) = surface {
                 extended.background.weakest = Pair::new(surface, palette.text);
             }
             if let Some(selection) = selection {
                 extended.background.strong = Pair::new(selection, palette.text);
+            }
+            for pair in [
+                &mut extended.background.base,
+                &mut extended.background.weakest,
+                &mut extended.background.weaker,
+                &mut extended.background.weak,
+                &mut extended.background.neutral,
+                &mut extended.background.strong,
+                &mut extended.background.stronger,
+                &mut extended.background.strongest,
+                &mut extended.primary.base,
+                &mut extended.primary.weak,
+                &mut extended.primary.strong,
+                &mut extended.success.base,
+                &mut extended.success.weak,
+                &mut extended.success.strong,
+                &mut extended.warning.base,
+                &mut extended.warning.weak,
+                &mut extended.warning.strong,
+                &mut extended.danger.base,
+                &mut extended.danger.weak,
+                &mut extended.danger.strong,
+            ] {
+                *pair = ensure_text_contrast(*pair);
             }
             extended
         }))
@@ -157,7 +304,7 @@ fn read_palette(path: &Path) -> Result<Theme> {
     } else {
         toml::from_str(content)?
     };
-    roles.into_theme()
+    roles.into_theme("Theme file", None)
 }
 
 pub fn watch(path: &Path) -> impl Stream<Item = Result<Theme, String>> + use<> {

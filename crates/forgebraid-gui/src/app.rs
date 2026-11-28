@@ -1,5 +1,9 @@
 mod file_editor;
+mod init_agents;
+pub use init_agents::{InitMessage, InitPhase};
 mod layout;
+#[cfg(test)]
+mod theme_tests;
 pub use file_editor::{EditorDestination, FileEditor, FileMessage, FilePending};
 mod operations;
 pub use layout::Splitter;
@@ -25,6 +29,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use forgebraid_core::agents::Agent;
 use forgebraid_core::discovery::Catalogue;
+use forgebraid_core::hub::AgentHomes;
 use forgebraid_core::references::{self, Report};
 use forgebraid_core::tree::{Node, NodeKind, tree_of};
 use forgebraid_core::{Config, Project, ScanOptions, scan};
@@ -57,6 +62,8 @@ pub enum Message {
     LayoutSaved(Result<(), String>),
     File(FileMessage),
     Tags(TagMessage),
+    InitAgents(InitMessage),
+    NoAgents(bool),
     Scanned(Result<Arc<Snapshot>, String>),
     Search(String),
     Kind(ProjectKind),
@@ -73,6 +80,7 @@ pub enum Message {
     Select(PathBuf),
     CopyPath(PathBuf),
     Theme(ThemeChoice),
+    ToggleThemePicker,
     SystemTheme(iced::theme::Mode),
     ThemeLoaded(Result<Theme, String>),
     Project(PathBuf, ProjectMessage),
@@ -139,6 +147,7 @@ impl ProjectTab {
 #[derive(Debug)]
 pub struct Snapshot {
     pub catalogue: Catalogue,
+    without_agents: HashSet<PathBuf>,
     written_root: PathBuf,
     pub config: Config,
     self_source: Option<PathBuf>,
@@ -161,6 +170,7 @@ impl Clone for Snapshot {
                 unreadable: unreadable.clone(),
                 skipped_symlinks: skipped_symlinks.clone(),
             },
+            without_agents: self.without_agents.clone(),
             written_root: self.written_root.clone(),
             config: self.config.clone(),
             self_source: self.self_source.clone(),
@@ -170,11 +180,13 @@ impl Clone for Snapshot {
 
 pub struct App {
     args: Args,
+    agent_homes: Option<AgentHomes>,
     pub snapshot: Option<Arc<Snapshot>>,
     pub scanning: bool,
     pub scan_error: Option<String>,
     pub filters: Filters,
     pub tag_state: TagState,
+    pub init_dialog: Option<init_agents::InitDialog>,
     pub tree: Vec<Node>,
     pub tree_state: tree::TreeState,
     pub filter_options: bool,
@@ -217,7 +229,24 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(mut args: Args, theme_file: Option<PathBuf>) -> (Self, Task<Message>) {
+    pub fn new(args: Args, theme_file: Option<PathBuf>) -> (Self, Task<Message>) {
+        let (state_path, homes) = if cfg!(test) {
+            (None, None)
+        } else {
+            (
+                Config::state_dir().map(|path| path.join("gui.json")),
+                AgentHomes::from_env(),
+            )
+        };
+        Self::with_state(args, theme_file, state_path, homes)
+    }
+
+    fn with_state(
+        mut args: Args,
+        theme_file: Option<PathBuf>,
+        state_path: Option<PathBuf>,
+        agent_homes: Option<AgentHomes>,
+    ) -> (Self, Task<Message>) {
         if args.config.is_none() && args.default_config.is_none() {
             args.default_config = Config::default_path();
         }
@@ -245,11 +274,6 @@ impl App {
                     None
                 }
             });
-        let state_path = if cfg!(test) {
-            None
-        } else {
-            Config::state_dir().map(|path| path.join("gui.json"))
-        };
         let (layout, layout_error) = match layout::Layout::load(state_path.clone()) {
             Ok(layout) => (layout, None),
             Err(error) => (
@@ -257,12 +281,28 @@ impl App {
                 Some(format!("Could not read window preferences: {error}")),
             ),
         };
+        let theme_choice = if args.theme_file.is_some() && theme_file.is_some() {
+            ThemeChoice::File
+        } else {
+            layout
+                .preferences
+                .theme
+                .as_deref()
+                .and_then(|id| ThemeChoice::from_id(id, theme_file.is_some()))
+                .unwrap_or(if theme_file.is_some() {
+                    ThemeChoice::File
+                } else {
+                    ThemeChoice::System
+                })
+        };
         let mut app = Self {
             args,
+            agent_homes,
             snapshot: None,
             scanning: false,
             scan_error: None,
             filters: Filters::default(),
+            init_dialog: None,
             tag_state: TagState::new(
                 (!cfg!(test))
                     .then(forgebraid_core::tags::default_path)
@@ -305,11 +345,7 @@ impl App {
             create_notice: None,
             activity: HashMap::new(),
             empty_activity: ProjectActivity::default(),
-            theme_choice: if theme_file.is_some() {
-                ThemeChoice::File
-            } else {
-                ThemeChoice::System
-            },
+            theme_choice,
             theme_file,
             system_theme: Default::default(),
             file_theme,
@@ -320,6 +356,22 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.init_dialog.is_some()
+            && matches!(
+                message,
+                Message::Refresh
+                    | Message::Tree(_)
+                    | Message::FocusSearch
+                    | Message::Select(_)
+                    | Message::Tab(_)
+                    | Message::Project(..)
+                    | Message::Manage(_)
+                    | Message::Settings(SettingsMessage::Open | SettingsMessage::OpenEditor)
+                    | Message::Tags(TagMessage::Open | TagMessage::EditProject(_))
+            )
+        {
+            return Task::none();
+        }
         if self.file_editor.is_some()
             && matches!(
                 message,
@@ -334,6 +386,7 @@ impl App {
         match message {
             Message::File(message) => return self.update_file(message),
             Message::Tags(message) => return self.update_tags(message),
+            Message::InitAgents(message) => return self.update_init_agents(message),
             Message::Splitter(action) => {
                 if self.layout.update(action) {
                     return self.save_layout();
@@ -361,6 +414,7 @@ impl App {
             }
             Message::Search(value) => self.filters.search = value,
             Message::Kind(kind) => self.filters.kind = kind,
+            Message::NoAgents(enabled) => self.filters.no_agents = enabled,
             Message::Group(group) => self.filters.group = group,
             Message::Hosting(host) => self.filters.hosting = host,
             Message::GitFilter(filter, enabled) => *self.filters.git_mut(filter) = enabled,
@@ -406,9 +460,25 @@ impl App {
                 self.system_theme = mode;
                 return Task::none();
             }
-            Message::Theme(choice) => {
-                self.theme_choice = choice;
+            Message::ToggleThemePicker => {
+                if let Some(settings) = &mut self.settings {
+                    settings.theme_picker = !settings.theme_picker;
+                }
                 return Task::none();
+            }
+            Message::Theme(choice) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.theme_picker = false;
+                }
+                let id = choice.id();
+                self.theme_choice = choice;
+                if self.layout.preferences.theme.as_deref() == Some(id)
+                    && self.layout_error.is_none()
+                {
+                    return Task::none();
+                }
+                self.layout.preferences.theme = Some(id.to_owned());
+                return self.save_layout();
             }
             Message::ThemeLoaded(Ok(theme)) => {
                 self.file_theme = Some(theme);
@@ -447,12 +517,24 @@ impl App {
                 }
                 return Task::none();
             }
-            Message::RefreshLaunchedAgent(path, revision) if revision == self.config_revision => {
+            Message::RefreshLaunchedAgent(path, revision)
+                if revision == self.config_revision
+                    && self
+                        .init_dialog
+                        .as_ref()
+                        .is_none_or(|dialog| dialog.path != path) =>
+            {
                 if let Some(activity) = self.activity.get_mut(&path)
                     && !activity.hub.loading
                     && let Some(snapshot) = self.snapshot.as_ref()
                 {
-                    return start_hub_load(path, revision, activity, snapshot.config.clone());
+                    return start_hub_load(
+                        path,
+                        revision,
+                        activity,
+                        snapshot.config.clone(),
+                        self.agent_homes.clone(),
+                    );
                 }
                 return Task::none();
             }
@@ -498,7 +580,7 @@ impl App {
             }
             Message::WaitForOperations => {
                 self.close_warning = None;
-                return Task::none();
+                return self.load_visible_hub();
             }
             Message::CloseAnyway(id) if self.close_warning == Some(id) && !self.blocks_close() => {
                 if self.confirm_settings_discard(DiscardTarget::Window(id, true))
@@ -609,6 +691,7 @@ impl App {
 
     pub fn visible_card_project(&self) -> Option<&Project> {
         if self.management.is_none()
+            && self.init_dialog.is_none()
             && !self.tag_state.managing
             && self.close_warning.is_none()
             && self.settings.is_none()
@@ -620,12 +703,19 @@ impl App {
         }
     }
 
+    pub fn without_agents(&self, path: &Path) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.without_agents.contains(path))
+    }
+
     pub fn can_refresh(&self) -> bool {
         !self.scanning
     }
 
     pub fn has_project_operations(&self) -> bool {
         self.tag_state.saving()
+            || self.initializing_agents()
             || self
                 .activity
                 .values()
@@ -664,6 +754,9 @@ impl App {
             .collect::<Vec<_>>();
         if let Some(label) = self.management_operation() {
             running.push(label.into());
+        }
+        if self.initializing_agents() {
+            running.push("Initializing AI agents".into());
         }
         if self.saving_settings() {
             running.push("Saving settings".into());
@@ -706,6 +799,7 @@ impl App {
         self.visible =
             catalogue::matching_indices(self.projects(), &self.placements, &self.filters);
         if self.filters.tags.is_empty()
+            && !self.filters.no_agents
             && let Some(path) = &self.pinned_path
             && let Some(index) = self
                 .projects()
@@ -715,15 +809,18 @@ impl App {
         {
             self.visible.insert(0, index);
         }
-        if !self.filters.tags.is_empty()
+        if (self.filters.no_agents || !self.filters.tags.is_empty())
             && let Some(snapshot) = &self.snapshot
         {
             let projects = &snapshot.catalogue.projects;
             self.visible.retain(|&index| {
-                self.filters
-                    .tags
-                    .iter()
-                    .all(|tag| self.tag_state.data.tags.has(&projects[index].path, tag))
+                let path = &projects[index].path;
+                (!self.filters.no_agents || snapshot.without_agents.contains(path))
+                    && self
+                        .filters
+                        .tags
+                        .iter()
+                        .all(|tag| self.tag_state.data.tags.has(path, tag))
             });
         }
         if let Some(snapshot) = &self.snapshot {
@@ -789,7 +886,8 @@ impl App {
             .collect();
         self.scan_error = None;
         let args = self.args.clone();
-        Task::perform(scan_catalogue(args), Message::Scanned)
+        let claude_home = self.agent_homes.as_ref().map(|homes| homes.claude.clone());
+        Task::perform(scan_catalogue(args, claude_home), Message::Scanned)
     }
 
     fn finish_scan(&mut self, result: Result<Arc<Snapshot>, String>) -> Task<Message> {
@@ -1037,6 +1135,7 @@ impl App {
                     self.config_revision,
                     activity,
                     snapshot.config.clone(),
+                    self.agent_homes.clone(),
                 );
             }
             ProjectMessage::ShowNonInteractive(enabled) => {
@@ -1060,6 +1159,7 @@ impl App {
                                     self.config_revision,
                                     activity,
                                     snapshot.config.clone(),
+                                    self.agent_homes.clone(),
                                 );
                             }
                             return Task::none();
@@ -1069,8 +1169,9 @@ impl App {
                 } else {
                     let target = path.clone();
                     activity.opening_agent = request.launches_agent();
+                    let homes = self.agent_homes.clone();
                     return start_open(path, self.config_revision, activity, move || {
-                        request.run(&target, &snapshot.config)
+                        request.run(&target, &snapshot.config, homes.as_ref())
                     });
                 }
             }
@@ -1085,8 +1186,9 @@ impl App {
                 {
                     let target = path.clone();
                     activity.opening_agent = request.launches_agent();
+                    let homes = self.agent_homes.clone();
                     return start_open(path, self.config_revision, activity, move || {
-                        request.run(&target, &snapshot.config)
+                        request.run(&target, &snapshot.config, homes.as_ref())
                     });
                 }
             }
@@ -1240,11 +1342,14 @@ fn start_hub_load(
     revision: u64,
     activity: &mut ProjectActivity,
     config: Config,
+    homes: Option<AgentHomes>,
 ) -> Task<Message> {
     activity.hub.loading = true;
     let target = path.clone();
     Task::perform(
-        worker::run("load agent hub", move || agent_hub::load(&target, &config)),
+        worker::run("load agent hub", move || {
+            agent_hub::load(&target, &config, homes.as_ref())
+        }),
         move |result| Message::HubLoaded(path.clone(), revision, result.and_then(|result| result)),
     )
 }
@@ -1304,9 +1409,9 @@ fn start_git(
     )
 }
 
-async fn scan_catalogue(args: Args) -> Result<Arc<Snapshot>, String> {
+async fn scan_catalogue(args: Args, claude_home: Option<PathBuf>) -> Result<Arc<Snapshot>, String> {
     scan_with_timeout(Duration::from_secs(args.scan_timeout_secs), move || {
-        load_catalogue(args)
+        load_catalogue(args, claude_home.as_deref())
     })
     .await
 }
@@ -1332,13 +1437,19 @@ fn load_config(args: &Args) -> Result<Config> {
     })
 }
 
-fn load_catalogue(args: Args) -> Result<Snapshot> {
+fn load_catalogue(args: Args, claude_home: Option<&Path>) -> Result<Snapshot> {
     let config = load_config(&args)?;
     let root = args
         .root
         .or_else(|| config.resolved_projects_root())
         .context("Pass --root or set projects_root in the config.")?;
     let catalogue = scan(&root, &config, &ScanOptions::default())?;
+    let without_agents = catalogue
+        .projects
+        .iter()
+        .filter(|project| forgebraid_core::create::without_agents(project, claude_home))
+        .map(|project| project.path.clone())
+        .collect();
     let source = config.resolved_source_dir(management::built_from());
     let self_source = forgebraid_core::selfbuild::is_source(&source)
         .then(|| source.canonicalize().ok())
@@ -1346,6 +1457,7 @@ fn load_catalogue(args: Args) -> Result<Snapshot> {
     Ok(Snapshot {
         self_source,
         catalogue,
+        without_agents,
         written_root: references::absolute(&root),
         config,
     })
@@ -1382,7 +1494,7 @@ mod tests {
         fs::write(project.join(".project.toml"), "").unwrap();
         let mut args = test_args(temp.path());
         args.config = Some(config);
-        let snapshot = load_catalogue(args.clone()).unwrap();
+        let snapshot = load_catalogue(args.clone(), None).unwrap();
         let path = snapshot.catalogue.projects[0].path.clone();
         let (mut app, _) = App::new(args, None);
         let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
@@ -1596,12 +1708,12 @@ mod tests {
             scan_timeout_secs: 120,
         };
         assert_eq!(
-            load_catalogue(args.clone()).unwrap().catalogue.root,
+            load_catalogue(args.clone(), None).unwrap().catalogue.root,
             configured.canonicalize().unwrap()
         );
         args.root = Some(override_root.clone());
         assert_eq!(
-            load_catalogue(args).unwrap().catalogue.root,
+            load_catalogue(args, None).unwrap().catalogue.root,
             override_root.canonicalize().unwrap()
         );
     }
@@ -1630,7 +1742,7 @@ mod tests {
         };
         let (mut app, _task) = App::new(args.clone(), None);
         let _ = app.update(Message::Scanned(Ok(Arc::new(
-            load_catalogue(args.clone()).unwrap(),
+            load_catalogue(args.clone(), None).unwrap(),
         ))));
         let _ = app.update(Message::Select(gamma.clone()));
         assert_eq!(app.selected().unwrap().path, gamma);
@@ -1644,7 +1756,7 @@ mod tests {
 
         let alpha = create_project("alpha");
         let _ = app.update(Message::Scanned(Ok(Arc::new(
-            load_catalogue(args.clone()).unwrap(),
+            load_catalogue(args.clone(), None).unwrap(),
         ))));
         assert_eq!(app.selected().unwrap().path, gamma);
 
@@ -1654,7 +1766,7 @@ mod tests {
 
         fs::remove_dir_all(gamma).unwrap();
         let _ = app.update(Message::Scanned(Ok(Arc::new(
-            load_catalogue(args).unwrap(),
+            load_catalogue(args, None).unwrap(),
         ))));
         assert_eq!(app.selected().unwrap().path, alpha);
     }
@@ -1690,7 +1802,7 @@ mod tests {
             theme_file: None,
             scan_timeout_secs: 120,
         };
-        let original = Arc::new(load_catalogue(args.clone()).unwrap());
+        let original = Arc::new(load_catalogue(args.clone(), None).unwrap());
         let (mut app, _task) = App::new(args.clone(), None);
         let _ = app.update(Message::Scanned(Ok(original.clone())));
         let _ = app.update(Message::Refresh);
@@ -1713,7 +1825,7 @@ mod tests {
 
         let _ = app.update(Message::Refresh);
         assert!(app.scan_error.is_none());
-        let latest = runtime.block_on(scan_catalogue(args));
+        let latest = runtime.block_on(scan_catalogue(args, None));
         assert!(latest.is_ok());
         let _ = app.update(Message::Scanned(latest));
         assert!(app.can_refresh());
@@ -1738,7 +1850,7 @@ mod tests {
             theme_file: None,
             scan_timeout_secs: 120,
         };
-        let mut snapshot = load_catalogue(args.clone()).unwrap();
+        let mut snapshot = load_catalogue(args.clone(), None).unwrap();
         let alpha = snapshot.catalogue.projects[0].path.clone();
         let beta = snapshot.catalogue.projects[1].path.clone();
         let status = forgebraid_core::git::Status {
@@ -1814,7 +1926,7 @@ mod tests {
             theme_file: None,
             scan_timeout_secs: 120,
         };
-        let mut snapshot = load_catalogue(args.clone()).unwrap();
+        let mut snapshot = load_catalogue(args.clone(), None).unwrap();
         let path = snapshot.catalogue.projects[0].path.clone();
         let git = GitState {
             checkout: CheckoutKind::Repository,
@@ -1913,7 +2025,11 @@ mod tests {
     }
 
     pub(super) fn test_scan(app: &mut App) {
-        let snapshot = load_catalogue(app.args.clone()).unwrap();
+        let snapshot = load_catalogue(
+            app.args.clone(),
+            app.agent_homes.as_ref().map(|homes| homes.claude.as_path()),
+        )
+        .unwrap();
         let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
     }
 
@@ -2519,7 +2635,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = marked_project(dir.path(), "tool");
         let (mut app, _) = App::new(test_args(dir.path()), None);
-        let mut snapshot = load_catalogue(app.args.clone()).unwrap();
+        let mut snapshot = load_catalogue(
+            app.args.clone(),
+            app.agent_homes.as_ref().map(|homes| homes.claude.as_path()),
+        )
+        .unwrap();
         snapshot.catalogue.projects[0].ownership = Some(Ownership::Work);
         let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
         assert_eq!(ProjectKind::of(app.selected().unwrap()), ProjectKind::Work);
@@ -2944,7 +3064,11 @@ mod tests {
         .save(args.default_config.as_deref().unwrap())
         .unwrap();
         let (mut app, _) = App::new(args, None);
-        let mut snapshot = load_catalogue(app.args.clone()).unwrap();
+        let mut snapshot = load_catalogue(
+            app.args.clone(),
+            app.agent_homes.as_ref().map(|homes| homes.claude.as_path()),
+        )
+        .unwrap();
         let url = "https://example.org/alice/tool.git";
         snapshot.catalogue.projects[0].git = Some(GitState {
             checkout: CheckoutKind::Repository,

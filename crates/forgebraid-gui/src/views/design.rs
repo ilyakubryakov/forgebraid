@@ -99,10 +99,7 @@ pub fn status_line_on<'a>(
     label: impl iced::widget::text::IntoFragment<'a>,
     size: u32,
 ) -> Element<'a, Message> {
-    let color = move |theme: &Theme| {
-        let pair = face.pair(theme);
-        blend(pair.text, pair.color, 0.26)
-    };
+    let color = move |theme: &Theme| face.muted_foreground(theme);
     row![
         icon.draw(BODY, color),
         text(label)
@@ -226,7 +223,7 @@ pub fn input<'a>(placeholder: &str, value: &str) -> text_input::TextInput<'a, Me
 fn field_border(theme: &Theme, focused: bool, hovered: bool) -> Border {
     let palette = theme.extended_palette();
     let color = if focused {
-        palette.primary.base.color
+        Face::Workspace.role_ink(theme, palette.primary.base.color)
     } else if hovered {
         palette.background.strongest.color
     } else {
@@ -307,6 +304,20 @@ impl Face {
         self.pair(theme).text
     }
 
+    pub fn muted_foreground(self, theme: &Theme) -> Color {
+        let pair = self.pair(theme);
+        self.role_ink(theme, blend(pair.text, pair.color, 0.26))
+    }
+
+    pub fn role_ink(self, theme: &Theme, color: Color) -> Color {
+        let background = self.pair(theme).color;
+        if color.relative_contrast(background) >= 3.0 {
+            color
+        } else {
+            Pair::new(background, color).text
+        }
+    }
+
     pub fn button(self, theme: &Theme, status: button::Status) -> button::Style {
         let pair = self.pair(theme);
         let background = match status {
@@ -378,7 +389,12 @@ fn emphasized(theme: &Theme, status: button::Status, face: Face, color: Color) -
         button::Status::Hovered => 0.21,
         button::Status::Pressed => 0.28,
     };
-    style.background = Some(blend(background, color, amount).into());
+    let fill = blend(background, color, amount);
+    style.background = Some(fill.into());
+    if status != button::Status::Disabled && style.text_color.relative_contrast(fill) < 4.5 {
+        style.text_color =
+            crate::theme::ensure_text_contrast(Pair::new(fill, style.text_color)).text;
+    }
     style.border = style
         .border
         .width(1)
@@ -407,7 +423,7 @@ fn scroll_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style 
         border: Border::default(),
         scroller: scrollable::Scroller {
             background: if dragged {
-                palette.primary.base.color
+                Face::Workspace.role_ink(theme, palette.primary.base.color)
             } else {
                 let base = palette.background.base;
                 blend(base.color, base.text, if hovered { 0.43 } else { 0.29 })
@@ -444,8 +460,12 @@ fn scroll_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style 
 }
 
 pub fn accent_rule(theme: &Theme) -> rule::Style {
+    accent_rule_on(theme, Face::Workspace)
+}
+
+pub fn accent_rule_on(theme: &Theme, face: Face) -> rule::Style {
     rule::Style {
-        color: theme.extended_palette().primary.base.color,
+        color: face.role_ink(theme, theme.extended_palette().primary.base.color),
         ..rule::default(theme)
     }
 }
@@ -548,6 +568,45 @@ mod tests {
     use iced::theme::palette::Extended;
 
     use super::*;
+
+    #[test]
+    fn bundled_palettes_keep_status_icons_and_diff_highlights_readable() {
+        use crate::theme::ThemeChoice;
+
+        for choice in [true, false]
+            .into_iter()
+            .flat_map(ThemeChoice::bundled_options)
+        {
+            let theme = choice.resolve(None).unwrap();
+            let palette = theme.palette();
+            for face in [Face::Workspace, Face::Panel, Face::Selection] {
+                let background = face.pair(&theme).color;
+                for color in [
+                    palette.primary,
+                    palette.success,
+                    palette.warning,
+                    palette.danger,
+                ] {
+                    let ink = face.role_ink(&theme, color);
+                    assert!(
+                        ink.relative_contrast(background) >= 3.0,
+                        "{choice}: {color:?}"
+                    );
+                }
+                assert!(
+                    face.muted_foreground(&theme).relative_contrast(background) >= 3.0,
+                    "{choice}"
+                );
+            }
+            for tone in [Tone::Accent, Tone::Success, Tone::Warning, Tone::Danger] {
+                let pair = tone.pair(&theme);
+                assert!(
+                    pair.text.relative_contrast(pair.color) >= 4.5,
+                    "{choice}: {pair:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn contrasting_panel_and_selection_keep_controls_readable() {

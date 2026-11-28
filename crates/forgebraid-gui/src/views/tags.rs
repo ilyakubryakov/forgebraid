@@ -28,7 +28,7 @@ pub(super) fn tone(theme: &Theme, colour: Option<Colour>) -> Pair {
         Colour::Pink => blend(primary, danger, 0.75),
         Colour::Grey => return palette.background.weak,
     };
-    Pair::new(blend(base.color, accent, 0.32), base.text)
+    crate::theme::ensure_text_contrast(Pair::new(blend(base.color, accent, 0.32), base.text))
 }
 
 pub(super) fn chip(label: impl Into<String>, colour: Option<Colour>) -> Element<'static, Message> {
@@ -437,9 +437,16 @@ mod tests {
                 ..Palette::DARK
             },
         );
-        for theme in [&Theme::Light, &Theme::Dark, &imported] {
+        let bundled = [true, false]
+            .into_iter()
+            .flat_map(crate::theme::ThemeChoice::bundled_options)
+            .map(|choice| choice.resolve(None).expect("bundled theme"));
+        for theme in [Theme::Light, Theme::Dark, imported.clone()]
+            .into_iter()
+            .chain(bundled)
+        {
             for colour in Colour::ALL.map(Some).into_iter().chain([None]) {
-                let pair = tone(theme, colour);
+                let pair = tone(&theme, colour);
                 assert!(
                     pair.text.relative_contrast(pair.color) >= 4.5,
                     "{theme:?} {colour:?}"

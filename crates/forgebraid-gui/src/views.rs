@@ -1,6 +1,7 @@
 mod design;
 mod file_editor;
 mod icons;
+mod init_agents;
 mod management;
 mod project;
 mod settings;
@@ -58,6 +59,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
         )
         .center(Fill)
         .into();
+    }
+    if app.init_dialog.is_some() {
+        return init_agents::dialog(app);
     }
     if let Some(screen) = &app.management {
         return management::view(app, screen);
@@ -159,6 +163,12 @@ fn sidebar(app: &App) -> Element<'_, Message> {
                 "Work",
                 app.filters.kind == ProjectKind::Work,
                 Message::Kind(ProjectKind::Work)
+            ),
+            chip(
+                Icon::Agent,
+                "No agents",
+                app.filters.no_agents,
+                Message::NoAgents(!app.filters.no_agents)
             ),
             chip(
                 Icon::Filters,
@@ -362,6 +372,7 @@ fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Messa
     } else {
         heading(&node.name, BODY)
     };
+    let without_agents = project.is_some_and(|project| app.without_agents(&project.path));
     let tags = &app.tag_state.data.tags;
     let names = project.map_or_else(Vec::new, |project| tags.of(&project.path));
     let labels = names
@@ -374,6 +385,7 @@ fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Messa
             label.wrapping(Wrapping::None),
             labels
         )),
+        without_agents.then(|| Icon::Agent.draw(SMALL, move |theme| face.muted_foreground(theme))),
         (branch && (project.is_none() || !expanded)).then(|| mono_text(node.projects.to_string())),
         project
             .filter(|project| ProjectKind::of(project) == ProjectKind::Work)
@@ -390,14 +402,18 @@ fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Messa
         .style(move |theme, status| face.button(theme, status))
         .on_press(Message::Tree(TreeAction::Click(node.relative.clone())));
     let path = node.relative.display();
-    let hint = if names.is_empty() {
-        path.to_string()
-    } else {
-        format!("{path}\nTags: {}", names.join(", "))
-    };
+    let mut hint = path.to_string();
+    if without_agents {
+        hint.push_str("\nNo agents");
+    }
+    if !names.is_empty() {
+        hint.push_str(&format!("\nTags: {}", names.join(", ")));
+    }
     let item = with_hint(item, mono_text(hint), tooltip::Position::Right);
     let rail: Element<'a, Message> = if selected {
-        rule::vertical(2).style(accent_rule).into()
+        rule::vertical(2)
+            .style(|theme| accent_rule_on(theme, Face::Selection))
+            .into()
     } else {
         space::horizontal().width(2).into()
     };
@@ -430,7 +446,7 @@ fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Messa
             style = style.border(
                 iced::border::rounded(3)
                     .width(1)
-                    .color(palette.primary.base.color),
+                    .color(Face::Panel.role_ink(theme, palette.primary.base.color)),
             );
         }
         style

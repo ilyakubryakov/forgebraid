@@ -8,7 +8,9 @@ the workspace scrolls.
   for the sidebar and toolbar, and its selection for the active row. Blend secondary text
   toward the background. Reserve the accent for selection indicators, focus and the primary
   action. Use the success, warning and danger roles for meaningful status. Check light, dark
-  and imported palettes.
+  and imported palettes. Group bundled palettes by their declared dark or light mode.
+  Preserve the source colors and derive readable text and icon tones for badges,
+  tag chips and diff highlights.
 - **Type.** Use 12 px for metadata, buttons and technical text, 14 px for body and labels,
   16 px for section headings and 24 px for workspace titles. Use monospace for paths,
   commands, refs, errors and diffs. Wrap detail text. Clip long paths and tree labels to
@@ -22,6 +24,10 @@ the workspace scrolls.
   the selection surface across the active tree row. Keep scrollbars slim and draw their
   thumb from the palette. A diff has a file list and a scrollable patch. Highlight
   additions, removals and hunk headers with semantic color and keep the patch markers visible.
+- **Agent setup.** Use a muted agent icon with a "No agents" tooltip for projects
+  without setup or Claude Code history. Put the "No agents" filter next to
+  ownership. Show the setup plan in the initialization dialog and name work
+  repositories in the confirmation before writing.
 - **Project tags.** Derive tag fills from the active palette's semantic roles and choose
   a readable foreground for each fill. Put tag chips after the project name. Use the
   available row width to decide how many fit, collapse extra tags into `+N`, and show all

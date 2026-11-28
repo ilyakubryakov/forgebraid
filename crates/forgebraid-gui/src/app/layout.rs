@@ -24,6 +24,7 @@ pub enum Splitter {
 pub(super) struct Preferences {
     sidebar_width: f32,
     pub built_in_editor: bool,
+    pub theme: Option<String>,
 }
 
 impl Default for Preferences {
@@ -31,6 +32,7 @@ impl Default for Preferences {
         Self {
             sidebar_width: DEFAULT_WIDTH,
             built_in_editor: false,
+            theme: None,
         }
     }
 }
