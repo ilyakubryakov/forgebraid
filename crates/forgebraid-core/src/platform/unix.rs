@@ -201,6 +201,12 @@ pub fn check_replaceable(target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolving a path on Unix reads only directories and links, never opening what it
+/// names, so there is nothing to refuse before it.
+pub fn resolves_to_files(_path: &Path) -> bool {
+    true
+}
+
 /// Puts `temporary` in place of `target`, replacing it if it exists.
 pub fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
     std::fs::rename(temporary, target)
