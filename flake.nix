@@ -50,6 +50,7 @@
           ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
           nativeCheckInputs = [ pkgs.git ];
+          env.FORGEBRAID_PACKAGED = "1";
           # The tests create git repositories and agent folders in temporary trees.
           preCheck = ''
             export HOME=$TMPDIR

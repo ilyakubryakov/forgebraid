@@ -95,6 +95,10 @@ impl Toolchain {
 pub enum BuildError {
     #[error("{0} is not the ForgeBraid source (no workspace with forgebraid-core)")]
     NotSource(PathBuf),
+    #[error(
+        "this build was installed from a package and knows no source folder: set source_dir in the config to a ForgeBraid checkout"
+    )]
+    NoSource,
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -249,6 +253,9 @@ fn same_dir(left: &Path, right: &Path) -> bool {
 
 impl Builder {
     pub fn rebuild(&self) -> Result<Installed, BuildError> {
+        if self.source.as_os_str().is_empty() {
+            return Err(BuildError::NoSource);
+        }
         if !is_source(&self.source) {
             return Err(BuildError::NotSource(self.source.clone()));
         }

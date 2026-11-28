@@ -22,6 +22,7 @@ build() {
   cd "$pkgname-@VERSION@"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  export FORGEBRAID_PACKAGED=1
   cargo build --frozen --release -p forgebraid-cli -p forgebraid-gui
 }
 

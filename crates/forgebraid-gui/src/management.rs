@@ -926,7 +926,12 @@ pub struct BuildSuccess {
     pub log: Option<String>,
 }
 
+/// The checkout this binary was built from. Packaged builds (FORGEBRAID_PACKAGED set
+/// at build time) do not embed the build machine's path and have no default source.
 pub fn built_from() -> &'static Path {
+    if option_env!("FORGEBRAID_PACKAGED").is_some() {
+        return Path::new("");
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)

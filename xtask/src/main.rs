@@ -226,6 +226,7 @@ fn linux(
             Command::new("cargo")
                 .current_dir(root)
                 .env("CARGO_TARGET_DIR", &target_dir)
+                .env("FORGEBRAID_PACKAGED", "1")
                 .args(["zigbuild", "--locked", "--release", "--target"])
                 .arg(format!("{triple}.{GLIBC}"))
                 .args(["-p", "forgebraid-cli", "-p", "forgebraid-gui"]),
