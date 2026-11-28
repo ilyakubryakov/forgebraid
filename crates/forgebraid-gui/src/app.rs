@@ -1,3 +1,4 @@
+mod context_menu;
 mod desktop;
 mod file_editor;
 mod init_agents;
@@ -7,11 +8,16 @@ mod layout;
 mod theme_tests;
 pub use file_editor::{EditorDestination, FileEditor, FileMessage, FilePending};
 mod operations;
+mod removal;
 pub use layout::Splitter;
 mod settings;
 mod tags;
 mod tree;
 
+pub use context_menu::{
+    MENU_MAX_HEIGHT, MENU_ROW_HEIGHT, MENU_SCROLL, Menu, MenuAction, MenuMessage, MenuRow,
+    is_menu_key,
+};
 pub use tags::{ADD_TAG_INPUT, TagMessage, TagState, TagTarget};
 
 pub use settings::{
@@ -47,7 +53,7 @@ use crate::catalogue::{
 use crate::management;
 use crate::project_actions::{
     self, CommitTarget, Confirmation, ConfirmationAction, GitAction, GitCompletion, GitOutcome,
-    OpenAction, ProjectActivity, PushTarget, Revision, display_error,
+    NetworkAction, OpenAction, ProjectActivity, PushTarget, Revision, display_error,
 };
 use crate::theme::{self, ThemeChoice};
 use crate::tray;
@@ -75,6 +81,8 @@ pub enum Message {
     Agent(Agent, bool),
     Tree(TreeAction),
     FocusSearch,
+    Escape,
+    ContextMenu(MenuMessage),
     FilterOptions,
     Tab(ProjectTab),
     Settings(SettingsMessage),
@@ -197,6 +205,7 @@ pub struct App {
     pub tree: Vec<Node>,
     pub tree_state: tree::TreeState,
     pub filter_options: bool,
+    pub context_menu: Option<Menu>,
     pub tab: ProjectTab,
     pub settings: Option<Settings>,
     pub file_editor: Option<FileEditor>,
@@ -216,6 +225,7 @@ pub struct App {
     pub hosts: Vec<HostingFilter>,
     visible: Vec<usize>,
     selected: Option<usize>,
+    selection_cleared: bool,
     preferred_path: Option<PathBuf>,
     pinned_path: Option<PathBuf>,
     selection_epoch: u64,
@@ -319,6 +329,7 @@ impl App {
             tree: Vec::new(),
             tree_state: tree::TreeState::default(),
             filter_options: false,
+            context_menu: None,
             tab: ProjectTab::default(),
             settings: None,
             file_editor: None,
@@ -341,6 +352,7 @@ impl App {
             hosts: vec![HostingFilter::All],
             visible: Vec::new(),
             selected: None,
+            selection_cleared: false,
             preferred_path: None,
             pinned_path: None,
             selection_epoch: 0,
@@ -435,6 +447,20 @@ impl App {
             Message::Agent(agent, false) => self.filters.agents.retain(|item| *item != agent),
             Message::Tree(action) => return self.update_tree(action),
             Message::FocusSearch => return self.focus_search(),
+            Message::ContextMenu(message) => return self.update_context_menu(message),
+            Message::Escape => {
+                if self.context_menu.is_some() {
+                    return self.update_context_menu(MenuMessage::Dismiss);
+                }
+                if let Some(settings) = &self.settings {
+                    return self.update_settings(if settings.discard.is_some() {
+                        SettingsMessage::KeepEditing
+                    } else {
+                        SettingsMessage::Back
+                    });
+                }
+                return Task::none();
+            }
             Message::FilterOptions => {
                 self.filter_options = !self.filter_options;
                 return Task::none();
@@ -453,6 +479,12 @@ impl App {
                     .copied()
                     .find(|&i| self.projects()[i].path == path);
                 if next.is_some() {
+                    let leaving_settings = self.settings.is_some();
+                    if leaving_settings
+                        && !self.try_leave_settings(DiscardTarget::Select(path.clone()))
+                    {
+                        return Task::none();
+                    }
                     if next != self.selected {
                         if self.file_editor.is_some() {
                             return self.editor_navigation(Message::Select(path));
@@ -463,6 +495,9 @@ impl App {
                         return Task::batch([reset_details_scroll(), self.load_visible_hub()]);
                     }
                     self.remember_selection(path);
+                    if leaving_settings {
+                        return self.load_visible_hub();
+                    }
                 }
                 return Task::none();
             }
@@ -725,6 +760,7 @@ impl App {
 
     pub fn can_refresh(&self) -> bool {
         !self.scanning
+            && !matches!(&self.management, Some(management::Screen::Remove(dialog)) if dialog.removing)
     }
 
     pub fn has_project_operations(&self) -> bool {
@@ -792,6 +828,7 @@ impl App {
     }
 
     fn selection_changed(&mut self) {
+        self.context_menu = None;
         self.selection_epoch += 1;
         for activity in self.activity.values_mut() {
             activity.confirmation = None;
@@ -810,6 +847,16 @@ impl App {
         if !self.hosts.contains(&self.filters.hosting) {
             self.filters.hosting = HostingFilter::All;
         }
+    }
+
+    fn rebuild_catalogue(&mut self) {
+        self.placements = catalogue::placements(self.projects());
+        self.groups = catalogue::group_options(&self.placements);
+        self.update_hosts();
+        if !self.groups.contains(&self.filters.group) {
+            self.filters.group = GroupFilter::All;
+        }
+        self.rebuild_visible();
     }
 
     fn rebuild_visible(&mut self) {
@@ -865,6 +912,10 @@ impl App {
                     .iter()
                     .position(|project| &project.path == path)
             });
+            return;
+        }
+        if self.selection_cleared {
+            self.selected = None;
             return;
         }
         self.selected = self
@@ -960,19 +1011,14 @@ impl App {
                         .find(|project| project.path == path)
                 {
                     self.tree_state.reveal(&project.relative);
+                    self.selection_cleared = false;
                     self.preferred_path = Some(path.clone());
                     self.pinned_path = Some(path);
                 }
                 self.snapshot = Some(snapshot);
                 self.prune_recent();
                 self.refresh_remote_suggestions();
-                self.placements = catalogue::placements(self.projects());
-                self.groups = catalogue::group_options(&self.placements);
-                self.update_hosts();
-                if !self.groups.contains(&self.filters.group) {
-                    self.filters.group = GroupFilter::All;
-                }
-                self.rebuild_visible();
+                self.rebuild_catalogue();
                 if self.selected().map(|project| project.path.as_path()) != previous.as_deref() {
                     self.selection_changed();
                     scroll = reset_details_scroll();
@@ -1037,7 +1083,14 @@ impl App {
         let git_ready = activity.git_busy.is_none() && activity.confirmation.is_none();
         let mut action_to_start = None;
         match message {
-            ProjectMessage::Git(action) if git_ready => action_to_start = Some(action),
+            ProjectMessage::Git(action)
+                if git_ready && !matches!(action, GitAction::ConfirmedNetwork(_)) =>
+            {
+                if matches!(action, GitAction::Network(_)) {
+                    activity.git_confirmation_epoch = self.selection_epoch;
+                }
+                action_to_start = Some(action);
+            }
             ProjectMessage::Git(_) => {}
             ProjectMessage::CloseDiff => activity.diff = None,
             ProjectMessage::SelectDiffFile(index) => {
@@ -1084,7 +1137,7 @@ impl App {
                     .and_then(|git| git.status.as_ref())
                     .filter(|status| status.branch.is_some() && status.head.is_some())
                 {
-                    activity.push_selection_epoch = self.selection_epoch;
+                    activity.git_confirmation_epoch = self.selection_epoch;
                     action_to_start = Some(GitAction::PreparePush(PushTarget {
                         revision: Revision::from(status),
                         remote,
@@ -1289,10 +1342,19 @@ impl App {
                 activity.git_result = Some(Ok(format!("Committed {head}.")));
             }
             Ok(GitOutcome::PreparedPush(confirmation)) => {
-                if is_selected && activity.push_selection_epoch == self.selection_epoch {
+                if is_selected && activity.git_confirmation_epoch == self.selection_epoch {
                     activity.confirmation = Some(Confirmation::new(
                         id,
                         ConfirmationAction::Push(confirmation),
+                        Instant::now(),
+                    ));
+                }
+            }
+            Ok(GitOutcome::WorkNetwork(action)) => {
+                if is_selected && activity.git_confirmation_epoch == self.selection_epoch {
+                    activity.confirmation = Some(Confirmation::new(
+                        id,
+                        ConfirmationAction::WorkNetwork(action),
                         Instant::now(),
                     ));
                 }
@@ -1432,7 +1494,8 @@ fn start_git(
             | GitAction::Stage(_)
             | GitAction::Unstage(_)
             | GitAction::Commit(_)
-            | GitAction::Pull
+            | GitAction::Network(NetworkAction::Pull)
+            | GitAction::ConfirmedNetwork(NetworkAction::Pull)
     ) {
         activity.diff = None;
     }
@@ -1500,7 +1563,7 @@ fn load_catalogue(args: Args, claude_home: Option<&Path>) -> Result<Snapshot> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::OsStr;
     use std::fs;
 
@@ -1508,7 +1571,7 @@ mod tests {
 
     use super::*;
 
-    pub(super) fn test_args(root: &Path) -> Args {
+    pub(crate) fn test_args(root: &Path) -> Args {
         let mut args = Args::parse_from([
             OsStr::new("forgebraid"),
             OsStr::new("--root"),
@@ -1920,7 +1983,7 @@ mod tests {
         app.activity
             .entry(alpha.clone())
             .or_default()
-            .push_selection_epoch = epoch;
+            .git_confirmation_epoch = epoch;
         let _ = app.update(Message::Select(beta));
         let _ = app.update(Message::Select(alpha.clone()));
         let _ = app.update(Message::Project(
@@ -2056,14 +2119,14 @@ mod tests {
         assert!(confirmation.accepts(2, now + Duration::from_millis(500)));
         assert!(!confirmation.accepts(1, now + Duration::from_secs(1)));
     }
-    pub(super) fn marked_project(root: &Path, relative: &str) -> PathBuf {
+    pub(crate) fn marked_project(root: &Path, relative: &str) -> PathBuf {
         let project = root.join(relative);
         fs::create_dir_all(&project).unwrap();
         fs::write(project.join(".project.toml"), "").unwrap();
         forgebraid_core::canonicalize(project).unwrap()
     }
 
-    pub(super) fn test_scan(app: &mut App) {
+    pub(crate) fn test_scan(app: &mut App) {
         let snapshot = load_catalogue(
             app.args.clone(),
             app.agent_homes.as_ref().map(|homes| homes.claude.as_path()),
@@ -2134,10 +2197,12 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let mut task = into_stream(task).expect("worker task");
-            match task.next().await {
-                Some(Action::Output(message)) => message,
-                other => panic!("Expected a worker result, got {other:?}"),
+            while let Some(action) = task.next().await {
+                if let Action::Output(message) = action {
+                    return message;
+                }
             }
+            panic!("Expected a worker result");
         })
     }
 
@@ -2203,6 +2268,86 @@ mod tests {
         let config = Config::load(&path).unwrap();
         assert_eq!(config.tmux_socket.as_deref(), Some("local-edited"));
         assert_eq!(config.editor.as_deref().unwrap(), ["edit"]);
+    }
+
+    #[test]
+    fn settings_back_and_escape_leave_clean_preferences_applied() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _ = marked_project(dir.path(), "alpha");
+        let state_path = dir.path().join("gui.json");
+        let args = test_args(dir.path());
+        let original = "# Config\ntmux_socket = \"original\"\n";
+        let config_path = args.default_config.clone().unwrap();
+        fs::write(&config_path, original).unwrap();
+        let (mut app, _) = App::with_state(args.clone(), None, Some(state_path.clone()), None);
+        test_scan(&mut app);
+        edit_settings(&mut app, Edit::Open);
+        let theme = ThemeChoice::from_id("tokyo-night", false).unwrap();
+        let saved_theme = task_output(app.update(Message::Theme(theme)));
+        let _ = app.update(saved_theme);
+        let saved_editor = task_output(app.update(Message::Settings(Edit::ChooseCommand(
+            CommandKind::Editor,
+            CommandChoice::BuiltIn,
+        ))));
+        assert!(matches!(saved_editor, Message::LayoutSaved(_)));
+        let _ = app.update(saved_editor);
+        let draft = app.settings.as_ref().unwrap();
+        assert!(!draft.dirty());
+        assert!(!draft.can_save());
+        let _ = app.update(Message::Settings(Edit::Back));
+        assert!(app.settings.is_none());
+
+        edit_settings(&mut app, Edit::Open);
+        let _ = app.update(Message::Escape);
+        assert!(app.settings.is_none());
+        assert_eq!(fs::read_to_string(config_path).unwrap(), original);
+        let (restored, _) = App::with_state(args, None, Some(state_path), None);
+        assert_eq!(restored.theme_choice, theme);
+        assert!(restored.prefers_builtin_editor());
+    }
+
+    #[test]
+    fn switching_sidebar_projects_from_settings_prompts_before_selecting() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = marked_project(dir.path(), "alpha");
+        let beta = marked_project(dir.path(), "beta");
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+        edit_settings(&mut app, Edit::Open);
+        let _ = app.update(Message::Theme(
+            ThemeChoice::from_id("tokyo-night", false).unwrap(),
+        ));
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::TmuxSocket,
+            "draft".into(),
+        )));
+
+        let _ = app.update(Message::Escape);
+        assert!(matches!(
+            app.settings.as_ref().unwrap().discard,
+            Some(DiscardTarget::Settings)
+        ));
+        let _ = app.update(Message::Escape);
+        assert!(app.settings.as_ref().unwrap().discard.is_none());
+        let click = Message::Tree(TreeAction::Click("beta".into()));
+        let _ = app.update(click.clone());
+        assert!(matches!(
+            &app.settings.as_ref().unwrap().discard,
+            Some(DiscardTarget::Select(path)) if path == &beta
+        ));
+        assert_eq!(app.selected().unwrap().path, alpha);
+        let _ = app.update(Message::Settings(Edit::Discard));
+        assert!(app.settings.is_none());
+        assert_eq!(app.selected().unwrap().path, beta);
+        assert_eq!(app.theme_choice.id(), "tokyo-night");
+
+        edit_settings(&mut app, Edit::Open);
+        let _ = app.update(click);
+        assert!(app.settings.is_none());
     }
 
     #[test]

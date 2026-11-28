@@ -47,6 +47,7 @@ pub(super) fn chip(label: impl Into<String>, colour: Option<Colour>) -> Element<
 pub(super) fn filters<'a>(
     state: &'a TagState,
     selected: &std::collections::BTreeSet<String>,
+    manage: bool,
 ) -> Element<'a, Message> {
     let chips = row(state.data.tags.tags.iter().map(|(name, tag)| {
         let active = selected.contains(name);
@@ -88,8 +89,10 @@ pub(super) fn filters<'a>(
     column![
         (!state.data.tags.tags.is_empty())
             .then(|| { container(scroll_area(chips).height(Shrink)).max_height(92) }),
-        labeled_action(Icon::Settings, "Manage tags", BODY, Face::Panel)
-            .on_press(Message::Tags(Tag::Open)),
+        manage.then(
+            || labeled_action(Icon::Settings, "Manage tags", BODY, Face::Panel)
+                .on_press(Message::Tags(Tag::Open))
+        ),
         state.load_error.as_deref().map(|_| status_line_on(
             Face::Panel,
             Icon::Error,

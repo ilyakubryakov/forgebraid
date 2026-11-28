@@ -10,8 +10,8 @@ use iced::{Element, Fill, Font};
 
 use crate::app::{DIFF_SCROLL, Message, ProjectMessage};
 use crate::project_actions::{
-    Confirmation, ConfirmationAction, Diff, GitAction, ProjectActivity, display_diff_header,
-    is_diff_file_header, stage_file, unstage_file,
+    Confirmation, ConfirmationAction, Diff, GitAction, NetworkAction, ProjectActivity,
+    display_diff_header, is_diff_file_header, stage_file, unstage_file,
 };
 
 use super::action_button;
@@ -63,8 +63,16 @@ pub(super) fn panel<'a>(
                 "Staged diff",
                 GitAction::Diff(DiffScope::Staged)
             ),
-            git_button(Icon::Fetch, "Fetch", GitAction::Fetch),
-            git_button(Icon::Pull, "Pull (fast-forward only)", GitAction::Pull),
+            git_button(
+                Icon::Fetch,
+                "Fetch",
+                GitAction::Network(NetworkAction::Fetch)
+            ),
+            git_button(
+                Icon::Pull,
+                "Pull (fast-forward only)",
+                GitAction::Network(NetworkAction::Pull)
+            ),
         ]
         .spacing(8)
         .wrap(),
@@ -421,6 +429,12 @@ fn confirmation_view<'a>(
     ready: bool,
 ) -> Element<'a, Message> {
     let (summary, body, icon, label): (_, Element<'_, Message>, _, _) = match &confirmation.action {
+        ConfirmationAction::WorkNetwork(action) => (
+            format!("{} from a work project?", action.label()),
+            caption("This action may contact a remote with a work address or unavailable remote information.", BODY).into(),
+            if matches!(action, NetworkAction::Fetch) { Icon::Fetch } else { Icon::Pull },
+            "Confirm work remote",
+        ),
         ConfirmationAction::Push(push) => {
             let target = &push.target;
             let branch = target.revision.branch.as_deref().unwrap_or("Detached HEAD");

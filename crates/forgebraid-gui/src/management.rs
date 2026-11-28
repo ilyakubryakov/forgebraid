@@ -64,6 +64,7 @@ impl fmt::Display for CreateMode {
 
 pub enum Screen {
     Move(MoveDialog),
+    Remove(crate::removal::Dialog),
     New(NewDialog),
     Journal(JournalDialog),
     Builds(BuildDialog),
@@ -82,6 +83,9 @@ pub enum TextField {
 #[derive(Debug, Clone)]
 pub enum Message {
     Move(PathBuf),
+    Rename(PathBuf),
+    Remove(PathBuf),
+    Removal(crate::removal::Message),
     Adopt,
     New,
     Journal,
@@ -122,6 +126,7 @@ pub struct MoveDialog {
     pub from: Option<PathBuf>,
     pub old_path: String,
     pub adopt: bool,
+    pub rename: bool,
     pub mode: DestinationMode,
     pub group: String,
     pub name: String,
@@ -136,6 +141,9 @@ pub struct MoveDialog {
 
 impl MoveDialog {
     pub fn set_text(&mut self, field: TextField, value: String) {
+        if self.rename && !matches!(field, TextField::Name) {
+            return;
+        }
         match field {
             TextField::Group => self.group = value,
             TextField::Name => self.name = value,
@@ -158,10 +166,17 @@ impl MoveDialog {
             Some(path) => path.clone(),
             None => absolute_input(&self.old_path, "Enter the former project's absolute path.")?,
         };
-        let to = match self.mode {
-            DestinationMode::GroupAndName => root.join(relative_project(&self.group, &self.name)?),
-            DestinationMode::Path => {
-                absolute_input(&self.destination, "Enter an absolute destination path.")?
+        let to = if self.rename {
+            let parent = from.parent().ok_or("This project has no parent folder.")?;
+            parent.join(relative_project("", &self.name)?)
+        } else {
+            match self.mode {
+                DestinationMode::GroupAndName => {
+                    root.join(relative_project(&self.group, &self.name)?)
+                }
+                DestinationMode::Path => {
+                    absolute_input(&self.destination, "Enter an absolute destination path.")?
+                }
             }
         };
         if from == to {

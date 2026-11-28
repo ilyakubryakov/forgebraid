@@ -32,7 +32,9 @@ pub(super) fn view<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message
                             "Reload the saved settings and discard your edits.",
                         DiscardTarget::EditConfig =>
                             "Your unsaved form edits will be discarded before opening config.toml.",
-                        DiscardTarget::Settings | DiscardTarget::Recent(_) =>
+                        DiscardTarget::Settings
+                        | DiscardTarget::Recent(_)
+                        | DiscardTarget::Select(_) =>
                             "Your settings edits will be lost when you leave Settings.",
                     },
                     BODY,
@@ -212,15 +214,21 @@ pub(super) fn view<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message
     column![
         container(
             row![
+                header_action(Icon::Back, "Back").on_press_maybe(
+                    (draft.pending != Pending::Saving && draft.folder_picker.is_none())
+                        .then_some(Message::Settings(Edit::Back))
+                ),
                 heading("Settings", TITLE),
-                space::horizontal(),
                 header_action(Icon::Editor, "Edit config.toml").on_press_maybe(
                     (idle && draft.path.is_some()).then_some(Message::Settings(Edit::EditConfig))
                 ),
                 header_action(Icon::Rollback, "Revert")
                     .on_press_maybe(idle.then_some(Message::Settings(Edit::Revert))),
-                header_action(Icon::Back, "Cancel").on_press_maybe(
-                    (draft.pending != Pending::Saving).then_some(Message::Settings(Edit::Cancel))
+                header_action(Icon::Close, "Cancel").on_press_maybe(
+                    (draft.dirty()
+                        && draft.pending != Pending::Saving
+                        && draft.folder_picker.is_none())
+                    .then_some(Message::Settings(Edit::Cancel))
                 ),
                 header_action(Icon::Save, "Save")
                     .style(primary_header)
@@ -228,6 +236,7 @@ pub(super) fn view<'a>(app: &'a App, draft: &'a Settings) -> Element<'a, Message
             ]
             .spacing(8)
             .align_y(Vertical::Center)
+            .wrap()
         )
         .width(Fill)
         .padding([8, 16])

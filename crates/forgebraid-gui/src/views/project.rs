@@ -209,8 +209,18 @@ pub(super) fn card<'a>(
         .into(),
         ProjectTab::References => incoming_references(&project.path, activity),
     };
-    column![
+    let selected_row = app
+        .tree_state
+        .rows(&app.tree, app.filters.is_active())
+        .iter()
+        .any(|(node, _)| node.relative == project.relative);
+    let header = super::context_menu::target(
+        &project.path,
         container(header).padding([12, 16]).width(Fill),
+        !selected_row,
+    );
+    column![
+        header,
         hub::confirmation(&project.path, activity)
             .map(|prompt| container(prompt).padding([0, 16]).width(Fill)),
         container(tabs).padding([0, 12]).width(Fill),
@@ -439,7 +449,7 @@ fn incoming_references<'a>(path: &Path, activity: &'a ProjectActivity) -> Elemen
     section("Referenced by", column![button, report].spacing(8).into())
 }
 
-fn reference_results(report: &Report) -> Element<'_, Message> {
+pub(super) fn reference_results(report: &Report) -> Element<'_, Message> {
     let mut files = Column::new().spacing(8).width(Fill);
     for matches in report
         .references

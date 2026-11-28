@@ -115,6 +115,7 @@ impl App {
             || self.close_warning.is_some()
             || self.file_editor.is_some()
             || self.tag_state.managing
+            || self.context_menu.is_some()
         {
             Task::none()
         } else {
@@ -127,14 +128,10 @@ impl App {
             self.tree_state.viewport = Some(viewport);
             return Task::none();
         }
-        if self.settings.is_some()
-            || self.management.is_some()
-            || self.tag_state.managing
-            || self.close_warning.is_some()
-        {
+        if self.management.is_some() || self.tag_state.managing || self.close_warning.is_some() {
             return Task::none();
         }
-        if self.file_editor.is_some()
+        if (self.file_editor.is_some() || self.settings.is_some())
             && !matches!(action, TreeAction::Click(_) | TreeAction::Toggle(_))
         {
             return Task::none();
@@ -249,6 +246,9 @@ pub(super) fn keyboard_message(
     }
     if modifiers == Modifiers::COMMAND && key.to_latin(physical_key) == Some('w') {
         return Some(Message::File(FileMessage::Close));
+    }
+    if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+        return Some(Message::Escape);
     }
     if status != Status::Ignored || !modifiers.is_empty() {
         return None;

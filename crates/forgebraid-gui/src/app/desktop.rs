@@ -190,6 +190,7 @@ impl App {
     }
 
     pub(super) fn remember_selection(&mut self, path: PathBuf) {
+        self.selection_cleared = false;
         if let Some(relative) = self.selected().map(|project| project.relative.clone()) {
             self.desktop.tray.remember(path.clone(), &relative);
         }

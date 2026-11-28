@@ -106,3 +106,49 @@ fn the_projects_root_and_home_are_never_removed() {
     }
     assert!(root.join("group/tool").exists());
 }
+
+#[test]
+fn a_confirmed_plan_refuses_a_folder_that_changed_since() {
+    use forgebraid_core::remove::{RemoveError, RemoveRequest, plan, remove};
+    let dir = tempfile::tempdir().unwrap();
+    let root = forgebraid_core::canonicalize(dir.path()).unwrap();
+    let project = root.join("tool");
+    std::fs::create_dir_all(&project).unwrap();
+    let config = forgebraid_core::Config::default();
+    let request = RemoveRequest {
+        path: project.clone(),
+        projects_root: Some(root.clone()),
+        accept_partial_process_check: true,
+        confirmed: None,
+    };
+    let seen = plan(&request, &config);
+    git(&project, &["init", "-q"]);
+    std::fs::write(project.join("new.txt"), "x").unwrap();
+    let refused = remove(
+        &RemoveRequest {
+            confirmed: Some(seen.clone()),
+            ..request.clone()
+        },
+        &config,
+    );
+    assert!(
+        matches!(refused, Err(RemoveError::Changed(_))),
+        "{refused:?}"
+    );
+    assert!(project.exists());
+
+    std::fs::rename(&project, root.join("old")).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let replaced = remove(
+        &RemoveRequest {
+            confirmed: Some(seen),
+            ..request
+        },
+        &config,
+    );
+    assert!(
+        matches!(replaced, Err(RemoveError::Changed(_))),
+        "{replaced:?}"
+    );
+    assert!(project.exists());
+}

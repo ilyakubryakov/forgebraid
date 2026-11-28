@@ -6,6 +6,7 @@ mod app;
 mod catalogue;
 mod management;
 mod project_actions;
+mod removal;
 mod theme;
 mod tray;
 mod views;

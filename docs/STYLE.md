@@ -53,6 +53,11 @@ the workspace scrolls.
     RGBA:packaging/icons/forgebraid.rgba
   ```
 
+- **Project context menu.** Anchor to the pointer on right-click and to the selected row
+  with Menu or Shift+F10. Keep disabled items visible with a reason on hover. Put removal
+  in the danger zone and label the final action **Move to system trash**.
+- **Settings navigation.** Put Back in the header. Back, Escape and selecting a project
+  share the unsaved-config prompt. Preferences stored in `gui.json` apply immediately.
 - **System tray.** Use the packaged app icon. Put Open ForgeBraid, Settings, Rescan
   projects, and Recent projects before Quit. List up to five explicitly selected
   projects from the current session, most recent first, using catalogue-relative paths.

@@ -30,6 +30,7 @@ pub enum SettingsMessage {
     Open,
     OpenEditor,
     EditConfig,
+    Back,
     Cancel,
     Revert,
     ReloadKeepEdits,
@@ -84,6 +85,7 @@ pub enum DiscardTarget {
     EditConfig,
     Window(window::Id, bool),
     Recent(PathBuf),
+    Select(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +108,6 @@ pub struct Settings {
     pub builtin: bool,
     pub new_pattern: Option<String>,
     pub pattern_error: Option<String>,
-    original_builtin: bool,
     problems: Vec<Problem>,
     pub validation_error: Option<String>,
     pub changed_on_disk: bool,
@@ -141,7 +142,6 @@ impl Settings {
             builtin: false,
             new_pattern: None,
             pattern_error: None,
-            original_builtin: false,
             problems: Vec::new(),
             config,
             error,
@@ -170,7 +170,6 @@ impl Settings {
         let mut draft = Self::draft(path, original, error);
         draft.choices = SettingsChoices::load();
         draft.builtin = builtin;
-        draft.original_builtin = builtin;
         draft.editor_choice =
             draft
                 .choices
@@ -198,11 +197,9 @@ impl Settings {
 
     pub fn dirty(&self) -> bool {
         self.original.as_ref().is_some_and(|original| {
-            self.builtin != self.original_builtin
-                || self
-                    .new_pattern
-                    .as_ref()
-                    .is_some_and(|value| !value.trim().is_empty())
+            self.new_pattern
+                .as_ref()
+                .is_some_and(|value| !value.trim().is_empty())
                 || self.has_pending_reference()
                 || original != &self.config
                 || self.editor != command_text(&original.editor)
@@ -213,7 +210,7 @@ impl Settings {
     pub fn can_save(&self) -> bool {
         self.editable()
             && self.original.as_ref().is_some_and(|original| {
-                (original != &self.config || self.builtin != self.original_builtin)
+                original != &self.config
                     && (!self
                         .config
                         .reference_roots
@@ -308,9 +305,6 @@ impl Settings {
         self.new_pattern.clone_from(&previous.new_pattern);
         self.reference_input.clone_from(&previous.reference_input);
         self.pattern_error.clone_from(&previous.pattern_error);
-        if previous.builtin != previous.original_builtin {
-            self.builtin = previous.builtin;
-        }
         self.editor_choice = self.choices.current(
             CommandKind::Editor,
             self.config.editor.as_ref(),
@@ -598,11 +592,9 @@ impl App {
                     return self.edit_config();
                 }
             }
-            SettingsMessage::Cancel => {
-                if !self.saving_settings()
-                    && !self.confirm_settings_discard(DiscardTarget::Settings)
-                {
-                    self.leave_settings();
+            SettingsMessage::Back | SettingsMessage::Cancel => {
+                if self.try_leave_settings(DiscardTarget::Settings) {
+                    return self.load_visible_hub();
                 }
             }
             SettingsMessage::KeepEditing => {
@@ -618,19 +610,7 @@ impl App {
                 else {
                     return Task::none();
                 };
-                match target {
-                    DiscardTarget::Revert => return self.load_settings(false),
-                    DiscardTarget::EditConfig => return self.edit_config(),
-                    DiscardTarget::Settings => self.leave_settings(),
-                    DiscardTarget::Window(id, confirmed) => {
-                        self.leave_settings();
-                        return self.request_close(id, confirmed);
-                    }
-                    DiscardTarget::Recent(path) => {
-                        self.leave_settings();
-                        return self.open_recent(path);
-                    }
-                }
+                return self.finish_settings_navigation(target);
             }
             SettingsMessage::Revert => {
                 if self.settings.as_ref().is_some_and(|draft| {
@@ -712,12 +692,46 @@ impl App {
                 {
                     draft.edit(message);
                     draft.error = None;
-                    return self.validate_settings();
+                    let builtin = draft.builtin;
+                    let layout = if self.prefers_builtin_editor() != builtin {
+                        self.layout.preferences.built_in_editor = builtin;
+                        self.save_layout()
+                    } else {
+                        Task::none()
+                    };
+                    return Task::batch([layout, self.validate_settings()]);
                 }
             }
             _ => {}
         }
         Task::none()
+    }
+
+    fn finish_settings_navigation(&mut self, target: DiscardTarget) -> Task<Message> {
+        match target {
+            DiscardTarget::Revert => return self.load_settings(false),
+            DiscardTarget::EditConfig => return self.edit_config(),
+            _ => self.leave_settings(),
+        }
+        match target {
+            DiscardTarget::Window(id, confirmed) => self.request_close(id, confirmed),
+            DiscardTarget::Recent(path) => self.open_recent(path),
+            DiscardTarget::Select(path) => self.update(Message::Select(path)),
+            _ => self.load_visible_hub(),
+        }
+    }
+
+    pub(super) fn try_leave_settings(&mut self, target: DiscardTarget) -> bool {
+        if self.settings.as_ref().is_some_and(|draft| {
+            draft.pending == Pending::Saving
+                || draft.folder_picker.is_some()
+                || draft.discard.is_some()
+        }) || self.confirm_settings_discard(target)
+        {
+            return false;
+        }
+        self.leave_settings();
+        true
     }
 
     pub(super) fn saving_settings(&self) -> bool {
@@ -840,18 +854,10 @@ impl App {
         }
         if loaded.dirty() {
             loaded.discard = previous.discard.take();
-        } else {
-            match previous.discard.take() {
-                Some(DiscardTarget::Window(id, confirmed)) => {
-                    self.leave_settings();
-                    return self.request_close(id, confirmed);
-                }
-                Some(DiscardTarget::Recent(path)) => {
-                    self.leave_settings();
-                    return self.open_recent(path);
-                }
-                _ => {}
-            }
+        } else if let Some(target) = previous.discard.take()
+            && !matches!(target, DiscardTarget::Revert)
+        {
+            return self.finish_settings_navigation(target);
         }
         let validate = loaded.original.is_some();
         let focus = if previous.focus_editor && loaded.editable() {
@@ -936,11 +942,6 @@ impl App {
             return Task::none();
         };
         let config = settings.config.clone();
-        if config == original {
-            let layout = self.finish_editor_preference();
-            self.leave_settings();
-            return layout;
-        }
         settings.pending = Pending::Saving;
         settings.error = None;
         let revision = self.next_settings_revision();
@@ -981,19 +982,8 @@ impl App {
             }
         };
 
-        let layout = self.finish_editor_preference();
         self.leave_settings();
-        Task::batch([layout, self.apply_config(config)])
-    }
-
-    fn finish_editor_preference(&mut self) -> Task<Message> {
-        if let Some(settings) = &self.settings
-            && self.prefers_builtin_editor() != settings.builtin
-        {
-            self.layout.preferences.built_in_editor = settings.builtin;
-            return self.save_layout();
-        }
-        Task::none()
+        self.apply_config(config)
     }
 
     pub(super) fn apply_config(&mut self, config: Config) -> Task<Message> {

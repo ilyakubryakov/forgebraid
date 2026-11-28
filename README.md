@@ -23,6 +23,16 @@ Enable **Closing the window keeps ForgeBraid in the tray** under **Settings > Wi
 to keep the app running after closing its window. On Linux this requires a
 StatusNotifierItem host, such as KDE Plasma, Waybar, or Quickshell.
 
+Right-click a project row or its header to open the project menu. Use **Menu** or
+**Shift+F10** for the selected project. The menu can open an editor, folder, terminal or
+agent and gives access to tags, Git, references, rename, move and removal. Rename
+uses the move plan and journal in the project's current parent folder. Remove reviews
+Git warnings, active processes and incoming references before moving the project to
+the system trash. Agent data outside the project folder stays in place.
+
+Use **Back**, **Esc** or a project row to leave Settings. ForgeBraid asks about unsaved
+config edits. Theme, window and built-in editor preferences apply immediately.
+
 ## Install
 
 - Nix: `nix run github:<owner>/forgebraid` (or `nix profile install`).

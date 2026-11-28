@@ -1,9 +1,11 @@
+mod context_menu;
 mod design;
 mod file_editor;
 mod icons;
 mod init_agents;
 mod management;
 mod project;
+mod removal;
 mod settings;
 mod splitter;
 mod tags;
@@ -67,12 +69,23 @@ pub fn view(app: &App, _window: iced::window::Id) -> Element<'_, Message> {
         return management::view(app, screen);
     }
     if let Some(settings) = &app.settings {
-        return settings::view(app, settings);
+        if settings.discard.is_some() {
+            return settings::view(app, settings);
+        }
+        return row![
+            sidebar(app),
+            splitter::view(),
+            container(settings::view(app, settings))
+                .width(Fill)
+                .height(Fill),
+        ]
+        .height(Fill)
+        .into();
     }
     if app.tag_state.managing {
         return tags::manage(&app.tag_state);
     }
-    column![
+    let content = column![
         toolbar(app),
         separator(),
         row![
@@ -87,7 +100,8 @@ pub fn view(app: &App, _window: iced::window::Id) -> Element<'_, Message> {
         .height(Fill),
     ]
     .height(Fill)
-    .into()
+    .into();
+    context_menu::layer(app, app.context_menu.as_ref(), content)
 }
 
 fn toolbar(app: &App) -> Element<'_, Message> {
@@ -180,7 +194,7 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         .align_y(Vertical::Center)
         .spacing(4)
         .wrap(),
-        tags::filters(&app.tag_state, &app.filters.tags),
+        tags::filters(&app.tag_state, &app.filters.tags, app.settings.is_none()),
         app.filter_options.then(|| filter_options(app)),
         app.filters.is_active().then(|| {
             labeled_action(Icon::Close, "Clear filters", BODY, Face::Panel)
@@ -417,20 +431,22 @@ fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Messa
     } else {
         space::horizontal().width(2).into()
     };
-    container(
+    let row = container(
         row![
             rail,
             space::horizontal()
                 .width(((depth.min(10) * 12) as f32).min(app.sidebar_width() - 180.0)),
             indicator,
             item,
-            project.map(|project| icon_action(
-                Icon::Stage,
-                "Edit project tags",
-                Message::Tags(TagMessage::EditProject(project.path.clone())),
-                TREE_ROW_HEIGHT,
-                face,
-            )),
+            project
+                .filter(|_| app.settings.is_none())
+                .map(|project| icon_action(
+                    Icon::Stage,
+                    "Edit project tags",
+                    Message::Tags(TagMessage::EditProject(project.path.clone())),
+                    TREE_ROW_HEIGHT,
+                    face,
+                )),
         ]
         .height(TREE_ROW_HEIGHT)
         .width(Fill),
@@ -450,8 +466,14 @@ fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Messa
             );
         }
         style
-    })
-    .into()
+    });
+    if app.can_use_project_menu()
+        && let Some(project) = project
+    {
+        context_menu::target(&project.path, row, selected)
+    } else {
+        row.into()
+    }
 }
 
 fn workspace(app: &App) -> Element<'_, Message> {

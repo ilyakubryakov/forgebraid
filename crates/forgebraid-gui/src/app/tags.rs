@@ -276,6 +276,12 @@ impl App {
         match message {
             Msg::Finished(result) => return self.finish_tags(result),
             Msg::Reload => return self.reload_tags(),
+            Msg::Filter(name) if self.tag_state.data.tags.tags.contains_key(&name) => {
+                if !self.filters.tags.remove(&name) {
+                    self.filters.tags.insert(name);
+                }
+                return self.filters_changed();
+            }
             _ if self.settings.is_some()
                 || self.management.is_some()
                 || self.close_warning.is_some() =>
@@ -305,12 +311,6 @@ impl App {
                 let tab = self.update(Message::Tab(ProjectTab::Overview));
                 return Task::batch([select, tab])
                     .chain(iced::widget::operation::focus(ADD_TAG_INPUT));
-            }
-            Msg::Filter(name) if self.tag_state.data.tags.tags.contains_key(&name) => {
-                if !self.filters.tags.remove(&name) {
-                    self.filters.tags.insert(name);
-                }
-                return self.filters_changed();
             }
             _ => {}
         }

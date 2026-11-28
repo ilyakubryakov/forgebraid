@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::git::{self, CheckoutKind};
 use crate::remote::Ownership;
-use crate::{Config, Support, lossy, platform};
+use crate::{Config, FileIdentity, Support, lossy, platform};
 
 #[derive(Debug, Clone)]
 pub struct RemoveRequest {
@@ -17,6 +17,8 @@ pub struct RemoveRequest {
     pub projects_root: Option<PathBuf>,
     /// The user saw that the process check could not inspect every process of theirs.
     pub accept_partial_process_check: bool,
+    /// The plan the user agreed to; removal refuses when the folder or its warnings changed since.
+    pub confirmed: Option<RemovePlan>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -30,6 +32,8 @@ pub struct RemovePlan {
     pub work: bool,
     /// Set when the process check could not inspect every process of the user.
     pub partial_process_check: Option<&'static str>,
+    #[serde(skip)]
+    pub identity: Option<FileIdentity>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +47,8 @@ pub enum RemoveError {
         "the active-process check is incomplete ({0}); stop programs that may work in the folder and confirm to go on"
     )]
     PartialProcessCheck(&'static str),
+    #[error("{} changed since the removal was confirmed; review it again", .0.path.display())]
+    Changed(Box<RemovePlan>),
     #[error("cannot move {path} to the trash: {message}")]
     Trash { path: PathBuf, message: String },
 }
@@ -51,6 +57,7 @@ pub fn plan(request: &RemoveRequest, config: &Config) -> RemovePlan {
     let path = platform::canonicalize(&request.path).unwrap_or_else(|_| request.path.clone());
     let mut plan = RemovePlan {
         path: path.clone(),
+        identity: platform::file_identity(&path),
         ..RemovePlan::default()
     };
     if !path.is_dir() {
@@ -97,6 +104,21 @@ pub fn plan(request: &RemoveRequest, config: &Config) -> RemovePlan {
         warn_about_git(&path, kind, config, &mut plan);
     }
     plan
+}
+
+impl RemovePlan {
+    /// True when this fresh plan is the same folder and adds nothing the user did not see.
+    pub fn within(&self, confirmed: &RemovePlan) -> bool {
+        self.path == confirmed.path
+            && self.identity.is_some()
+            && self.identity == confirmed.identity
+            && (!self.work || confirmed.work)
+            && self
+                .warnings
+                .iter()
+                .all(|warning| confirmed.warnings.contains(warning))
+            && (self.partial_process_check.is_none() || confirmed.partial_process_check.is_some())
+    }
 }
 
 fn warn_about_git(path: &Path, kind: CheckoutKind, config: &Config, plan: &mut RemovePlan) {
@@ -196,6 +218,14 @@ pub fn remove(request: &RemoveRequest, config: &Config) -> Result<RemovePlan, Re
         && !request.accept_partial_process_check
     {
         return Err(RemoveError::PartialProcessCheck(reason));
+    }
+    if let Some(confirmed) = &request.confirmed
+        && !plan.within(confirmed)
+    {
+        return Err(RemoveError::Changed(Box::new(plan)));
+    }
+    if plan.identity.is_none() || platform::file_identity(&plan.path) != plan.identity {
+        return Err(RemoveError::Changed(Box::new(plan)));
     }
     trash_context()
         .delete(&plan.path)

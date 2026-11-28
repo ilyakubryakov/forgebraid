@@ -25,10 +25,16 @@ pub(super) fn view<'a>(app: &'a App, screen: &'a Screen) -> Element<'a, Message>
         Screen::Move(dialog) => (
             if dialog.adopt {
                 "Adopt moved folder"
+            } else if dialog.rename {
+                "Rename project"
             } else {
                 "Move project"
             },
             move_view(dialog, could_write),
+        ),
+        Screen::Remove(dialog) => (
+            "Remove project",
+            super::removal::view(dialog, could_write && !app.scanning),
         ),
         Screen::New(dialog) => (
             "New project",
@@ -174,6 +180,19 @@ fn move_view(dialog: &MoveDialog, could_write: bool) -> Element<'_, Message> {
                 tooltip::Position::Bottom,
             )
         })
+    } else if dialog.rename {
+        let parent = dialog.from.as_deref().and_then(Path::parent);
+        Some(
+            column![
+                parent.map(|parent| inline_path(
+                    format!("Parent folder: {}", parent.display()),
+                    tooltip::Position::Bottom
+                )),
+                input("New project name", &dialog.name, TextField::Name, editing),
+            ]
+            .spacing(8)
+            .into(),
+        )
     } else {
         let picker = pick_list(DestinationMode::ALL, Some(dialog.mode), |mode| {
             Message::Manage(Manage::DestinationMode(mode))
@@ -634,7 +653,7 @@ fn rollback_status(rollback: &Rollback, could_write: bool) -> Element<'_, Messag
     .into()
 }
 
-fn process_check_notice(
+pub(super) fn process_check_notice(
     check: &ProcessCheck,
     label: &'static str,
     acknowledgement: Option<fn(bool) -> Manage>,

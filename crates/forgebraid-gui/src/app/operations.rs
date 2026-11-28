@@ -19,6 +19,7 @@ impl App {
             || self.initializing_agents()
             || match self.management.as_ref() {
                 Some(Screen::Move(dialog)) => dialog.applying || dialog.rollback.busy,
+                Some(Screen::Remove(dialog)) => dialog.removing,
                 Some(Screen::Journal(dialog)) => dialog.rollback.busy,
                 Some(Screen::New(dialog)) => dialog.busy,
                 Some(Screen::Builds(dialog)) => dialog.busy.is_some() || dialog.restarting,
@@ -28,6 +29,9 @@ impl App {
 
     pub fn management_operation(&self) -> Option<&'static str> {
         match self.management.as_ref()? {
+            Screen::Remove(dialog) if dialog.removing => {
+                Some("Moving a project to the system trash")
+            }
             Screen::Move(dialog) if dialog.applying => Some("Applying and verifying a move"),
             Screen::Move(dialog) if dialog.rollback.busy => Some("Rolling back a move"),
             Screen::Journal(dialog) if dialog.rollback.busy => Some("Rolling back a move"),
@@ -42,13 +46,14 @@ impl App {
         self.management_operation().is_none()
             && !match &self.management {
                 Some(Screen::Move(dialog)) => dialog.planning || dialog.rollback.reviewing,
+                Some(Screen::Remove(dialog)) => dialog.planning,
                 Some(Screen::Journal(dialog)) => dialog.loading || dialog.rollback.reviewing,
                 Some(Screen::Builds(dialog)) => dialog.loading,
                 _ => false,
             }
     }
 
-    fn open_management(&mut self, screen: Screen) -> Task<Message> {
+    pub(super) fn open_management(&mut self, screen: Screen) -> Task<Message> {
         self.create_notice = None;
         self.selection_changed();
         self.management = Some(screen);
@@ -65,7 +70,9 @@ impl App {
                 Operation::New if self.snapshot.is_some() => {
                     self.open_management(Screen::New(NewDialog::default()))
                 }
-                Operation::Move(path) if !self.tag_state.saving() => self.open_move(path),
+                Operation::Move(path) if !self.tag_state.saving() => self.open_move(path, false),
+                Operation::Rename(path) if !self.tag_state.saving() => self.open_move(path, true),
+                Operation::Remove(path) => self.open_removal(path),
                 Operation::Adopt if self.snapshot.is_some() && !self.tag_state.saving() => self
                     .open_management(Screen::Move(MoveDialog {
                         adopt: true,
@@ -121,6 +128,11 @@ impl App {
         }
         let could_write = !self.has_project_operations();
         match self.management.as_mut() {
+            Some(Screen::Remove(_)) => {
+                if let Operation::Removal(message) = message {
+                    return self.update_removal(message);
+                }
+            }
             Some(Screen::Move(dialog)) => {
                 if let Some(snapshot) = self.snapshot.as_ref() {
                     let path = match &message {
@@ -230,7 +242,7 @@ impl App {
         Task::none()
     }
 
-    fn open_move(&mut self, path: PathBuf) -> Task<Message> {
+    fn open_move(&mut self, path: PathBuf, rename: bool) -> Task<Message> {
         let Some(project) = self.selected().filter(|project| project.path == path) else {
             return Task::none();
         };
@@ -240,6 +252,7 @@ impl App {
             .map_or_else(String::new, |group| group.to_string_lossy().into_owned());
         self.open_management(Screen::Move(MoveDialog {
             from: Some(path),
+            rename,
             group,
             name: catalogue::name(project).into_owned(),
             ..MoveDialog::default()
@@ -391,7 +404,7 @@ fn update_move(
             .is_some_and(|draft| draft.confirmation.is_some());
     match message {
         Operation::Text(field, value) if editing => dialog.set_text(field, value),
-        Operation::DestinationMode(mode) if editing => {
+        Operation::DestinationMode(mode) if editing && !dialog.rename => {
             dialog.mode = mode;
             dialog.invalidate();
         }
@@ -632,7 +645,7 @@ fn run_with_error<T: Send + 'static, E: From<String> + Send + 'static>(
     })
 }
 
-fn scroll_to_top() -> Task<Message> {
+pub(super) fn scroll_to_top() -> Task<Message> {
     snap_to(OPERATION_SCROLL, RelativeOffset::START)
 }
 

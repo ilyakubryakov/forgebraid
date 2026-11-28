@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Settings has a Back button. Escape and selecting a project also leave Settings, with
+  a confirmation for unsaved config edits. Window, theme and built-in editor preferences
+  apply immediately.
+- Open the project context menu from a tree row or project header. The Menu key and
+  Shift+F10 open it for the selected project. The menu includes opening tools, launching
+  agents, tags, Git actions, references and file operations.
+- Rename uses the move plan and journal, with a destination in the current parent folder.
+  Remove shows a plan with Git warnings, active-process checks and incoming references
+  before sending the folder to the system trash. Work projects need an extra confirmation.
+  Agent data outside the folder stays in place.
+
 - `fbraid remove DIR`: moves a project to the system trash, never deletes it for good.
   Without `--yes` it only shows the plan: uncommitted changes, unpushed commits or a branch
   without upstream, stashes, linked worktrees elsewhere, work ownership, and processes in

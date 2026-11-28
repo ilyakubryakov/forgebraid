@@ -1,3 +1,5 @@
+mod terminal;
+
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,8 +27,8 @@ pub enum GitAction {
     Stage(ChangedFile),
     Unstage(ChangedFile),
     Commit(CommitTarget),
-    Fetch,
-    Pull,
+    Network(NetworkAction),
+    ConfirmedNetwork(NetworkAction),
     PreparePush(PushTarget),
     Push(PushConfirmation),
 }
@@ -40,10 +42,24 @@ impl GitAction {
             Self::Stage(_) => "Stage",
             Self::Unstage(_) => "Unstage",
             Self::Commit(_) => "Commit",
-            Self::Fetch => "Fetch",
-            Self::Pull => "Pull",
+            Self::Network(action) | Self::ConfirmedNetwork(action) => action.label(),
             Self::PreparePush(_) => "Checking push destinations",
             Self::Push(_) => "Push",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum NetworkAction {
+    Fetch,
+    Pull,
+}
+
+impl NetworkAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fetch => "Fetch",
+            Self::Pull => "Pull",
         }
     }
 }
@@ -103,6 +119,7 @@ impl PushConfirmation {
 
 #[derive(Debug, Clone)]
 pub enum ConfirmationAction {
+    WorkNetwork(NetworkAction),
     Commit(CommitTarget),
     Push(PushConfirmation),
 }
@@ -128,12 +145,14 @@ impl Confirmation {
     }
 
     pub fn accepts(&self, id: u64, now: Instant) -> bool {
-        let work_push = matches!(&self.action, ConfirmationAction::Push(push) if push.is_work());
-        self.id == id && (!work_push || prompt_ready(self.shown_at, now))
+        let work = matches!(&self.action, ConfirmationAction::Push(push) if push.is_work())
+            || matches!(self.action, ConfirmationAction::WorkNetwork(_));
+        self.id == id && (!work || prompt_ready(self.shown_at, now))
     }
 
     pub fn into_git_action(self) -> GitAction {
         match self.action {
+            ConfirmationAction::WorkNetwork(action) => GitAction::ConfirmedNetwork(action),
             ConfirmationAction::Commit(target) => GitAction::Commit(target),
             ConfirmationAction::Push(target) => GitAction::Push(target),
         }
@@ -173,6 +192,7 @@ pub enum GitOutcome {
     Done(String),
     Committed(String),
     PreparedPush(PushConfirmation),
+    WorkNetwork(NetworkAction),
 }
 
 #[derive(Debug, Clone)]
@@ -360,7 +380,7 @@ pub fn display_diff_header(line: &str) -> Option<String> {
 pub struct ProjectActivity {
     pub git_busy: Option<&'static str>,
     pub git_needs_close_warning: bool,
-    pub push_selection_epoch: u64,
+    pub git_confirmation_epoch: u64,
     pub git_result: Option<Result<String, String>>,
     pub diff: Option<(DiffScope, Arc<Diff>)>,
     pub diff_file: Option<usize>,
@@ -420,8 +440,21 @@ fn run_git_action(path: &Path, config: &Config, action: GitAction) -> Result<Git
                 .map(GitOutcome::Committed)
                 .map_err(display_error);
         }
-        GitAction::Fetch => git_ops::fetch(path, None).map(|()| "Fetch complete."),
-        GitAction::Pull => git_ops::pull_ff_only(path).map(|()| "Pull complete."),
+        GitAction::Network(network) | GitAction::ConfirmedNetwork(network) => {
+            if matches!(action, GitAction::Network(_))
+                && git::remotes(path).map_or(true, |remotes| {
+                    remotes
+                        .iter()
+                        .any(|remote| config.ownership(&remote.location) == Ownership::Work)
+                })
+            {
+                return Ok(GitOutcome::WorkNetwork(network));
+            }
+            match network {
+                NetworkAction::Fetch => git_ops::fetch(path, None).map(|()| "Fetch complete."),
+                NetworkAction::Pull => git_ops::pull_ff_only(path).map(|()| "Pull complete."),
+            }
+        }
         GitAction::PreparePush(target) => return prepare_push(path, config, target),
         GitAction::Push(confirmation) => return push(path, config, &confirmation),
     };
@@ -548,6 +581,7 @@ pub fn find_references(
 pub enum OpenAction {
     Folder,
     Editor,
+    Terminal,
 }
 
 #[derive(Debug, Clone)]
@@ -563,6 +597,9 @@ impl From<String> for OpenError {
 }
 
 pub fn open(path: &Path, action: OpenAction, config: &Config) -> Result<(), OpenError> {
+    if matches!(action, OpenAction::Terminal) {
+        return terminal::open(path, config);
+    }
     if matches!(action, OpenAction::Editor) {
         use forgebraid_core::editor::{self, EditorError};
         return editor::plan(config, path)

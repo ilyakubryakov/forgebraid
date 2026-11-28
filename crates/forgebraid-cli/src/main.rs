@@ -306,6 +306,7 @@ fn main() -> Result<()> {
                 path: dir,
                 projects_root: root.or_else(|| config.resolved_projects_root()),
                 accept_partial_process_check,
+                confirmed: None,
             };
             let plan = if yes {
                 forgebraid_core::remove::remove(&request, &config)?
