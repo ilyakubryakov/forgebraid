@@ -384,11 +384,21 @@ fn main() -> Result<()> {
                     .iter()
                     .map(|word| word.to_string_lossy().into_owned())
                     .collect();
-                println!(
-                    "cd -P -- {} && {}",
-                    forgebraid_core::args::join(&[plan.dir.to_string_lossy()]),
-                    forgebraid_core::args::join(&words)
-                );
+                if cfg!(windows) {
+                    println!(
+                        "{}",
+                        forgebraid_core::args::powershell_command(
+                            &plan.dir.to_string_lossy(),
+                            &words
+                        )
+                    );
+                } else {
+                    println!(
+                        "cd -P -- {} && {}",
+                        forgebraid_core::args::join(&[plan.dir.to_string_lossy()]),
+                        forgebraid_core::args::join(&words)
+                    );
+                }
             }
             if !dry_run {
                 forgebraid_core::editor::spawn(&plan)?;

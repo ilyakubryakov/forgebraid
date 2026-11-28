@@ -9,6 +9,7 @@ pub mod editor;
 pub mod git;
 pub mod git_ops;
 pub mod hub;
+mod login_path;
 mod lossy;
 pub mod moves;
 mod platform;
@@ -28,4 +29,16 @@ pub use platform::{FileIdentity, Support, canonicalize, command, detach, file_id
 /// umask can only be read by setting it, which is process-wide.
 pub fn startup() {
     platform::capture_umask();
+}
+
+/// On macOS, merges the login shell's `PATH` into this process, which the Finder and the
+/// Dock start with a minimal one; does nothing elsewhere. The GUI calls it right after
+/// [`startup`].
+///
+/// # Safety
+///
+/// Changes the environment of this process: call it before any other thread exists.
+pub unsafe fn import_login_path() {
+    // SAFETY: forwarded to the caller.
+    unsafe { login_path::import() }
 }

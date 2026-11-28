@@ -204,6 +204,7 @@ mod tests {
             argv: Some(argv),
             in_terminal,
             installed: Some(dir.path().join(id)),
+            unsupported: None,
         };
         let custom_editor = vec!["my-editor".into(), "two words".into()];
         let custom_terminal = vec!["my-terminal".into(), "--".into()];
@@ -240,7 +241,7 @@ mod tests {
 
         draft.edit(Edit::ChooseCommand(
             CommandKind::Terminal,
-            CommandChoice::Known("kitty"),
+            CommandChoice::Known(detect::DEFAULT_TERMINAL),
         ));
         assert!(draft.config.terminal.is_none());
         for (selected, argv, in_terminal) in [

@@ -43,6 +43,8 @@ pub(crate) struct Args {
 
 fn main() -> iced::Result {
     forgebraid_core::startup();
+    // SAFETY: no other thread exists yet.
+    unsafe { forgebraid_core::import_login_path() };
     let args = Args::parse();
     let theme_file = args.theme_file.clone().or_else(|| {
         std::env::var_os("FORGEBRAID_THEME_FILE")

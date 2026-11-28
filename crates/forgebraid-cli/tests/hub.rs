@@ -27,7 +27,7 @@ impl Sandbox {
         if !config.exists() {
             write(
                 &config,
-                "tmux_socket = \"agents\"\nlaunch_via_shell = false\n",
+                "tmux_socket = \"agents\"\nlaunch_via_shell = false\nterminal = [\"my-term\", \"{dir}\"]\n",
             );
         }
         Command::new(env!("CARGO_BIN_EXE_fbraid"))
@@ -81,10 +81,15 @@ fn open_dry_run_prints_argv_without_spawning() {
         .iter()
         .map(|arg| arg.as_str().unwrap())
         .collect();
-    assert_eq!(argv[0], "kitty");
-    let tmux = argv.iter().position(|arg| *arg == "tmux").unwrap();
-    assert_eq!(&argv[tmux + 1..tmux + 3], ["-L", "agents"]);
-    assert_eq!(&argv[argv.len() - 3..], ["codex", "resume", "abc-1"]);
+    assert_eq!(argv[0], "my-term");
+    if cfg!(windows) {
+        assert!(!argv.contains(&"tmux"), "{argv:?}");
+        assert_eq!(&argv[argv.len() - 2..], ["resume", "abc-1"]);
+    } else {
+        let tmux = argv.iter().position(|arg| *arg == "tmux").unwrap();
+        assert_eq!(&argv[tmux + 1..tmux + 3], ["-L", "agents"]);
+        assert_eq!(&argv[argv.len() - 3..], ["codex", "resume", "abc-1"]);
+    }
     let name = plan["session_name"].as_str().unwrap();
     assert!(name.starts_with("project-codex-"), "{name}");
     assert_eq!(name.len(), "project-codex-".len() + 6 + 1 + 8);
@@ -92,11 +97,64 @@ fn open_dry_run_prints_argv_without_spawning() {
     let text = sandbox.fbraid(&["open", "claude", dir, "--continue", "--dry-run"]);
     assert!(text.status.success());
     let line = String::from_utf8(text.stdout).unwrap();
-    assert!(line.starts_with("kitty --class forgebraid-agent"), "{line}");
-    assert!(line.trim_end().ends_with("claude --continue"), "{line}");
+    if cfg!(windows) {
+        assert!(line.starts_with("& 'my-term' "), "{line}");
+        assert!(line.trim_end().ends_with("'--continue'"), "{line}");
+    } else {
+        assert!(line.starts_with("my-term "), "{line}");
+        assert!(line.trim_end().ends_with("claude --continue"), "{line}");
+    }
 
     let bad = sandbox.fbraid(&["open", "agy", dir, "--resume", "--x", "--dry-run"]);
     assert!(!bad.status.success());
+}
+
+#[test]
+fn open_uses_the_default_terminal_of_the_system() {
+    let sandbox = Sandbox::new();
+    write(
+        &sandbox.root.join("config.toml"),
+        "tmux_socket = \"agents\"\nlaunch_via_shell = false\n",
+    );
+    let project = sandbox.project();
+    let output = sandbox.fbraid(&[
+        "open",
+        "codex",
+        project.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let expected = if cfg!(windows) { "wt.exe" } else { "kitty" };
+        assert!(
+            !cfg!(target_os = "linux")
+                && stderr.contains(expected)
+                && stderr.contains("`terminal`"),
+            "{stderr}"
+        );
+        return;
+    }
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let argv: Vec<&str> = plan["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    if cfg!(windows) {
+        assert_eq!(argv[..4], ["wt.exe", "-w", "new", "new-tab"]);
+        assert_eq!(argv[5], project.to_str().unwrap().replace(';', "\\;"));
+        assert!(!argv.contains(&"tmux"), "{argv:?}");
+    } else if cfg!(target_os = "macos") {
+        assert_eq!(argv[..3], ["/usr/bin/open", "-n", "-a"]);
+        assert!(argv[3].ends_with(".app"), "{argv:?}");
+        assert_eq!(argv[4..7], ["--args", "-d", project.to_str().unwrap()]);
+        assert!(!argv.contains(&"--class"), "{argv:?}");
+    } else {
+        assert_eq!(argv[..3], ["kitty", "--class", "forgebraid-agent"]);
+    }
+    assert!(argv[argv.len() - 1].contains("codex"), "{argv:?}");
 }
 
 #[test]

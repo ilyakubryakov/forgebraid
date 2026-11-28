@@ -55,6 +55,10 @@ Every key is optional. The desktop app edits it in Settings and keeps your comme
 layout; a symlinked config is written at its target. `fbraid config check` reports values
 that would make an action fail.
 
+On macOS the desktop app starts by reading `PATH` from your login shell (`$SHELL -l`, a
+few seconds at most), because apps opened from the Finder or the Dock get only the system
+folders and would not find git, the agents, kitty or cargo.
+
 ```toml
 projects_root = "~/Projects"
 
@@ -66,7 +70,10 @@ personal_remotes = ["github.com/alice", "git.example.org"]
 # Default: shell rc files, ~/.config, desktop entries, ~/.local/bin, agent config files.
 # reference_roots = ["~/.config", "~/.zshrc"]
 
-# Agent terminals: kitty with tmux by default.
+# Agent terminals by default: on Linux kitty with tmux; on macOS kitty.app with tmux,
+# started through `open -n -a kitty` (kitty is required unless `terminal` is set);
+# on Windows a new Windows Terminal window (`wt.exe`) running the agent directly.
+# The two keys below apply on Linux and macOS only: Windows has no tmux.
 # tmux_socket = "agents"
 # launch_via_shell = true
 
@@ -74,12 +81,19 @@ personal_remotes = ["github.com/alice", "git.example.org"]
 # source_dir = "~/Projects/forgebraid"
 # upstream_remote = "origin"            # what `fbraid self update` fast-forwards from
 
-# Replace kitty: an argv template; {dir}, {title} and {class} must be whole arguments.
+# Replace the default terminal: an argv template; {dir}, {title} and {class} must be whole
+# arguments, and the command to run is appended. For example:
 # terminal = ["foot", "--app-id", "{class}", "--title", "{title}", "--working-directory", "{dir}"]
+# terminal = ["open", "-n", "-a", "WezTerm", "--args", "start", "--cwd", "{dir}", "--"]  # macOS
+# terminal = ["wezterm", "start", "--cwd", "{dir}", "--"]                                # Windows
+# macOS apps started through `open` do not inherit the working folder, so pass {dir}.
+# On Windows, `;` in arguments for wt.exe is escaped, and agents installed as npm `.cmd`
+# shims are found through PATHEXT.
 
 # Editor for "Open in editor" and `fbraid edit`: an argv; the path is appended, or goes where
 # a whole {path} argument stands. Without it, $VISUAL or $EDITOR opens in the terminal.
 # editor = ["code", "--new-window"]
+# editor = ["open", "-a", "Visual Studio Code"]  # macOS, without the `code` command
 # editor_in_terminal = false            # true for terminal editors such as nvim or hx
 ```
 
