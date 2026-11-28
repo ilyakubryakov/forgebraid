@@ -198,6 +198,9 @@ fn a_header_comment_stays_at_the_top_when_its_key_goes_and_another_is_added() {
 
 #[test]
 fn a_read_only_file_is_refused_and_left_alone() {
+    if is_root() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "tmux_socket = \"a\"\n").unwrap();
