@@ -254,6 +254,10 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
         ));
     }
     blockers.extend(unchecked_processes(support));
+    let partial_process_check = match support {
+        Support::Partial(reason) => Some(reason),
+        _ => None,
+    };
 
     let checkouts = checkouts_inside(&here);
     let mut git_before = Vec::new();
@@ -327,6 +331,18 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
         include_inside: true,
     });
     let mut manual = Vec::new();
+    if let Some(reason) = partial_process_check {
+        manual.push(Manual {
+            file: here.clone(),
+            line: 0,
+            column: 0,
+            reason: format!(
+                "the active-process check is incomplete ({reason}): make sure no program \
+                 works inside the folder before applying"
+            ),
+            excerpt: String::new(),
+        });
+    }
     for (paths, reason) in [
         (&report.unreadable, "could not be read; check it by hand"),
         (
@@ -1271,6 +1287,29 @@ impl JournalLock {
 
 fn rollback_locked(journal: &Journal) -> Result<(), MoveError> {
     let plan = journal.plan()?;
+    // The moved folder sits at the destination until its move step is reversed; a
+    // program working in it would see files change under it, as with a move.
+    let moved = if plan.to.exists() {
+        &plan.to
+    } else {
+        &plan.from
+    };
+    let (processes, support) = platform::processes_inside(moved);
+    let mut blockers: Vec<String> = processes
+        .into_iter()
+        .map(|process| {
+            format!(
+                "process {} ({}) works inside {}",
+                process.pid,
+                process.command,
+                process.cwd.display()
+            )
+        })
+        .collect();
+    blockers.extend(unchecked_processes(support));
+    if !blockers.is_empty() {
+        return Err(MoveError::Blocked(blockers));
+    }
     let entries = journal.entries()?;
     let mut created: std::collections::HashMap<usize, Vec<PathBuf>> = Default::default();
     for entry in &entries {
@@ -1836,12 +1875,13 @@ fn checkouts_inside(dir: &Path) -> Vec<(PathBuf, CheckoutKind)> {
 
 /// A check that did not run fully never counts as "no process inside": the move is
 /// blocked until the user can confirm it explicitly.
+/// A check that could not run at all blocks the move. A partial one, where the system
+/// hides some of the user's processes (hardened services on Linux, apps without Full
+/// Disk Access on macOS), is shown in the plan for the user to check instead: blocking
+/// on it would refuse every move on an ordinary desktop.
 fn unchecked_processes(support: Support) -> Option<String> {
     match support {
-        Support::Full => None,
-        Support::Partial(reason) => {
-            Some(format!("the active-process check is incomplete: {reason}"))
-        }
+        Support::Full | Support::Partial(_) => None,
         Support::Unsupported(reason) => Some(format!(
             "the active-process check is not available on this system: {reason}"
         )),

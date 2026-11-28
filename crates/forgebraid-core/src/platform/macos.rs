@@ -409,8 +409,8 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
     found.sort_by_key(|process| process.pid);
     let support = if skipped {
         Support::Partial(
-            "macOS hid some of this user's processes; give the app Full Disk Access in \
-             System Settings > Privacy & Security, then plan again",
+            "macOS hides some of this user's processes from apps without Full Disk \
+             Access (System Settings > Privacy & Security)",
         )
     } else {
         Support::Full

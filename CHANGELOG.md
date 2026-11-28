@@ -97,8 +97,9 @@ release; the desktop app is waiting for a hands-on check.
 - Not in 1.0: hosting API adapters and the OS keyring (no tokens are stored), a project
   index with stable ids and favourites, ACP, offering changes upstream, installing
   the toolchain, the "waiting for input" state, handing drift merges to an agent.
-- macOS (port in progress): the check for processes working inside a project needs Full
-  Disk Access for the app (System Settings > Privacy & Security); without it macOS hides
-  some of the user's processes and a move is refused with that hint. Live agent sessions
-  are not detected on macOS yet.
+- The check for programs working inside a moved folder cannot see processes the system
+  protects (hardened services on Linux; on macOS everything an app without Full Disk
+  Access may not inspect). The plan then lists that as an item to check by hand; a check
+  that cannot run at all blocks the move. Live agent sessions are not detected on macOS
+  yet.
 - Windows support is in progress.

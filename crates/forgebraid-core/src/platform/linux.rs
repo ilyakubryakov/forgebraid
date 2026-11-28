@@ -133,8 +133,21 @@ pub fn xattr_names(path: &Path) -> std::io::Result<Vec<CString>> {
                 Err(error)
             };
         }
-        let mut names = vec![0u8; size as usize];
-        let size = libc::llistxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len());
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        // An attribute added between the two calls makes the list longer than the buffer
+        // (ERANGE); a little headroom and one retry cover that.
+        let mut names = vec![0u8; size as usize + 256];
+        let mut size = libc::llistxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len());
+        if size < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE) {
+            let wanted = libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0);
+            if wanted < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            names = vec![0u8; wanted as usize + 256];
+            size = libc::llistxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len());
+        }
         if size < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -167,10 +180,20 @@ pub fn sync_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Processes, other than this one, whose working folder or an open file is inside
 /// `dir`, sorted by pid.
 pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
+    use std::os::unix::fs::MetadataExt;
     let own = std::process::id();
     let Ok(entries) = std::fs::read_dir(PROC_ROOT) else {
-        return (Vec::new(), Support::Full);
+        return (
+            Vec::new(),
+            Support::Unsupported("the process list in /proc could not be read"),
+        );
     };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    // A process that ended meanwhile is gone, not hidden; anything else about one of
+    // this user's processes means the check did not see everything.
+    let hidden = |error: &std::io::Error| error.kind() != std::io::ErrorKind::NotFound;
+    let mut skipped = false;
     let mut found = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let Some(pid) = entry
@@ -183,16 +206,26 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
         if pid == own {
             continue;
         }
-        let cwd = std::fs::read_link(entry.path().join("cwd")).ok();
+        let mine = entry.metadata().is_ok_and(|metadata| metadata.uid() == uid);
+        let cwd = match std::fs::read_link(entry.path().join("cwd")) {
+            Ok(cwd) => Some(cwd),
+            Err(error) => {
+                skipped |= mine && hidden(&error);
+                None
+            }
+        };
         let inside = match &cwd {
             Some(cwd) if cwd.starts_with(dir) => Some(cwd.clone()),
-            _ => std::fs::read_dir(entry.path().join("fd"))
-                .ok()
-                .and_then(|fds| {
-                    fds.filter_map(Result::ok)
-                        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-                        .find(|target| target.starts_with(dir))
-                }),
+            _ => match std::fs::read_dir(entry.path().join("fd")) {
+                Ok(fds) => fds
+                    .filter_map(Result::ok)
+                    .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                    .find(|target| target.starts_with(dir)),
+                Err(error) => {
+                    skipped |= mine && hidden(&error);
+                    None
+                }
+            },
         };
         if let Some(cwd) = inside {
             let command = std::fs::read(entry.path().join("cmdline"))
@@ -208,7 +241,15 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
         }
     }
     found.sort_by_key(|process| process.pid);
-    (found, Support::Full)
+    let support = if skipped {
+        Support::Partial(
+            "some of this user's processes are protected from inspection, such as hardened \
+             services",
+        )
+    } else {
+        Support::Full
+    };
+    (found, support)
 }
 
 /// Paths under the kernel's pseudo filesystems, which are never read as data.
