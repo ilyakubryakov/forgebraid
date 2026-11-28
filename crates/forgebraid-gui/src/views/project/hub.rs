@@ -10,7 +10,9 @@ use forgebraid_core::hub::memory::{Location, MemoryReport, Problem};
 use iced::widget::{checkbox, column, container, pick_list, row, tooltip};
 use iced::{Element, Fill};
 
-use crate::agent_hub::{HubReport, OpenRequest};
+use crate::agent_hub::{
+    HubReport, LIVE_DETECTION_UNAVAILABLE, OpenRequest, SESSION_MAY_BE_RUNNING,
+};
 use crate::app::{Message, ProjectMessage};
 use crate::project_actions::{ProjectActivity, display_error};
 
@@ -59,6 +61,8 @@ pub(super) fn panel<'a>(
             }))
             .spacing(12);
             column![
+                (!report.live_detection_available())
+                    .then(|| caption(LIVE_DETECTION_UNAVAILABLE, BODY)),
                 sessions_toggle,
                 (!report.sessions.ambiguous_with.is_empty()).then(|| notice(
                     "Ambiguous Claude Code session locations",
@@ -187,7 +191,9 @@ fn agent_panel<'a>(
             .unwrap_or(&session.id);
         let status = match &session.live {
             Some(live) => live_status(live.status.as_deref(), live.attached),
-            None if session.live_unverified => "Live status unverified".into(),
+            None if session.live_unverified || !report.live_detection_available() => {
+                "Live status unverified".into()
+            }
             None => "Past session".into(),
         };
         let details = [
@@ -318,7 +324,7 @@ fn agent_panel<'a>(
                         Tone::Neutral
                     },
                 ),
-                badge(
+                report.live_detection_available().then(|| badge(
                     Icon::Terminal,
                     format!("{live_count} live"),
                     if live_count > 0 {
@@ -326,7 +332,7 @@ fn agent_panel<'a>(
                     } else {
                         Tone::Neutral
                     }
-                ),
+                )),
             ]
             .align_y(iced::Center)
             .spacing(8)
@@ -491,16 +497,22 @@ pub(super) fn confirmation<'a>(
     path: &Path,
     activity: &'a ProjectActivity,
 ) -> Option<Element<'a, Message>> {
-    let (id, request, _) = activity.pending_open.as_ref()?;
+    let pending = activity.pending_open.as_ref()?;
     Some(
         column![
-            notice("Work project", request.description(path)),
+            pending
+                .work
+                .then(|| notice("Work project", pending.request.description(path))),
+            pending.unknown_live_status.then(|| notice(
+                LIVE_DETECTION_UNAVAILABLE,
+                format!("{SESSION_MAY_BE_RUNNING} Resume it here anyway?"),
+            )),
             row![
                 action_button(
                     path,
                     Icon::Confirm,
                     "Confirm",
-                    Some(ProjectMessage::ConfirmOpen(*id))
+                    Some(ProjectMessage::ConfirmOpen(pending.id))
                 )
                 .style(primary),
                 action_button(

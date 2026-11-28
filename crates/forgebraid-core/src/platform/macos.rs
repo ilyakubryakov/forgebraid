@@ -25,20 +25,26 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The umask of this process. macOS can only read the umask by setting it, and it is
-/// process-wide: a file another thread creates in that instant gets the temporary
-/// value. So it is read only once, and the temporary value is the private 077, which
-/// can only make such a file stricter. A umask changed later is not seen.
-pub fn umask() -> u32 {
-    static UMASK: OnceLock<u32> = OnceLock::new();
-    *UMASK.get_or_init(|| {
+static UMASK: OnceLock<u32> = OnceLock::new();
+
+/// Reads the umask, which macOS only reveals by setting it. The change is process-wide,
+/// so the CLI and the app call this first thing in `main`, before any other thread or
+/// child exists.
+pub fn capture_umask() {
+    UMASK.get_or_init(|| {
         // SAFETY: umask has no preconditions; the old value is restored right away.
         unsafe {
-            let old = libc::umask(0o077);
+            let old = libc::umask(0o022);
             libc::umask(old);
             u32::from(old)
         }
-    })
+    });
+}
+
+/// The umask captured at start, or the common 022 when `capture_umask` was not called
+/// (tests, other embedders); it is never probed later, when threads may be running.
+pub fn umask() -> u32 {
+    UMASK.get().copied().unwrap_or(0o022)
 }
 
 fn c_path(path: &Path) -> std::io::Result<CString> {
@@ -53,50 +59,71 @@ pub fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
     let to_c = c_path(to)?;
     let mut first_error = None;
     for name in xattr_names(from)? {
-        // SAFETY: the strings are NUL-terminated and the buffer has the length passed.
-        unsafe {
-            let length = libc::getxattr(
-                from_c.as_ptr(),
+        let value = match read_xattr(&from_c, &name) {
+            Ok(value) => value,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
+        // SAFETY: the strings are NUL-terminated and `value` holds `value.len()` bytes.
+        let set = unsafe {
+            libc::setxattr(
+                to_c.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if set != 0 {
+            first_error.get_or_insert_with(std::io::Error::last_os_error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// The value of one attribute. A value that grows between sizing and reading (ERANGE)
+/// is read again; the buffer is never empty and the length is checked before use.
+fn read_xattr(path: &CString, name: &CString) -> std::io::Result<Vec<u8>> {
+    for _ in 0..4 {
+        // SAFETY: a null buffer asks only for the size.
+        let size = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
                 name.as_ptr(),
                 std::ptr::null_mut(),
                 0,
                 0,
                 libc::XATTR_NOFOLLOW,
-            );
-            if length < 0 {
-                first_error.get_or_insert_with(std::io::Error::last_os_error);
-                continue;
-            }
-            let mut value = vec![0u8; length as usize];
-            let length = libc::getxattr(
-                from_c.as_ptr(),
+            )
+        };
+        if size < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut value = vec![0u8; size as usize + 64];
+        // SAFETY: the buffer holds `value.len()` bytes.
+        let read = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
                 name.as_ptr(),
                 value.as_mut_ptr().cast(),
                 value.len(),
                 0,
                 libc::XATTR_NOFOLLOW,
-            );
-            if length < 0 {
-                first_error.get_or_insert_with(std::io::Error::last_os_error);
-                continue;
-            }
-            if libc::setxattr(
-                to_c.as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                length as usize,
-                0,
-                libc::XATTR_NOFOLLOW,
-            ) != 0
-            {
-                first_error.get_or_insert_with(std::io::Error::last_os_error);
-            }
+            )
+        };
+        if read >= 0 && (read as usize) <= value.len() {
+            value.truncate(read as usize);
+            return Ok(value);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ERANGE) {
+            return Err(error);
         }
     }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    Err(std::io::Error::from_raw_os_error(libc::ERANGE))
 }
 
 pub fn xattr_names(path: &Path) -> std::io::Result<Vec<CString>> {
@@ -137,6 +164,7 @@ pub fn xattr_names(path: &Path) -> std::io::Result<Vec<CString>> {
 /// what `to` has beyond them.
 pub fn sync_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
     try_copy_xattrs(from, to)?;
+    sync_acl(from, to)?;
     let wanted = xattr_names(from)?;
     let to_c = c_path(to)?;
     for name in xattr_names(to)? {
@@ -149,6 +177,46 @@ pub fn sync_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+
+unsafe extern "C" {
+    fn acl_get_link_np(path: *const libc::c_char, kind: c_int) -> *mut c_void;
+    fn acl_set_link_np(path: *const libc::c_char, kind: c_int, acl: *mut c_void) -> c_int;
+    fn acl_init(count: c_int) -> *mut c_void;
+    fn acl_free(object: *mut c_void) -> c_int;
+}
+
+/// Gives `to` the extended ACL of `from`, or none when `from` has none: macOS keeps
+/// ACLs apart from extended attributes, and a new file may have inherited one from its
+/// folder that the original did not have.
+fn sync_acl(from: &Path, to: &Path) -> std::io::Result<()> {
+    let from_c = c_path(from)?;
+    let to_c = c_path(to)?;
+    // SAFETY: the path is NUL-terminated; a non-null result is freed below.
+    let mut acl = unsafe { acl_get_link_np(from_c.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            return Err(error);
+        }
+        // SAFETY: acl_init has no preconditions; the result is freed below.
+        acl = unsafe { acl_init(0) };
+        if acl.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    // SAFETY: the path is NUL-terminated and `acl` is a valid ACL from above.
+    let set = unsafe { acl_set_link_np(to_c.as_ptr(), ACL_TYPE_EXTENDED, acl) };
+    let result = if set == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    };
+    // SAFETY: `acl` came from acl_get_link_np or acl_init and is freed once.
+    unsafe { acl_free(acl) };
+    result
 }
 
 const PROC_PIDFDVNODEPATHINFO: c_int = 2;
@@ -201,56 +269,87 @@ fn vnode_path(path: &libc::vnode_info_path) -> PathBuf {
     super::path_from_bytes(&bytes[..end])
 }
 
+/// Every pid, or `None` when the list cannot be read completely: a buffer the kernel
+/// filled to the brim may have been too small, so it is read again with more room.
 fn all_pids() -> Option<Vec<c_int>> {
-    // SAFETY: a null buffer asks only for the number of processes.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if count <= 0 {
-        return None;
+    let mut room = 64;
+    for _ in 0..4 {
+        // SAFETY: a null buffer asks only for the number of processes.
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if count <= 0 {
+            return None;
+        }
+        let mut pids = vec![0 as c_int; count as usize + room];
+        let bytes = (pids.len() * std::mem::size_of::<c_int>()) as c_int;
+        // SAFETY: the buffer holds `bytes` bytes.
+        let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if filled <= 0 {
+            return None;
+        }
+        if (filled as usize) < pids.len() {
+            pids.truncate(filled as usize);
+            return Some(pids);
+        }
+        room *= 4;
     }
-    let mut pids = vec![0 as c_int; count as usize + 64];
-    let bytes = (pids.len() * std::mem::size_of::<c_int>()) as c_int;
-    // SAFETY: the buffer holds `bytes` bytes.
-    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    if count <= 0 {
-        return None;
-    }
-    pids.truncate(count as usize);
-    Some(pids)
+    None
 }
 
-/// The paths of the files `pid` has open; the error is the errno of the failed call,
-/// or `None` when the list may have been cut short.
-fn open_vnode_paths(pid: c_int) -> Result<Vec<PathBuf>, Option<i32>> {
-    clear_errno();
-    // SAFETY: a null buffer asks only for the size the descriptor list needs.
-    let needed =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if needed < 0 || (needed == 0 && failed()) {
-        return Err(last_errno());
-    }
-    let slack = 32 * std::mem::size_of::<libc::proc_fdinfo>();
-    let capacity = (needed as usize + slack) / std::mem::size_of::<libc::proc_fdinfo>();
-    let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
-    let bytes = (capacity * std::mem::size_of::<libc::proc_fdinfo>()) as c_int;
-    clear_errno();
-    // SAFETY: the buffer has room for `capacity` entries, which is `bytes` bytes.
-    let filled = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            fds.as_mut_ptr().cast(),
-            bytes,
-        )
+/// How much of a process's open files could be read.
+enum Coverage {
+    Complete,
+    /// The process ended while it was being read.
+    Gone,
+    Incomplete,
+}
+
+/// The paths of the files `pid` has open that could be read, and whether that is all
+/// of them. Paths found are kept even when a later descriptor cannot be read, so a
+/// confirmed hit is never lost to a partial failure.
+fn open_vnode_paths(pid: c_int) -> (Vec<PathBuf>, Coverage) {
+    let gone_or_incomplete = |errno: Option<i32>| {
+        if errno == Some(libc::ESRCH) {
+            Coverage::Gone
+        } else {
+            Coverage::Incomplete
+        }
     };
-    if filled < 0 || (filled == 0 && failed()) {
-        return Err(last_errno());
+    let mut fds: Vec<libc::proc_fdinfo> = Vec::new();
+    let mut complete = false;
+    let mut slack = 32;
+    for _ in 0..3 {
+        clear_errno();
+        // SAFETY: a null buffer asks only for the size the descriptor list needs.
+        let needed =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if needed < 0 || (needed == 0 && failed()) {
+            return (Vec::new(), gone_or_incomplete(last_errno()));
+        }
+        let capacity = needed as usize / std::mem::size_of::<libc::proc_fdinfo>() + slack;
+        fds = Vec::with_capacity(capacity);
+        let bytes = (capacity * std::mem::size_of::<libc::proc_fdinfo>()) as c_int;
+        clear_errno();
+        // SAFETY: the buffer has room for `capacity` entries, which is `bytes` bytes.
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        if filled < 0 || (filled == 0 && failed()) {
+            return (Vec::new(), gone_or_incomplete(last_errno()));
+        }
+        // SAFETY: the kernel wrote `filled` bytes of whole proc_fdinfo entries.
+        unsafe { fds.set_len(filled as usize / std::mem::size_of::<libc::proc_fdinfo>()) };
+        if filled < bytes {
+            complete = true;
+            break;
+        }
+        slack *= 8;
     }
-    if filled >= bytes {
-        return Err(None);
-    }
-    // SAFETY: the kernel wrote `filled` bytes of whole proc_fdinfo entries.
-    unsafe { fds.set_len(filled as usize / std::mem::size_of::<libc::proc_fdinfo>()) };
     let mut paths = Vec::new();
     for fd in fds
         .iter()
@@ -259,6 +358,7 @@ fn open_vnode_paths(pid: c_int) -> Result<Vec<PathBuf>, Option<i32>> {
         // SAFETY: the struct is plain data and its size is passed.
         let mut info: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<VnodeFdInfoWithPath>() as c_int;
+        clear_errno();
         // SAFETY: the buffer is `info` and its size is passed.
         let got = unsafe {
             libc::proc_pidfdinfo(
@@ -270,66 +370,45 @@ fn open_vnode_paths(pid: c_int) -> Result<Vec<PathBuf>, Option<i32>> {
             )
         };
         if got == size {
-            paths.push(vnode_path(&info.pvip));
+            let path = vnode_path(&info.pvip);
+            if path.as_os_str().is_empty() {
+                complete = false;
+            } else {
+                paths.push(path);
+            }
         } else {
             match last_errno() {
                 Some(libc::EBADF) => {}
-                errno => return Err(errno),
+                Some(libc::ESRCH) => return (paths, Coverage::Gone),
+                _ => complete = false,
             }
         }
     }
-    Ok(paths)
+    let coverage = if complete {
+        Coverage::Complete
+    } else {
+        Coverage::Incomplete
+    };
+    (paths, coverage)
 }
 
-/// The arguments of `pid` from KERN_PROCARGS2: argc, the executable path, padding,
-/// then argc NUL-terminated arguments.
+/// The short name of `pid` (no arguments, which can carry secrets that would end up
+/// in a saved plan), or the file name of its executable.
 fn command_of(pid: c_int) -> String {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut size: libc::size_t = 0;
-    // SAFETY: a null buffer asks only for the size.
-    let sized = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    let mut buffer = vec![0u8; size];
-    // SAFETY: the buffer holds `size` bytes.
-    let read = sized == 0
-        && unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                buffer.as_mut_ptr().cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } == 0;
-    if read && size > std::mem::size_of::<c_int>() {
-        buffer.truncate(size);
-        let argc = c_int::from_ne_bytes(buffer[..4].try_into().expect("four bytes"));
-        let rest = &buffer[4..];
-        let arguments: Vec<String> = rest
-            .split(|&byte| byte == 0)
-            .skip(1)
-            .filter(|part| !part.is_empty())
-            .take(argc.max(0) as usize)
-            .map(|part| String::from_utf8_lossy(part).into_owned())
-            .collect();
-        if !arguments.is_empty() {
-            return arguments.join(" ");
-        }
+    let mut name = [0u8; 256];
+    // SAFETY: the buffer holds the size passed.
+    let length = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+    if length > 0 {
+        return String::from_utf8_lossy(&name[..length as usize]).into_owned();
     }
     let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the buffer holds the size passed.
     let length = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
     if length > 0 {
-        String::from_utf8_lossy(&path[..length as usize]).into_owned()
+        let path = Path::new(std::ffi::OsStr::from_bytes(&path[..length as usize]));
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
     } else {
         String::new()
     }
@@ -383,15 +462,13 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
         };
         let hit = match &cwd {
             Some(cwd) if inside(cwd) => Some(cwd.clone()),
-            _ => match open_vnode_paths(pid) {
-                Ok(paths) => paths.into_iter().find(|path| inside(path)),
-                Err(errno) => {
-                    if errno != Some(libc::ESRCH) {
-                        skipped = true;
-                    }
-                    None
+            _ => {
+                let (paths, coverage) = open_vnode_paths(pid);
+                if matches!(coverage, Coverage::Incomplete) {
+                    skipped = true;
                 }
-            },
+                paths.into_iter().find(|path| inside(path))
+            }
         };
         if let Some(cwd) = hit {
             found.push(Process {
@@ -499,6 +576,7 @@ mod tests {
 
     #[test]
     fn umask_matches_the_mode_of_a_new_file() {
+        capture_umask();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new");
@@ -519,7 +597,9 @@ mod tests {
         let (found, support) = processes_inside(dir.path());
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(support, Support::Full);
+        // Full or Partial depends on the machine (Full Disk Access, protected system
+        // processes); either way the child must be found.
+        assert!(!matches!(support, Support::Unsupported(_)), "{support:?}");
         let process = found
             .iter()
             .find(|process| process.pid == child.id())

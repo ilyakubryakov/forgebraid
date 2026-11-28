@@ -4,7 +4,8 @@ use forgebraid_core::remote::Ownership;
 
 use crate::management::{
     BuildAction, BuildCompletion, BuildDialog, BuildInfo, DestinationMode, JournalDialog,
-    Message as Operation, MoveDialog, MoveDraft, NewDialog, RollbackTarget, Screen, TextField,
+    Message as Operation, MoveDialog, MoveDraft, MoveOperationError, NewDialog, ProcessCheck,
+    RollbackTarget, Screen, TextField,
 };
 
 pub const OPERATION_SCROLL: &str = "operation";
@@ -111,6 +112,7 @@ impl App {
             message,
             Operation::ReviewRollback(_)
                 | Operation::RollbackReviewed(_)
+                | Operation::AcceptRollbackProcessCheck(_)
                 | Operation::CancelRollback
                 | Operation::Rollback
                 | Operation::RolledBack(_)
@@ -125,8 +127,18 @@ impl App {
                         Operation::Applied(Ok(result)) => Some(result.to.clone()),
                         _ => None,
                     };
-                    let apply_completed = matches!(message, Operation::Applied(_));
-                    let task = update_move(dialog, message, snapshot, could_write, Instant::now());
+                    let apply_completed = matches!(
+                        message,
+                        Operation::Applied(Err(MoveOperationError::Other(_)))
+                    );
+                    let task = update_move(
+                        dialog,
+                        message,
+                        snapshot,
+                        could_write,
+                        Instant::now(),
+                        management::journal_root,
+                    );
                     if let Some(path) = path {
                         return Task::batch([task, self.rescan_and_select(path)]);
                     }
@@ -287,20 +299,30 @@ impl App {
                 }
                 return scroll_to_top();
             }
-            Operation::CancelRollback if !rollback.busy => rollback.confirmation = None,
-            Operation::Rollback if !rollback.busy && could_write => {
-                if rollback
-                    .confirmation
-                    .as_ref()
-                    .is_some_and(|(_, shown)| project_actions::prompt_ready(*shown, Instant::now()))
-                    && let Some((target, _)) = rollback.confirmation.take()
+            Operation::AcceptRollbackProcessCheck(accepted) if !rollback.busy && could_write => {
+                if let Some(check) = rollback.process_check.as_mut() {
+                    check.accepted = accepted;
+                }
+            }
+            Operation::CancelRollback if !rollback.busy => {
+                rollback.confirmation = None;
+                rollback.process_check = None;
+            }
+            Operation::Rollback if could_write && rollback.can_confirm() => {
+                if let Some((target, shown)) = rollback.confirmation.as_ref()
+                    && project_actions::prompt_ready(*shown, Instant::now())
                 {
+                    let target = target.clone();
+                    let accepted = rollback
+                        .process_check
+                        .take()
+                        .is_some_and(|check| check.accepted);
                     rollback.busy = true;
-                    return run(
+                    return run_with_error(
                         "rollback move",
                         move || {
                             let (config, known_work) = context()?;
-                            target.run(&config, &known_work)
+                            target.run(&config, &known_work, accepted)
                         },
                         Operation::RolledBack,
                     );
@@ -308,6 +330,18 @@ impl App {
             }
             Operation::RolledBack(result) if rollback.busy => {
                 rollback.busy = false;
+                let result = match result {
+                    Err(MoveOperationError::PartialProcessCheck(reason)) => {
+                        if let Some((_, shown)) = rollback.confirmation.as_mut() {
+                            *shown = Instant::now();
+                            rollback.process_check = Some(ProcessCheck::new(reason));
+                        }
+                        return scroll_to_top();
+                    }
+                    Err(MoveOperationError::Other(error)) => Err(error),
+                    Ok(path) => Ok(path),
+                };
+                rollback.confirmation = None;
                 let path = result.as_ref().ok().cloned();
                 rollback.result = Some(result);
                 let journals = if let Some(Screen::Journal(dialog)) = self.management.as_mut() {
@@ -345,6 +379,7 @@ fn update_move(
     snapshot: &Snapshot,
     could_write: bool,
     now: Instant,
+    journal_root: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
 ) -> Task<Message> {
     let editing = !dialog.planning
         && !dialog.applying
@@ -403,9 +438,20 @@ fn update_move(
                 return scroll_to_top();
             }
         }
+        Operation::AcceptApplyProcessCheck(accepted) if !dialog.applying && could_write => {
+            if let Some(draft) = dialog.draft.as_mut()
+                && draft.confirmation.is_some()
+                && let Some(check) = draft.process_check.as_mut()
+            {
+                check.accepted = accepted;
+            }
+        }
         Operation::CancelApply if !dialog.applying => {
             if let Some(draft) = dialog.draft.as_mut() {
                 draft.confirmation = None;
+                if let Some(check) = draft.process_check.as_mut() {
+                    check.accepted = false;
+                }
             }
         }
         Operation::Apply if !dialog.applying && could_write => {
@@ -413,29 +459,39 @@ fn update_move(
                 draft
                     .confirmation
                     .is_some_and(|shown| project_actions::prompt_ready(shown, now))
-                    && draft.applicable()
+                    && draft.can_confirm()
             }) {
                 dialog.applying = true;
                 dialog.error = None;
                 draft.confirmation = None;
                 let plan = draft.selected_plan();
-                let data = Arc::clone(&draft.data);
+                let request = draft.apply_request();
+                if let Some(check) = draft.process_check.as_mut() {
+                    check.accepted = false;
+                }
+                let work = draft.data.work;
                 let config = snapshot.config.clone();
-                return run(
+                return run_with_error(
                     "apply move",
                     move || {
-                        let root = management::journal_root()?;
-                        management::apply(&plan, &data.request, &root, &config, data.work)
+                        let root = journal_root()?;
+                        management::apply(&plan, &request, &root, &config, work)
                     },
                     Operation::Applied,
                 );
             }
         }
-        Operation::Applied(result) => {
+        Operation::Applied(result) if dialog.applying => {
             dialog.applying = false;
             match result {
                 Ok(result) => dialog.result = Some(result),
-                Err(error) => dialog.error = Some(error),
+                Err(MoveOperationError::PartialProcessCheck(reason)) => {
+                    if let Some(draft) = dialog.draft.as_mut() {
+                        draft.process_check = Some(ProcessCheck::new(reason));
+                        draft.confirmation = Some(now);
+                    }
+                }
+                Err(MoveOperationError::Other(error)) => dialog.error = Some(error),
             }
             return scroll_to_top();
         }
@@ -559,9 +615,19 @@ fn run<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
     complete: impl Fn(Result<T, String>) -> Operation + Send + 'static,
 ) -> Task<Message> {
+    run_with_error(operation, move || work().map_err(display_error), complete)
+}
+
+fn run_with_error<T: Send + 'static, E: From<String> + Send + 'static>(
+    operation: &'static str,
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+    complete: impl Fn(Result<T, E>) -> Operation + Send + 'static,
+) -> Task<Message> {
     Task::perform(worker::run(operation, work), move |result| {
         Message::Manage(complete(
-            result.and_then(|result| result).map_err(display_error),
+            result
+                .map_err(|error| E::from(display_error(error)))
+                .and_then(|result| result),
         ))
     })
 }
@@ -574,16 +640,16 @@ fn scroll_to_top() -> Task<Message> {
 mod tests {
     use std::fs;
 
-    use forgebraid_core::moves::Step;
+    use forgebraid_core::moves::{self, Journal, Manual, Step};
 
     use super::*;
-    use crate::app::tests::test_args;
-    use crate::management::{BuildSuccess, RestartTarget};
+    use crate::app::tests::{task_output, test_args};
+    use crate::management::{BuildSuccess, PlannedMove, RestartTarget};
 
-    #[test]
-    fn apply_requires_a_review_of_the_unchanged_selection_and_starts_only_once() {
+    fn move_fixture() -> (tempfile::TempDir, Snapshot, MoveDialog, Arc<PlannedMove>) {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("projects");
+        fs::create_dir(&root).unwrap();
         let source = root.join("source");
         fs::create_dir(&source).unwrap();
         fs::write(
@@ -607,7 +673,7 @@ mod tests {
             },
             self_source: None,
         };
-        let mut dialog = MoveDialog {
+        let dialog = MoveDialog {
             from: Some(source),
             name: "destination".into(),
             ..MoveDialog::default()
@@ -615,8 +681,18 @@ mod tests {
         let mut request = dialog.request(&root, &root).unwrap();
         request.home = None;
         request.agent_homes = None;
-        let plan =
-            management::PlannedMove::load(request, &snapshot.config, &[], Some(&root)).unwrap();
+        let mut plan = PlannedMove::load(request, &snapshot.config, &[], Some(&root)).unwrap();
+        Arc::get_mut(&mut plan)
+            .unwrap()
+            .plan
+            .manual
+            .retain(|item| !management::is_partial_process_check(item));
+        (temp, snapshot, dialog, plan)
+    }
+
+    #[test]
+    fn apply_requires_a_review_of_the_unchanged_selection_and_starts_only_once() {
+        let (temp, snapshot, mut dialog, plan) = move_fixture();
         let edit = plan
             .plan
             .steps
@@ -624,65 +700,192 @@ mod tests {
             .position(|step| matches!(step, Step::EditFile { .. }))
             .unwrap();
         let now = Instant::now();
+        let send = |dialog: &mut MoveDialog, operation, could_write, at| {
+            let journal = temp.path().join("journal");
+            update_move(dialog, operation, &snapshot, could_write, at, move || {
+                Ok(journal)
+            })
+            .units()
+        };
 
-        let _ = update_move(&mut dialog, Operation::Plan, &snapshot, true, now);
-        let _ = update_move(
-            &mut dialog,
-            Operation::Planned(Ok(plan)),
-            &snapshot,
-            true,
-            now,
-        );
-        assert_eq!(
-            update_move(&mut dialog, Operation::Apply, &snapshot, true, now).units(),
-            0
-        );
-        let _ = update_move(&mut dialog, Operation::ReviewApply, &snapshot, true, now);
+        send(&mut dialog, Operation::Plan, true, now);
+        send(&mut dialog, Operation::Planned(Ok(plan)), true, now);
+        assert_eq!(send(&mut dialog, Operation::Apply, true, now), 0);
+        send(&mut dialog, Operation::ReviewApply, true, now);
         assert_eq!(dialog.draft.as_ref().unwrap().confirmation, Some(now));
         let early = now + Duration::from_millis(499);
-        assert_eq!(
-            update_move(&mut dialog, Operation::Apply, &snapshot, true, early).units(),
-            0
-        );
-        let _ = update_move(
-            &mut dialog,
-            Operation::ToggleFile(edit, false),
-            &snapshot,
-            true,
-            early,
-        );
+        assert_eq!(send(&mut dialog, Operation::Apply, true, early), 0);
+        send(&mut dialog, Operation::ToggleFile(edit, false), true, early);
         assert!(dialog.draft.as_ref().unwrap().included[edit]);
 
-        let _ = update_move(&mut dialog, Operation::CancelApply, &snapshot, true, early);
+        send(&mut dialog, Operation::CancelApply, true, early);
         let ready = now + Duration::from_millis(500);
-        assert_eq!(
-            update_move(&mut dialog, Operation::Apply, &snapshot, true, ready).units(),
-            0
-        );
-        let _ = update_move(
-            &mut dialog,
-            Operation::ToggleFile(edit, false),
-            &snapshot,
-            true,
-            ready,
-        );
+        assert_eq!(send(&mut dialog, Operation::Apply, true, ready), 0);
+        send(&mut dialog, Operation::ToggleFile(edit, false), true, ready);
         assert!(!dialog.draft.as_ref().unwrap().included[edit]);
-        let _ = update_move(&mut dialog, Operation::ReviewApply, &snapshot, true, ready);
+        send(&mut dialog, Operation::ReviewApply, true, ready);
         let ready = ready + Duration::from_millis(500);
-        assert_eq!(
-            update_move(&mut dialog, Operation::Apply, &snapshot, false, ready).units(),
-            0
-        );
-        assert_eq!(
-            update_move(&mut dialog, Operation::Apply, &snapshot, true, ready).units(),
-            1
-        );
+        assert_eq!(send(&mut dialog, Operation::Apply, false, ready), 0);
+        assert_eq!(send(&mut dialog, Operation::Apply, true, ready), 1);
         assert!(dialog.applying);
         assert!(dialog.draft.as_ref().unwrap().confirmation.is_none());
-        assert_eq!(
-            update_move(&mut dialog, Operation::Apply, &snapshot, true, ready).units(),
-            0
+        assert_eq!(send(&mut dialog, Operation::Apply, true, ready), 0);
+    }
+
+    #[test]
+    fn partial_check_in_the_plan_requires_a_fresh_acknowledgement() {
+        let (temp, snapshot, mut dialog, mut plan) = move_fixture();
+        let data = Arc::get_mut(&mut plan).unwrap();
+        let reason = "the active-process check is incomplete (protected processes): make sure no program works inside the folder before applying";
+        data.plan.manual.push(Manual {
+            file: data.plan.from.clone(),
+            line: 0,
+            column: 0,
+            reason: reason.into(),
+            excerpt: String::new(),
+        });
+        dialog.draft = Some(MoveDraft::new(plan));
+        let now = Instant::now();
+        let ready = now + Duration::from_millis(500);
+        let send = |dialog: &mut MoveDialog, operation, at| {
+            let journal = temp.path().join("journal");
+            update_move(dialog, operation, &snapshot, true, at, move || Ok(journal)).units()
+        };
+        send(&mut dialog, Operation::ReviewApply, now);
+        let check = dialog
+            .draft
+            .as_ref()
+            .unwrap()
+            .process_check
+            .as_ref()
+            .unwrap();
+        assert_eq!(check.reason, reason);
+        assert!(!check.accepted);
+        assert_eq!(send(&mut dialog, Operation::Apply, ready), 0);
+        send(&mut dialog, Operation::AcceptApplyProcessCheck(true), ready);
+        assert!(dialog.draft.as_ref().unwrap().can_confirm());
+        assert!(
+            dialog
+                .draft
+                .as_ref()
+                .unwrap()
+                .apply_request()
+                .accept_partial_process_check
         );
+        send(&mut dialog, Operation::CancelApply, ready);
+        send(&mut dialog, Operation::ReviewApply, ready);
+        assert!(!dialog.draft.as_ref().unwrap().can_confirm());
+        assert!(
+            !dialog
+                .draft
+                .as_ref()
+                .unwrap()
+                .apply_request()
+                .accept_partial_process_check
+        );
+    }
+
+    #[test]
+    fn a_late_partial_check_shows_the_reason_and_applies_after_acknowledgement() {
+        let (temp, snapshot, mut dialog, plan) = move_fixture();
+        let from = plan.plan.from.clone();
+        let to = plan.plan.to.clone();
+        dialog.draft = Some(MoveDraft::new(plan));
+        let now = Instant::now();
+        let ready = now + Duration::from_millis(500);
+        let send = |dialog: &mut MoveDialog, operation, at| {
+            let journal = temp.path().join("journal");
+            update_move(dialog, operation, &snapshot, true, at, move || Ok(journal))
+        };
+        let _ = send(&mut dialog, Operation::ReviewApply, now);
+        assert!(
+            !dialog
+                .draft
+                .as_ref()
+                .unwrap()
+                .apply_request()
+                .accept_partial_process_check
+        );
+        assert_eq!(send(&mut dialog, Operation::Apply, ready).units(), 1);
+        assert!(dialog.applying);
+        let reason = "some processes are protected";
+        let _ = send(
+            &mut dialog,
+            Operation::Applied(Err(MoveOperationError::PartialProcessCheck(reason))),
+            ready,
+        );
+        assert!(!dialog.applying);
+        let check = dialog
+            .draft
+            .as_ref()
+            .unwrap()
+            .process_check
+            .as_ref()
+            .unwrap();
+        assert_eq!(check.reason, reason);
+        assert!(!check.accepted);
+        let retry = ready + Duration::from_millis(500);
+        assert_eq!(send(&mut dialog, Operation::Apply, retry).units(), 0);
+        assert!(from.is_dir());
+        let _ = send(&mut dialog, Operation::AcceptApplyProcessCheck(true), retry);
+        let Message::Manage(result @ Operation::Applied(Ok(_))) =
+            task_output(send(&mut dialog, Operation::Apply, retry))
+        else {
+            panic!("Expected a successful move");
+        };
+        let _ = send(&mut dialog, result, retry);
+        assert_eq!(dialog.result.unwrap().to, to);
+        assert!(to.is_dir());
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn journal_rollback_retries_the_same_move_only_after_acknowledgement() {
+        fn rollback(app: &mut App) -> &mut management::Rollback {
+            let Some(Screen::Journal(dialog)) = app.management.as_mut() else {
+                panic!("Expected journal screen");
+            };
+            &mut dialog.rollback
+        }
+
+        let (temp, snapshot, _, data) = move_fixture();
+        let plan = &data.plan;
+        let journal = Journal::for_plan(&temp.path().join("journal"), plan);
+        fs::create_dir_all(&journal.dir).unwrap();
+        moves::write_plan(plan, &journal.dir.join("plan.json")).unwrap();
+        fs::write(
+            journal.dir.join("log.jsonl"),
+            "{\"step\":0,\"status\":\"started\"}\n",
+        )
+        .unwrap();
+        fs::rename(&plan.from, &plan.to).unwrap();
+        let target = RollbackTarget::review(journal.dir, &snapshot.config, &[]).unwrap();
+        let (mut app, _) = App::new(test_args(temp.path()), None);
+        app.snapshot = Some(Arc::new(snapshot));
+        app.management = Some(Screen::Journal(JournalDialog::default()));
+        rollback(&mut app).confirmation =
+            Some((target, Instant::now() - Duration::from_millis(500)));
+        assert_eq!(app.update_management(Operation::Rollback).units(), 1);
+        assert!(rollback(&mut app).busy);
+        let reason = "some processes are protected";
+        let _ = app.update_management(Operation::RolledBack(Err(
+            MoveOperationError::PartialProcessCheck(reason),
+        )));
+        let check = rollback(&mut app).process_check.as_ref().unwrap();
+        assert_eq!(check.reason, reason);
+        assert!(!check.accepted);
+        rollback(&mut app).confirmation.as_mut().unwrap().1 -= Duration::from_millis(500);
+        assert_eq!(app.update_management(Operation::Rollback).units(), 0);
+        assert!(plan.to.is_dir());
+        let _ = app.update_management(Operation::AcceptRollbackProcessCheck(true));
+        let completed = task_output(app.update_management(Operation::Rollback));
+        let _ = app.update(completed);
+        let rollback = rollback(&mut app);
+        assert!(matches!(&rollback.result, Some(Ok(path)) if path == &plan.from));
+        assert!(rollback.confirmation.is_none());
+        assert!(rollback.process_check.is_none());
+        assert!(plan.from.is_dir());
+        assert!(!plan.to.exists());
     }
 
     #[test]

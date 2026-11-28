@@ -23,3 +23,9 @@ pub mod tree;
 pub use config::Config;
 pub use discovery::{Catalogue, Project, ScanOptions, scan};
 pub use platform::Support;
+
+/// Call first thing in `main`, before other threads or children exist: on macOS the
+/// umask can only be read by setting it, which is process-wide.
+pub fn startup() {
+    platform::capture_umask();
+}

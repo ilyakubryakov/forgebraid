@@ -14,7 +14,7 @@ use forgebraid_core::config::home_dir;
 use forgebraid_core::create::{self, NewProject, Source};
 use forgebraid_core::discovery::PROJECT_FILE;
 use forgebraid_core::moves::{
-    self, Journal, JournalSummary, Plan, PlanRequest, Step, Verification,
+    self, Journal, JournalSummary, Manual, MoveError, Plan, PlanRequest, Step, Verification,
 };
 use forgebraid_core::remote::{Ownership, RemoteLocation, redact_url};
 use forgebraid_core::selfbuild::{self, Builder, Status};
@@ -97,17 +97,19 @@ pub enum Message {
     Planned(Result<Arc<PlannedMove>, String>),
     ToggleFile(usize, bool),
     ReviewApply,
+    AcceptApplyProcessCheck(bool),
     CancelApply,
     Apply,
-    Applied(Result<Arc<MoveResult>, String>),
+    Applied(Result<Arc<MoveResult>, MoveOperationError>),
     Create,
     Created(Result<CreatedProject, String>),
     JournalsLoaded(Result<Arc<JournalList>, String>),
     ReviewRollback(PathBuf),
     RollbackReviewed(Result<RollbackTarget, String>),
+    AcceptRollbackProcessCheck(bool),
     CancelRollback,
     Rollback,
-    RolledBack(Result<PathBuf, String>),
+    RolledBack(Result<PathBuf, MoveOperationError>),
     BuildStatus(Result<Arc<BuildInfo>, String>),
     ReviewBuild(BuildAction),
     CancelBuild,
@@ -175,6 +177,7 @@ impl MoveDialog {
             home: home_dir(),
             agent_homes: forgebraid_core::hub::AgentHomes::from_env(),
             adopt: self.adopt,
+            accept_partial_process_check: false,
         })
     }
 }
@@ -280,14 +283,22 @@ pub struct MoveDraft {
     pub data: Arc<PlannedMove>,
     pub included: Vec<bool>,
     pub confirmation: Option<Instant>,
+    pub process_check: Option<ProcessCheck>,
 }
 
 impl MoveDraft {
     pub fn new(data: Arc<PlannedMove>) -> Self {
+        let process_check = data
+            .plan
+            .manual
+            .iter()
+            .find(|item| is_partial_process_check(item))
+            .map(|item| ProcessCheck::new(&item.reason));
         Self {
             included: vec![true; data.plan.steps.len()],
             data,
             confirmation: None,
+            process_check,
         }
     }
 
@@ -303,11 +314,64 @@ impl MoveDraft {
         self.data.plan.blockers.is_empty() && self.included.iter().any(|included| *included)
     }
 
+    pub fn can_confirm(&self) -> bool {
+        self.applicable()
+            && self
+                .process_check
+                .as_ref()
+                .is_none_or(|check| check.accepted)
+    }
+
+    pub fn apply_request(&self) -> PlanRequest {
+        let mut request = self.data.request.clone();
+        request.accept_partial_process_check = self
+            .process_check
+            .as_ref()
+            .is_some_and(|check| check.accepted);
+        request
+    }
+
     pub fn selected_plan(&self) -> Plan {
         let mut plan = self.data.plan.clone();
         let mut included = self.included.iter();
         plan.steps.retain(|_| included.next() == Some(&true));
         plan
+    }
+}
+
+pub fn is_partial_process_check(item: &Manual) -> bool {
+    // Core represents this check as an untyped manual item.
+    item.line == 0
+        && item.column == 0
+        && item.excerpt.is_empty()
+        && item
+            .reason
+            .starts_with("the active-process check is incomplete (")
+}
+
+pub struct ProcessCheck {
+    pub reason: String,
+    pub accepted: bool,
+}
+
+impl ProcessCheck {
+    pub fn new(reason: &str) -> Self {
+        Self {
+            reason: display_error(reason),
+            accepted: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum MoveOperationError {
+    PartialProcessCheck(&'static str),
+    Other(String),
+}
+
+impl From<String> for MoveOperationError {
+    fn from(error: String) -> Self {
+        Self::Other(display_error(error))
     }
 }
 
@@ -325,15 +389,19 @@ pub fn apply(
     root: &Path,
     config: &Config,
     confirmed_work: bool,
-) -> Result<Arc<MoveResult>, String> {
+) -> Result<Arc<MoveResult>, MoveOperationError> {
     if !confirmed_work && has_work_checkout(plan, config) {
-        return Err("Work remotes are now configured. Generate a new plan to review the work-project warning.".into());
+        return Err(MoveOperationError::Other(
+            "Work remotes are now configured. Generate a new plan to review the work-project warning."
+                .into(),
+        ));
     }
     let journal = moves::apply(plan, request, root).map_err(|error| match error {
-        moves::MoveError::Failed { .. } => display_error(format!(
+        MoveError::Failed { .. } => format!(
             "{error}\nJournal: {}",
             Journal::for_plan(root, plan).dir.display()
-        )),
+        )
+        .into(),
         _ => move_error(error),
     })?;
     let verification = moves::verify(plan, request);
@@ -345,13 +413,14 @@ pub fn apply(
     }))
 }
 
-fn move_error(error: moves::MoveError) -> String {
+fn move_error(error: MoveError) -> MoveOperationError {
     match error {
-        moves::MoveError::JournalBusy(path) => display_error(format!(
+        MoveError::PartialProcessCheck(reason) => MoveOperationError::PartialProcessCheck(reason),
+        MoveError::JournalBusy(path) => format!(
             "Another move or rollback is running in this journal folder. Wait for it to finish and try again.\nJournal folder: {}",
             path.display()
-        )),
-        _ => display_error(error),
+        ).into(),
+        _ => error.to_string().into(),
     }
 }
 
@@ -379,6 +448,7 @@ pub struct JournalDialog {
 pub struct Rollback {
     pub reviewing: bool,
     pub confirmation: Option<(RollbackTarget, Instant)>,
+    pub process_check: Option<ProcessCheck>,
     pub busy: bool,
     pub result: Option<Result<PathBuf, String>>,
 }
@@ -386,6 +456,14 @@ pub struct Rollback {
 impl Rollback {
     pub fn locked(&self) -> bool {
         self.reviewing || self.confirmation.is_some() || self.busy
+    }
+
+    pub fn can_confirm(&self) -> bool {
+        !self.busy
+            && self
+                .process_check
+                .as_ref()
+                .is_none_or(|check| check.accepted)
     }
 }
 
@@ -402,22 +480,34 @@ impl RollbackTarget {
         Ok(Self { dir, work })
     }
 
-    pub fn run(self, config: &Config, known_work: &[PathBuf]) -> Result<PathBuf, String> {
+    pub fn run(
+        self,
+        config: &Config,
+        known_work: &[PathBuf],
+        accept_partial_process_check: bool,
+    ) -> Result<PathBuf, MoveOperationError> {
         let journal = Journal { dir: self.dir };
         if !journal_has_log(&journal)? {
-            return Err("This move journal has no recorded steps.".into());
+            return Err(MoveOperationError::Other(
+                "This move journal has no recorded steps.".into(),
+            ));
         }
         let plan = journal.plan().map_err(display_error)?;
         let summary = journal.summary().map_err(display_error)?;
         if summary.rolled_back_steps >= summary.total_steps
             && (summary.repaired_after_rollback || !can_retry_worktree_repair(&plan))
         {
-            return Err("This move journal has no remaining rollback steps.".into());
+            return Err(MoveOperationError::Other(
+                "This move journal has no remaining rollback steps.".into(),
+            ));
         }
         if !self.work && rollback_affects_work(&plan, config, known_work) {
-            return Err("Work remotes are now configured. Review the rollback again to see the work-project warning.".into());
+            return Err(MoveOperationError::Other(
+                "Work remotes are now configured. Review the rollback again to see the work-project warning."
+                    .into(),
+            ));
         }
-        moves::rollback(&journal).map_err(move_error)?;
+        moves::rollback_accepting(&journal, accept_partial_process_check).map_err(move_error)?;
         Ok(if plan.adopt { plan.to } else { plan.from })
     }
 }
@@ -1184,6 +1274,7 @@ mod tests {
             home: None,
             agent_homes: None,
             adopt: false,
+            accept_partial_process_check: false,
         }
     }
 
@@ -1217,7 +1308,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("projects");
         fs::create_dir(&root).unwrap();
-        let request = move_request(&root);
+        let mut request = move_request(&root);
+        request.accept_partial_process_check = true;
         let included = root.join("included.md");
         let skipped = root.join("skipped.md");
         let before = format!("Project: {}\n", request.from.display());
@@ -1256,7 +1348,7 @@ mod tests {
                 .unwrap()
                 .contains(result.to.to_str().unwrap())
         );
-        moves::rollback(&result.journal).unwrap();
+        moves::rollback_accepting(&result.journal, true).unwrap();
         let summary = result.journal.summary().unwrap();
         assert_eq!(summary.rolled_back_steps, summary.total_steps);
         assert!(result.from.is_dir());
@@ -1372,7 +1464,7 @@ mod tests {
         fs::rename(&plan.from, &plan.to).unwrap();
         let target = RollbackTarget::review(partial.summary.dir.clone(), &config(), &[]).unwrap();
         assert!(!target.work);
-        assert_eq!(target.run(&config(), &[]).unwrap(), plan.from);
+        assert_eq!(target.run(&config(), &[], true).unwrap(), plan.from);
         assert!(plan.from.is_dir());
         assert!(!plan.to.exists());
         assert!(!list_journals(&root).unwrap().entries[1].can_rollback);
@@ -1405,23 +1497,22 @@ mod tests {
             "[remote \"origin\"]\nurl = https://example.invalid/team/repo.git\n",
         )
         .unwrap();
-        assert!(
-            old_review
-                .run(&config(), &[])
-                .unwrap_err()
-                .contains("Work remotes")
-        );
+        assert!(matches!(
+            old_review.run(&config(), &[], false),
+            Err(MoveOperationError::Other(error)) if error.contains("Work remotes")
+        ));
         assert!(plan.to.exists());
         let review = RollbackTarget::review(journal.dir, &config(), &[]).unwrap();
         assert!(review.work);
-        assert_eq!(review.run(&config(), &[]).unwrap(), plan.from);
+        assert_eq!(review.run(&config(), &[], true).unwrap(), plan.from);
     }
 
     #[test]
     fn rollback_explains_a_journal_lock_and_can_retry_after_release() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let request = move_request(&root);
+        let mut request = move_request(&root);
+        request.accept_partial_process_check = true;
         let plan = moves::plan(&request).unwrap();
         let journal = moves::apply(&plan, &request, &root.join("journal")).unwrap();
         let target = RollbackTarget::review(journal.dir.clone(), &config(), &[]).unwrap();
@@ -1429,14 +1520,17 @@ mod tests {
         let lock = fs::File::open(&journal_root).unwrap();
         lock.try_lock().unwrap();
 
-        let error = target.clone().run(&config(), &[]).unwrap_err();
+        let Err(MoveOperationError::Other(error)) = target.clone().run(&config(), &[], false)
+        else {
+            panic!("Expected a journal lock error");
+        };
         assert!(error.starts_with("Another move or rollback is running in this journal folder."));
         assert!(error.contains("Wait for it to finish and try again."));
         assert!(error.contains(journal_root.to_str().unwrap()));
         assert!(plan.to.is_dir());
 
         drop(lock);
-        assert_eq!(target.run(&config(), &[]).unwrap(), plan.from);
+        assert_eq!(target.run(&config(), &[], true).unwrap(), plan.from);
     }
 
     #[test]
@@ -1495,10 +1589,11 @@ mod tests {
         assert!(listed.entries[0].summary.repaired_after_rollback);
         assert!(!listed.entries[0].can_rollback);
         assert!(!listed.entries[0].can_retry_worktree_repair);
-        assert_eq!(
-            target.run(&config(), &[]).unwrap_err(),
-            "This move journal has no remaining rollback steps."
-        );
+        assert!(matches!(
+            target.run(&config(), &[], false),
+            Err(MoveOperationError::Other(error))
+                if error == "This move journal has no remaining rollback steps."
+        ));
     }
 
     #[test]

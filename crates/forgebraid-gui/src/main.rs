@@ -42,6 +42,7 @@ pub(crate) struct Args {
 }
 
 fn main() -> iced::Result {
+    forgebraid_core::startup();
     let args = Args::parse();
     let theme_file = args.theme_file.clone().or_else(|| {
         std::env::var_os("FORGEBRAID_THEME_FILE")

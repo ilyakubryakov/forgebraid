@@ -267,6 +267,7 @@ enum GitAction {
 }
 
 fn main() -> Result<()> {
+    forgebraid_core::startup();
     let cli = Cli::parse();
     selfcmd::confirm_start();
     let config_path = cli.config.clone().or_else(Config::default_path);

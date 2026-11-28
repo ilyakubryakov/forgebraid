@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
-use forgebraid_core::Config;
 use forgebraid_core::agents::Agent;
 use forgebraid_core::hub::instructions::{self, InstructionReport};
 use forgebraid_core::hub::launch::{self, LaunchOptions, LaunchPlan, Mode};
 use forgebraid_core::hub::live::{self, ProcTable};
 use forgebraid_core::hub::memory::{self, MemoryReport};
 use forgebraid_core::hub::{self, AgentHomes, SessionOptions, SessionReport, claude};
+use forgebraid_core::{Config, Support};
 
 use crate::project_actions::{self, OpenAction, OpenError, display_error};
 
@@ -19,40 +20,69 @@ pub enum OpenRequest {
     EditFile(PathBuf),
 }
 
+pub const LIVE_DETECTION_UNAVAILABLE: &str =
+    "Live session detection is not available on this system";
+pub const SESSION_MAY_BE_RUNNING: &str =
+    "This session might already be running in another terminal.";
+
+pub struct OpenConfirmation {
+    pub id: u64,
+    pub request: OpenRequest,
+    pub shown: Instant,
+    pub work: bool,
+    pub unknown_live_status: bool,
+}
+
 impl OpenRequest {
+    pub fn needs_live_confirmation(&self, report: Option<&HubReport>) -> bool {
+        matches!(self, Self::Launch(plan) if matches!(plan.mode, Mode::Resume(_) | Mode::Continue))
+            && report.is_none_or(|report| !report.live_detection_available())
+    }
+
     pub fn run(
         &self,
         project: &Path,
         config: &Config,
         homes: Option<&AgentHomes>,
+        accept_unknown_live_status: bool,
     ) -> Result<(), OpenError> {
         match self {
             Self::Launch(plan) => {
-                if let Mode::Resume(id) = &plan.mode {
+                if !matches!(plan.mode, Mode::New) {
                     let homes = homes.ok_or_else(|| {
                         OpenError::Other(
                             "Cannot check if the agent session is still running.".into(),
                         )
                     })?;
                     let procs = ProcTable::read(&homes.proc_root);
-                    let mut report = hub::sessions(
-                        homes,
-                        project,
-                        &procs,
-                        &SessionOptions {
-                            agents: vec![plan.agent],
-                            include_non_interactive: true,
-                        },
-                    );
-                    report.retain_running(&procs);
-                    unverified_pids(homes, &mut report, &procs);
-                    if let Some(session) = report.sessions.iter().find(|session| session.id == *id)
+                    if !accept_unknown_live_status
+                        && matches!(procs.support(), Support::Unsupported(_))
                     {
-                        if session.live.is_some() || session.live_unverified {
-                            return Err("This session may be running. Return to its terminal or refresh the agent hub.".to_owned().into());
+                        return Err(format!(
+                            "{LIVE_DETECTION_UNAVAILABLE}. {SESSION_MAY_BE_RUNNING} Refresh the agent hub before trying again."
+                        ).into());
+                    }
+                    if let Mode::Resume(id) = &plan.mode {
+                        let mut report = hub::sessions(
+                            homes,
+                            project,
+                            &procs,
+                            &SessionOptions {
+                                agents: vec![plan.agent],
+                                include_non_interactive: true,
+                            },
+                        );
+                        report.retain_running(&procs);
+                        unverified_pids(homes, &mut report, &procs);
+                        if let Some(session) =
+                            report.sessions.iter().find(|session| session.id == *id)
+                        {
+                            if session.live.is_some() || session.live_unverified {
+                                return Err("This session may be running. Return to its terminal or refresh the agent hub.".to_owned().into());
+                            }
+                        } else {
+                            return Err("The session no longer appears for this project. Refresh the agent hub.".to_owned().into());
                         }
-                    } else {
-                        return Err("The session no longer appears for this project. Refresh the agent hub.".to_owned().into());
                     }
                 }
                 launch::spawn(plan)
@@ -107,6 +137,10 @@ pub struct HubReport {
 }
 
 impl HubReport {
+    pub fn live_detection_available(&self) -> bool {
+        !matches!(self.procs.support(), Support::Unsupported(_))
+    }
+
     pub fn most_used_agent(&self) -> Agent {
         let interactive: Vec<_> = self
             .sessions
@@ -241,8 +275,12 @@ pub fn load(
             include_non_interactive: true,
         },
     );
-    sessions.annotate_panes(&live::tmux_panes(config.tmux_socket.as_deref()), &procs);
-    let procs = ProcTable::read(&homes.proc_root);
+    let procs = if matches!(procs.support(), Support::Unsupported(_)) {
+        procs
+    } else {
+        sessions.annotate_panes(&live::tmux_panes(config.tmux_socket.as_deref()), &procs);
+        ProcTable::read(&homes.proc_root)
+    };
     sessions.retain_running(&procs);
     Ok(Arc::new(build_report(
         homes,

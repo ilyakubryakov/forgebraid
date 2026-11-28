@@ -81,6 +81,14 @@ impl World {
         for arg in args {
             command.arg(arg.as_os());
         }
+        // The machine running the tests has its own protected processes (file sync,
+        // session services); they make the process check partial, not the scenario.
+        if args
+            .first()
+            .is_some_and(|action| matches!(action.as_os().to_str(), Some("apply" | "rollback")))
+        {
+            command.arg("--accept-partial-process-check");
+        }
         command
             .current_dir(&self.base)
             .output()

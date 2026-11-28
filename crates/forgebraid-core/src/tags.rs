@@ -305,17 +305,27 @@ pub fn update<T>(
     path: &Path,
     change: impl FnOnce(&mut Tags) -> Result<T, TagError>,
 ) -> Result<(Tags, T), TagError> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     let write = |source| TagError::Write {
         path: path.to_owned(),
         source,
     };
-    std::fs::create_dir_all(parent).map_err(write)?;
+    let folder = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder).map_err(write)?;
+    // Lock the folder of the real file: tags.toml reached through symlinks in different
+    // folders is still one file, and its writers must share one lock.
+    let target = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::canonicalize(folder)
+            .map_err(write)?
+            .join(path.file_name().unwrap_or(std::ffi::OsStr::new(FILE_NAME))),
+        Err(error) => return Err(write(error)),
+    };
+    let parent = target.parent().unwrap_or(Path::new("/"));
     let _lock = atomic::DirLock::take(parent).map_err(write)?;
-    let current = match atomic::read_regular(path) {
+    let current = match atomic::read_regular(&target) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(source) => {
@@ -325,18 +335,13 @@ pub fn update<T>(
             });
         }
     };
-    let target = match current {
-        Some(_) => std::fs::canonicalize(path),
-        None => std::path::absolute(path),
-    }
-    .map_err(write)?;
     if current.is_some() {
         atomic::check_replaceable(&target).map_err(|message| TagError::NotWritable {
             path: path.to_owned(),
             message,
         })?;
     }
-    let mut tags = Tags::load(path)?;
+    let mut tags = Tags::load(&target)?;
     let value = change(&mut tags)?;
     let text = format!(
         "{HEADER}{}",

@@ -101,6 +101,10 @@ pub struct PlanRequest {
     pub home: Option<PathBuf>,
     pub agent_homes: Option<crate::hub::homes::AgentHomes>,
     pub adopt: bool,
+    /// The user saw that the active-process check could not inspect every process of
+    /// theirs and wants to apply anyway. A process found inside the folder, or a check
+    /// that cannot run at all, still blocks.
+    pub accept_partial_process_check: bool,
 }
 
 impl PlanRequest {
@@ -149,6 +153,10 @@ pub enum MoveError {
     Version(u32),
     #[error("the plan has blockers:\n{}", .0.join("\n"))]
     Blocked(Vec<String>),
+    #[error(
+        "the active-process check is incomplete ({0}); stop programs that may work in the folder, such as file sync, and confirm to go on"
+    )]
+    PartialProcessCheck(&'static str),
     #[error("{0} changed since the plan was made; make a new plan")]
     Changed(PathBuf),
     #[error("edit does not match {file}:{line}:{column}")]
@@ -1087,16 +1095,6 @@ pub fn apply(
             here.display()
         ));
     }
-    let (processes, support) = platform::processes_inside(here);
-    for process in processes {
-        blockers.push(format!(
-            "process {} ({}) works inside {}",
-            process.pid,
-            process.command,
-            process.cwd.display()
-        ));
-    }
-    blockers.extend(unchecked_processes(support));
     blockers.dedup();
     if !blockers.is_empty() {
         return Err(MoveError::Blocked(blockers));
@@ -1111,6 +1109,32 @@ pub fn apply(
     }
     check_against_fresh_plan(plan, request)?;
 
+    // The last check before the first change, so the result it acts on is as fresh as
+    // possible; the fresh plan above ran its own scan, which does not count.
+    let (processes, support) = platform::processes_inside(here);
+    let mut busy: Vec<String> = processes
+        .into_iter()
+        .map(|process| {
+            format!(
+                "process {} ({}) works inside {}",
+                process.pid,
+                process.command,
+                process.cwd.display()
+            )
+        })
+        .collect();
+    busy.extend(unchecked_processes(support));
+    if !busy.is_empty() {
+        return Err(MoveError::Blocked(busy));
+    }
+    let partial_accepted = match support {
+        Support::Partial(reason) if !request.accept_partial_process_check => {
+            return Err(MoveError::PartialProcessCheck(reason));
+        }
+        Support::Partial(_) => true,
+        _ => false,
+    };
+
     let journal = Journal::for_plan(&journal_root, plan);
     match std::fs::create_dir(&journal.dir) {
         Ok(()) => {}
@@ -1123,6 +1147,9 @@ pub fn apply(
         Err(error) => return Err(io(&journal.dir)(error)),
     }
     std::fs::create_dir(journal.dir.join("backups")).map_err(io(&journal.dir))?;
+    if partial_accepted {
+        std::fs::write(journal.dir.join(PARTIAL_CHECK_ACCEPTED), b"").map_err(io(&journal.dir))?;
+    }
     write_plan(plan, &journal.dir.join("plan.json"))?;
     for (index, step) in plan.steps.iter().enumerate() {
         if let Step::MoveAgentData { from, .. } = step {
@@ -1168,7 +1195,7 @@ pub fn apply(
                 })
             });
         if let Err(error) = outcome {
-            let rollback = match rollback_locked(&journal) {
+            let rollback = match rollback_locked(&journal, partial_accepted) {
                 Ok(()) => "done".to_owned(),
                 Err(rollback_error) => rollback_error.to_string(),
             };
@@ -1261,10 +1288,23 @@ fn run_step(step: &Step, created_dirs: &[PathBuf]) -> Result<(), MoveError> {
     }
 }
 
+/// Marks a journal whose move was applied although the process check was partial;
+/// rolling that move back accepts the same.
+const PARTIAL_CHECK_ACCEPTED: &str = "partial-process-check-accepted";
+
 pub fn rollback(journal: &Journal) -> Result<(), MoveError> {
+    rollback_accepting(journal, false)
+}
+
+/// Like [`rollback`]; `accept_partial_process_check` lets it go on when the
+/// active-process check cannot inspect every process of the user.
+pub fn rollback_accepting(
+    journal: &Journal,
+    accept_partial_process_check: bool,
+) -> Result<(), MoveError> {
     let root = journal.dir.parent().unwrap_or(Path::new("/")).to_owned();
     let _lock = JournalLock::take(&root)?;
-    rollback_locked(journal)
+    rollback_locked(journal, accept_partial_process_check)
 }
 
 struct JournalLock {
@@ -1285,7 +1325,7 @@ impl JournalLock {
     }
 }
 
-fn rollback_locked(journal: &Journal) -> Result<(), MoveError> {
+fn rollback_locked(journal: &Journal, accept_partial: bool) -> Result<(), MoveError> {
     let plan = journal.plan()?;
     // The moved folder sits at the destination until its move step is reversed; a
     // program working in it would see files change under it, as with a move.
@@ -1309,6 +1349,12 @@ fn rollback_locked(journal: &Journal) -> Result<(), MoveError> {
     blockers.extend(unchecked_processes(support));
     if !blockers.is_empty() {
         return Err(MoveError::Blocked(blockers));
+    }
+    if let Support::Partial(reason) = support
+        && !accept_partial
+        && !journal.dir.join(PARTIAL_CHECK_ACCEPTED).exists()
+    {
+        return Err(MoveError::PartialProcessCheck(reason));
     }
     let entries = journal.entries()?;
     let mut created: std::collections::HashMap<usize, Vec<PathBuf>> = Default::default();

@@ -44,6 +44,10 @@ pub enum MoveAction {
         journal: Option<PathBuf>,
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
+        /// Go on when the system hides some of your processes from the check for
+        /// programs working in the folder (stop file sync and editors there first)
+        #[arg(long)]
+        accept_partial_process_check: bool,
     },
     /// Check a finished move: git state, worktrees, references left behind
     Verify {
@@ -59,6 +63,10 @@ pub enum MoveAction {
         journal: String,
         #[arg(long, value_name = "DIR")]
         journal_root: Option<PathBuf>,
+        /// Go on when the system hides some of your processes from the process check;
+        /// a move applied with this flag rolls back with it by itself
+        #[arg(long)]
+        accept_partial_process_check: bool,
     },
 }
 
@@ -128,10 +136,20 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
             plan,
             journal,
             root,
+            accept_partial_process_check,
         } => {
             let plan = moves::read_plan(&plan)?;
+            for item in &plan.manual {
+                eprintln!(
+                    "check by hand: {}:{}  {}",
+                    item.file.display(),
+                    item.line,
+                    item.reason
+                );
+            }
             let mut request = request(config, plan.from.clone(), plan.to.clone(), root);
             request.adopt = plan.adopt;
+            request.accept_partial_process_check = accept_partial_process_check;
             let journal = moves::apply(&plan, &request, &journal_root(journal)?)?;
             println!(
                 "moved {} -> {}; journal {}",
@@ -173,13 +191,14 @@ pub fn run(action: MoveAction, config: &Config) -> Result<()> {
         MoveAction::Rollback {
             journal,
             journal_root: root,
+            accept_partial_process_check,
         } => {
             let dir = if Path::new(&journal).is_dir() {
                 PathBuf::from(&journal)
             } else {
                 journal_root(root)?.join(&journal)
             };
-            moves::rollback(&Journal { dir: dir.clone() })?;
+            moves::rollback_accepting(&Journal { dir: dir.clone() }, accept_partial_process_check)?;
             println!("rolled back {}", dir.display());
         }
     }
@@ -200,6 +219,7 @@ fn request(config: &Config, from: PathBuf, to: PathBuf, root: Option<PathBuf>) -
         home: forgebraid_core::config::home_dir(),
         agent_homes: forgebraid_core::hub::homes::AgentHomes::from_env(),
         adopt: false,
+        accept_partial_process_check: false,
     }
 }
 

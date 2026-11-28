@@ -56,6 +56,7 @@ impl World {
             home: Some(self.home.clone()),
             agent_homes: Some(forgebraid_core::hub::homes::AgentHomes::under(&self.home)),
             adopt: false,
+            accept_partial_process_check: true,
         }
     }
 }

@@ -41,3 +41,6 @@ pub fn is_pseudo_path(_path: &Path) -> bool {
 pub fn check_descriptor(_file: &File) -> std::io::Result<OpenedFile> {
     Ok(OpenedFile::Unknown)
 }
+
+/// Nothing to capture here: the umask is read from the process status when needed.
+pub fn capture_umask() {}

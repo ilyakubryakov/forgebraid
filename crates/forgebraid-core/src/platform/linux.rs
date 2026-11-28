@@ -44,74 +44,68 @@ pub fn umask() -> u32 {
         .unwrap_or(0o022)
 }
 
+/// The value of one attribute. A value that grows between sizing and reading (ERANGE)
+/// is read again; the buffer is never empty and the length is checked before use.
+fn read_xattr(path: &CString, name: &CString) -> std::io::Result<Vec<u8>> {
+    for _ in 0..4 {
+        // SAFETY: a null buffer asks only for the size.
+        let size =
+            unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+        if size < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut value = vec![0u8; size as usize + 64];
+        // SAFETY: the buffer holds `value.len()` bytes.
+        let read = unsafe {
+            libc::lgetxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        if read >= 0 && (read as usize) <= value.len() {
+            value.truncate(read as usize);
+            return Ok(value);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ERANGE) {
+            return Err(error);
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(libc::ERANGE))
+}
+
 /// Copies every extended attribute, ACLs included. Every attribute is tried; the
 /// first failure is returned at the end.
 pub fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
     let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
     let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
     let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
-    let unsupported = |error: &std::io::Error| error.raw_os_error() == Some(libc::ENOTSUP);
-    // SAFETY: the paths are valid NUL-terminated strings and every buffer passed to the
-    // xattr calls is allocated with the length given to them.
-    unsafe {
-        let size = libc::llistxattr(from_c.as_ptr(), std::ptr::null_mut(), 0);
-        if size < 0 {
-            let error = std::io::Error::last_os_error();
-            return if unsupported(&error) {
-                Ok(())
-            } else {
-                Err(error)
-            };
-        }
-        if size == 0 {
-            return Ok(());
-        }
-        let mut names = vec![0u8; size as usize];
-        let size = libc::llistxattr(from_c.as_ptr(), names.as_mut_ptr().cast(), names.len());
-        if size < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut first_error = None;
-        for name in names[..size as usize].split(|&byte| byte == 0) {
-            if name.is_empty() {
+    let mut first_error = None;
+    for name in xattr_names(from)? {
+        let value = match read_xattr(&from_c, &name) {
+            Ok(value) => value,
+            Err(error) => {
+                first_error.get_or_insert(error);
                 continue;
             }
-            let Ok(name_c) = CString::new(name) else {
-                first_error.get_or_insert_with(invalid);
-                continue;
-            };
-            let length = libc::lgetxattr(from_c.as_ptr(), name_c.as_ptr(), std::ptr::null_mut(), 0);
-            if length < 0 {
-                first_error.get_or_insert_with(std::io::Error::last_os_error);
-                continue;
-            }
-            let mut value = vec![0u8; length as usize];
-            let length = libc::lgetxattr(
-                from_c.as_ptr(),
-                name_c.as_ptr(),
-                value.as_mut_ptr().cast(),
-                value.len(),
-            );
-            if length < 0 {
-                first_error.get_or_insert_with(std::io::Error::last_os_error);
-                continue;
-            }
-            if libc::lsetxattr(
+        };
+        // SAFETY: the strings are NUL-terminated and `value` holds `value.len()` bytes.
+        let set = unsafe {
+            libc::lsetxattr(
                 to_c.as_ptr(),
-                name_c.as_ptr(),
+                name.as_ptr(),
                 value.as_ptr().cast(),
-                length as usize,
+                value.len(),
                 0,
-            ) != 0
-            {
-                first_error.get_or_insert_with(std::io::Error::last_os_error);
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
+            )
+        };
+        if set != 0 {
+            first_error.get_or_insert_with(std::io::Error::last_os_error);
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 pub fn xattr_names(path: &Path) -> std::io::Result<Vec<CString>> {
@@ -177,7 +171,8 @@ pub fn sync_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
 pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
     use std::os::unix::fs::MetadataExt;
     let own = std::process::id();
-    let Ok(entries) = std::fs::read_dir(PROC_ROOT) else {
+    let mounted = Path::new(PROC_ROOT).join("self").exists();
+    let Some(entries) = std::fs::read_dir(PROC_ROOT).ok().filter(|_| mounted) else {
         return (
             Vec::new(),
             Support::Unsupported("the process list in /proc could not be read"),
@@ -212,10 +207,20 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
         let inside = match &cwd {
             Some(cwd) if cwd.starts_with(dir) => Some(cwd.clone()),
             _ => match std::fs::read_dir(entry.path().join("fd")) {
-                Ok(fds) => fds
-                    .filter_map(Result::ok)
-                    .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-                    .find(|target| target.starts_with(dir)),
+                Ok(fds) => {
+                    let mut hit = None;
+                    for fd in fds {
+                        match fd.and_then(|fd| std::fs::read_link(fd.path())) {
+                            Ok(target) if target.starts_with(dir) => {
+                                hit = Some(target);
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) => skipped |= mine && hidden(&error),
+                        }
+                    }
+                    hit
+                }
                 Err(error) => {
                     skipped |= mine && hidden(&error);
                     None
@@ -223,14 +228,10 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
             },
         };
         if let Some(cwd) = inside {
-            let command = std::fs::read(entry.path().join("cmdline"))
-                .map(|bytes| {
-                    String::from_utf8_lossy(&bytes)
-                        .split('\0')
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
+            // The short name only: the command line can carry secrets, and the
+            // description ends up in a saved plan.
+            let command = std::fs::read_to_string(entry.path().join("comm"))
+                .map(|name| name.trim_end().to_owned())
                 .unwrap_or_default();
             found.push(Process { pid, command, cwd });
         }
@@ -279,6 +280,9 @@ pub fn check_descriptor(file: &File) -> std::io::Result<OpenedFile> {
         },
     )
 }
+
+/// Nothing to capture here: the umask is read from the process status when needed.
+pub fn capture_umask() {}
 
 #[cfg(test)]
 mod tests {

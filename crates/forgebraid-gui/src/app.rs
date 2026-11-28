@@ -39,7 +39,7 @@ use iced::widget::text_editor;
 use iced::{Subscription, Task, Theme, window};
 
 use crate::Args;
-use crate::agent_hub::{self, HubReport, OpenRequest};
+use crate::agent_hub::{self, HubReport, OpenConfirmation, OpenRequest};
 use crate::catalogue::{
     self, Filters, GitFilter, GroupFilter, HostingFilter, Placement, ProjectKind,
 };
@@ -549,7 +549,13 @@ impl App {
                         match &result {
                             Ok(report) => {
                                 let request = OpenRequest::Start(Some(report.most_used_agent()));
-                                activity.pending_open = Some((id, request, Instant::now()));
+                                activity.pending_open = Some(OpenConfirmation {
+                                    id,
+                                    request,
+                                    shown: Instant::now(),
+                                    work: true,
+                                    unknown_live_status: false,
+                                });
                             }
                             Err(error) => {
                                 activity.open_error =
@@ -1146,8 +1152,17 @@ impl App {
                     (activity.hub.expanded_drift != Some(index)).then_some(index);
             }
             ProjectMessage::HubOpen(mut request) if activity.can_open() => {
-                if ProjectKind::of(project) == ProjectKind::Work {
-                    if matches!(request, OpenRequest::Start(None)) {
+                let work = ProjectKind::of(project) == ProjectKind::Work;
+                let unknown_live_status = request.needs_live_confirmation(
+                    activity
+                        .hub
+                        .report
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                        .map(Arc::as_ref),
+                );
+                if work || unknown_live_status {
+                    if work && matches!(request, OpenRequest::Start(None)) {
                         if let Some(Ok(report)) = &activity.hub.report {
                             request = OpenRequest::Start(Some(report.most_used_agent()));
                         } else {
@@ -1165,30 +1180,38 @@ impl App {
                             return Task::none();
                         }
                     }
-                    activity.pending_open = Some((id, request, Instant::now()));
+                    activity.open_error = None;
+                    activity.pending_open = Some(OpenConfirmation {
+                        id,
+                        request,
+                        shown: Instant::now(),
+                        work,
+                        unknown_live_status,
+                    });
                 } else {
                     let target = path.clone();
                     activity.opening_agent = request.launches_agent();
                     let homes = self.agent_homes.clone();
                     return start_open(path, self.config_revision, activity, move || {
-                        request.run(&target, &snapshot.config, homes.as_ref())
+                        request.run(&target, &snapshot.config, homes.as_ref(), false)
                     });
                 }
             }
             ProjectMessage::ConfirmOpen(id) if !activity.opening => {
-                if activity
-                    .pending_open
-                    .as_ref()
-                    .is_some_and(|(pending, _, shown)| {
-                        *pending == id && project_actions::prompt_ready(*shown, Instant::now())
-                    })
-                    && let Some((_, request, _)) = activity.pending_open.take()
+                if activity.pending_open.as_ref().is_some_and(|pending| {
+                    pending.id == id && project_actions::prompt_ready(pending.shown, Instant::now())
+                }) && let Some(pending) = activity.pending_open.take()
                 {
                     let target = path.clone();
-                    activity.opening_agent = request.launches_agent();
+                    activity.opening_agent = pending.request.launches_agent();
                     let homes = self.agent_homes.clone();
                     return start_open(path, self.config_revision, activity, move || {
-                        request.run(&target, &snapshot.config, homes.as_ref())
+                        pending.request.run(
+                            &target,
+                            &snapshot.config,
+                            homes.as_ref(),
+                            pending.unknown_live_status,
+                        )
                     });
                 }
             }
@@ -2669,14 +2692,86 @@ mod tests {
         report.sessions.sessions[0].agent = Agent::Codex;
         let _ = app.update(Message::HubLoaded(project.clone(), 0, Ok(Arc::new(report))));
         let activity = app.activity(&project);
-        let (shown_id, request, _) = activity.pending_open.as_ref().unwrap();
-        assert_eq!(*shown_id, id);
-        assert!(matches!(request, OpenRequest::Start(Some(Agent::Codex))));
+        let pending = activity.pending_open.as_ref().unwrap();
+        assert_eq!(pending.id, id);
+        assert!(matches!(
+            pending.request,
+            OpenRequest::Start(Some(Agent::Codex))
+        ));
         assert_eq!(
-            request.description(&project),
+            pending.request.description(&project),
             format!("Allow Codex to run in {}?", project.display())
         );
         assert!(!activity.opening);
+    }
+
+    #[test]
+    fn resuming_with_no_live_detection_requires_confirmation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projects");
+        let project = marked_project(&root, "tool");
+        let homes = AgentHomes::under(&temp.path().join("home"))
+            .with_proc_root(&temp.path().join("missing-proc"));
+        let sessions = homes.codex.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join("rollout-test.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": {"id": "session-id", "cwd": project, "source": "cli"},
+                })
+            ),
+        )
+        .unwrap();
+        let (mut app, _) = App::new(test_args(&root), None);
+        let snapshot = load_catalogue(app.args.clone(), None).unwrap();
+        let report = agent_hub::load(&project, &snapshot.config, Some(&homes)).unwrap();
+        assert!(!report.live_detection_available());
+        let mut plan = Arc::clone(report.resume_plan(0).unwrap().unwrap());
+        Arc::make_mut(&mut plan).argv.clear();
+        let request = OpenRequest::Launch(plan);
+        assert!(matches!(
+            request.run(&project, &snapshot.config, Some(&homes), false),
+            Err(project_actions::OpenError::Other(error))
+                if error.contains(agent_hub::SESSION_MAY_BE_RUNNING)
+        ));
+        app.agent_homes = Some(homes);
+        let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
+        assert_eq!(app.selected().unwrap().path, project);
+        app.activity.entry(project.clone()).or_default();
+        let _ = app.update(Message::HubLoaded(project.clone(), 0, Ok(report)));
+        let open = Message::Project(project.clone(), ProjectMessage::HubOpen(request));
+        assert_eq!(app.update(open.clone()).units(), 0);
+        let activity = app.activity(&project);
+        let pending = activity.pending_open.as_ref().unwrap();
+        assert!(pending.unknown_live_status);
+        assert!(!pending.work);
+        assert!(!activity.opening);
+
+        let cancel = Message::Project(project.clone(), ProjectMessage::CancelOpen);
+        let _ = app.update(cancel);
+        assert!(app.activity(&project).pending_open.is_none());
+        let _ = app.update(open);
+        let pending = app
+            .activity
+            .get_mut(&project)
+            .unwrap()
+            .pending_open
+            .as_mut()
+            .unwrap();
+        pending.shown -= Duration::from_millis(500);
+        let id = pending.id;
+        let completed = task_output(app.update(Message::Project(
+            project.clone(),
+            ProjectMessage::ConfirmOpen(id),
+        )));
+        let _ = app.update(completed);
+        assert!(matches!(
+            &app.activity(&project).open_error,
+            Some(project_actions::OpenError::Other(error)) if error == "the terminal command is empty"
+        ));
     }
 
     #[test]

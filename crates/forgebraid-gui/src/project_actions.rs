@@ -12,7 +12,7 @@ use forgebraid_core::references::{self, Report, Search};
 use forgebraid_core::remote::{Ownership, redact_url};
 use iced::widget::text_editor;
 
-use crate::agent_hub::{HubActivity, OpenRequest};
+use crate::agent_hub::{HubActivity, OpenConfirmation};
 
 pub fn display_error(error: impl std::fmt::Display) -> String {
     redact_url(&error.to_string())
@@ -373,7 +373,7 @@ pub struct ProjectActivity {
     pub open_error: Option<OpenError>,
     pub opening: bool,
     pub opening_agent: bool,
-    pub pending_open: Option<(u64, OpenRequest, Instant)>,
+    pub pending_open: Option<OpenConfirmation>,
     pub hub: HubActivity,
 }
 

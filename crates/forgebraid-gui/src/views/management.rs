@@ -7,8 +7,8 @@ use iced::{Element, Fill};
 
 use crate::app::{App, Message, OPERATION_SCROLL};
 use crate::management::{
-    BuildAction, BuildDialog, CreateMode, DestinationMode, JournalDialog, Message as Manage,
-    MoveDialog, MoveDraft, MoveResult, NewDialog, Rollback, Screen, TextField,
+    self, BuildAction, BuildDialog, CreateMode, DestinationMode, JournalDialog, Message as Manage,
+    MoveDialog, MoveDraft, MoveResult, NewDialog, ProcessCheck, Rollback, Screen, TextField,
 };
 use crate::project_actions::display_error;
 
@@ -224,7 +224,8 @@ fn move_view(dialog: &MoveDialog, could_write: bool) -> Element<'_, Message> {
             action(
                 Icon::Confirm,
                 "Apply confirmed plan",
-                could_write.then_some(Manage::Apply)
+                (could_write && dialog.draft.as_ref().is_some_and(MoveDraft::can_confirm))
+                    .then_some(Manage::Apply)
             )
             .style(destructive),
             action(Icon::Back, "Back to plan", Some(Manage::CancelApply)).style(quiet),
@@ -254,11 +255,21 @@ fn move_view(dialog: &MoveDialog, could_write: bool) -> Element<'_, Message> {
         }
     };
     let work = dialog.draft.as_ref().is_some_and(|draft| draft.data.work);
+    let check = dialog
+        .draft
+        .as_ref()
+        .and_then(|draft| draft.process_check.as_ref());
     column![
         from,
         destination,
         (confirming && work).then(|| notice("Work project", "This plan affects a checkout with work remotes or unavailable remote information. Review the listed changes before applying.")),
         (confirming && !work).then(|| caption("Apply the selected steps? ForgeBraid saves a journal for rollback.", BODY)),
+        check.filter(|_| !dialog.applying).map(|check| process_check_notice(
+            check,
+            "I stopped programs that may work in this folder (file sync, editors); apply anyway",
+            confirming.then_some(Manage::AcceptApplyProcessCheck),
+            could_write,
+        )),
         (!could_write).then(|| caption("Wait for active project operations before applying a move.", SMALL)),
         controls,
         dialog.error.as_ref().map(|error| error_notice("Move operation failed", error)),
@@ -320,7 +331,13 @@ fn plan_view(draft: &MoveDraft, editing: bool) -> Element<'_, Message> {
             .into()
     }))
     .spacing(8);
-    let manual = column(plan.manual.iter().map(|item| {
+    let mut items = plan
+        .manual
+        .iter()
+        .filter(|item| !management::is_partial_process_check(item))
+        .peekable();
+    let no_manual_checks = items.peek().is_none();
+    let manual = column(items.map(|item| {
         column![
             heading(
                 display_error(format!(
@@ -346,9 +363,7 @@ fn plan_view(draft: &MoveDraft, editing: bool) -> Element<'_, Message> {
             .then(|| empty("No automatic steps are needed.", SMALL)),
         steps,
         heading("Manual checks", SECTION),
-        plan.manual
-            .is_empty()
-            .then(|| empty("No manual checks recorded.", SMALL)),
+        no_manual_checks.then(|| empty("No manual checks recorded.", SMALL)),
         manual,
     ]
     .spacing(8)
@@ -565,16 +580,26 @@ fn journal(dialog: &JournalDialog, could_write: bool) -> Element<'_, Message> {
 }
 
 fn rollback_status(rollback: &Rollback, could_write: bool) -> Element<'_, Message> {
-    let confirmation = rollback.confirmation.as_ref().map(|(target, _)| {
+    let confirmation = rollback.confirmation.as_ref().filter(|_| !rollback.busy).map(|(target, _)| {
+        let check = rollback.process_check.as_ref();
         column![
             notice(
                 "Confirm rollback",
                 format!("Restore the changes recorded in {}?", target.dir.display())
             ),
             target.work.then(|| notice("Work project", "This rollback affects a checkout with work remotes or unavailable remote information.")),
+            check.map(|check| process_check_notice(
+                check,
+                "I stopped programs that may work in this folder (file sync, editors); roll back anyway",
+                Some(Manage::AcceptRollbackProcessCheck),
+                could_write,
+            )),
             row![
-                action(Icon::Rollback, "Confirm rollback", could_write.then_some(Manage::Rollback))
-                    .style(destructive),
+                action(
+                    Icon::Rollback,
+                    if check.is_some() { "Retry rollback" } else { "Confirm rollback" },
+                    (could_write && rollback.can_confirm()).then_some(Manage::Rollback)
+                ).style(destructive),
                 action(Icon::Close, "Cancel", Some(Manage::CancelRollback)).style(quiet),
             ]
             .spacing(8),
@@ -606,6 +631,28 @@ fn rollback_status(rollback: &Rollback, could_write: bool) -> Element<'_, Messag
         result,
     ]
     .spacing(8)
+    .into()
+}
+
+fn process_check_notice(
+    check: &ProcessCheck,
+    label: &'static str,
+    acknowledgement: Option<fn(bool) -> Manage>,
+    enabled: bool,
+) -> Element<'static, Message> {
+    column![
+        notice("Incomplete active-process check", &check.reason),
+        acknowledgement.map(|toggle| {
+            let choice = checkbox(check.accepted).label(label);
+            if enabled {
+                choice.on_toggle(move |accepted| Message::Manage(toggle(accepted)))
+            } else {
+                choice
+            }
+        }),
+    ]
+    .spacing(8)
+    .width(Fill)
     .into()
 }
 
