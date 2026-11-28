@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>org.forgebraid.ForgeBraid</string>
+  <key>CFBundleName</key>
+  <string>ForgeBraid</string>
+  <key>CFBundleDisplayName</key>
+  <string>ForgeBraid</string>
+  <key>CFBundleExecutable</key>
+  <string>forgebraid</string>
+  <key>CFBundleIconFile</key>
+  <string>forgebraid</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@SHORT_VERSION@</string>
+  <key>CFBundleVersion</key>
+  <string>@VERSION@</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>ForgeBraid talks to git servers and agent tools on your local network.</string>
+  <key>NSHumanReadableCopyright</key>
+  <string>MIT licence. Third-party notices are in Contents/Resources/notices.</string>
+</dict>
+</plist>

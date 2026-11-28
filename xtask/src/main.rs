@@ -52,7 +52,7 @@ fn run(args: Vec<String>) -> Result<()> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask release [--out DIR] [--url REPO_URL] [--only linux]".into()
+    "usage: cargo xtask release [--out DIR] [--url REPO_URL] [--only linux,macos]\n(macOS: set FORGEBRAID_MAC_HOST to an ssh host)".into()
 }
 
 fn workspace_root() -> Result<PathBuf> {
@@ -88,10 +88,19 @@ fn release(root: &Path, options: &Options) -> Result<()> {
     if wanted(options, "linux") {
         artifacts.extend(linux(root, &version, options, &out, &notices)?);
     }
-    for platform in ["macos", "windows"] {
-        if wanted(options, platform) && !options.only.is_empty() {
-            return Err(format!("{platform} builds are not wired in yet"));
+    if wanted(options, "macos") {
+        match std::env::var("FORGEBRAID_MAC_HOST") {
+            Ok(host) if !host.is_empty() => {
+                artifacts.push(macos(root, &version, &host, &out, &notices)?)
+            }
+            _ if options.only.iter().any(|only| only == "macos") => {
+                return Err("set FORGEBRAID_MAC_HOST to an ssh host that is a Mac".into());
+            }
+            _ => eprintln!("xtask: skipping macOS, FORGEBRAID_MAC_HOST is not set"),
         }
+    }
+    if wanted(options, "windows") && options.only.iter().any(|only| only == "windows") {
+        return Err("windows builds are not wired in yet".into());
     }
     let mut sums = String::new();
     for artifact in &artifacts {
@@ -301,6 +310,80 @@ fn linux(
         }
     }
     Ok(artifacts)
+}
+
+/// Builds the .app and .dmg on a Mac over ssh from the committed tree (HEAD), so the
+/// build is reproducible from git; uncommitted changes are not part of it.
+fn macos(root: &Path, version: &str, host: &str, out: &Path, notices: &Path) -> Result<PathBuf> {
+    let remote = "forgebraid-release";
+    run_command(Command::new("ssh").args([
+        host,
+        &format!("rm -rf ~/build/{remote} && mkdir -p ~/build/{remote}/src ~/build/{remote}/notices ~/build/{remote}/out"),
+    ]))?;
+    pipe(
+        Command::new("git")
+            .current_dir(root)
+            .args(["archive", "--format=tar", "HEAD"]),
+        Command::new("ssh").args([host, &format!("tar -xf - -C ~/build/{remote}/src")]),
+    )?;
+    pipe(
+        Command::new("tar")
+            .current_dir(notices)
+            .args(["-cf", "-", "."]),
+        Command::new("ssh").args([host, &format!("tar -xf - -C ~/build/{remote}/notices")]),
+    )?;
+    let output = Command::new("ssh")
+        .args([
+            host,
+            &format!(
+                "cd ~/build/{remote}/src && sh packaging/macos/build.sh {version} ~/build/{remote}/notices ~/build/{remote}/out"
+            ),
+        ])
+        .output()
+        .map_err(|error| format!("ssh {host}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "macOS build failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let remote_dmg = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .last()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let name = Path::new(&remote_dmg)
+        .file_name()
+        .ok_or_else(|| format!("the macOS build printed no .dmg path: {remote_dmg:?}"))?
+        .to_owned();
+    let local = out.join(name);
+    run_command(
+        Command::new("scp")
+            .arg("-q")
+            .arg(format!("{host}:{remote_dmg}"))
+            .arg(&local),
+    )?;
+    Ok(local)
+}
+
+fn pipe(from: &mut Command, to: &mut Command) -> Result<()> {
+    use std::process::Stdio;
+    let mut producer = from
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{from:?}: {error}"))?;
+    let stdout = producer.stdout.take().ok_or("no stdout")?;
+    let status = to
+        .stdin(stdout)
+        .status()
+        .map_err(|error| format!("{to:?}: {error}"))?;
+    let produced = producer.wait().map_err(|error| error.to_string())?;
+    if status.success() && produced.success() {
+        Ok(())
+    } else {
+        Err(format!("{from:?} | {to:?} failed"))
+    }
 }
 
 fn render(template: &str, values: &[(&str, &str)]) -> String {
