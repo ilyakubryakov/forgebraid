@@ -80,6 +80,9 @@ personal_remotes = ["github.com/alice", "git.example.org"]
 fbraid list [--tree] [--json]             # every project: branch, state, remote, agents
 fbraid edit [PATH] [--dry-run]            # open a project or a file in your editor
 fbraid config path|show|check             # where the config is, what it holds, what is wrong
+fbraid tag create client --colour blue    # your own tags; also add, remove, rename, delete
+fbraid tag add ~/Projects/group/tool client
+fbraid list --tag client
 fbraid refs ~/Projects/group/tool         # who references this project
 fbraid git -p ~/Projects/group/tool diff|stage|unstage|commit|fetch|pull|push
 fbraid agents|sessions|memory [DIR]       # agent hub (read-only)

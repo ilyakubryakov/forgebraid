@@ -16,6 +16,9 @@
 - Built-in editor for instruction, memory, config and changed files, with syntax
   highlighting; a file changed on disk is never overwritten, the user's version can be
   kept as a private copy in the state folder.
+- Tags: create your own tags with a colour, assign them to projects, filter by them;
+  `fbraid tag list|create|colour|rename|delete|add|remove`, `fbraid list --tag`. Tags
+  follow a project through a safe move.
 - Moves: the journal lock covers the live checks, and a busy lock is retried briefly
   (a child process could hold it until it started).
 
@@ -89,6 +92,6 @@ release; the desktop app is waiting for a hands-on check.
   refresh; an Antigravity WAL file closed during a read can leave one session list empty;
   stale paths are also reported from non-document files linked from `MEMORY.md`.
 - Not in 1.0: hosting API adapters and the OS keyring (no tokens are stored), a project
-  index with stable ids, tags and favourites, ACP, offering changes upstream, installing
+  index with stable ids and favourites, ACP, offering changes upstream, installing
   the toolchain, the "waiting for input" state, handing drift merges to an agent.
 - Windows and macOS are not supported yet.

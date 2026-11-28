@@ -149,10 +149,17 @@ Made by the team while building; the owner confirms or changes them.
   external agent.
 - Deferred past 1.0 (moved to "Later" unless the owner objects): hosting API adapters and
   the OS keyring (1.0 uses plain git and stores no tokens); the SQLite index with a project
-  UUID, tags and favourites (adopt works from an old and a new path); ACP; offering a
+  UUID and favourites (adopt works from an old and a new path); ACP; offering a
   feature upstream as a pull request; installing the toolchain (1.0 reports what is
   missing and how to install it); the "agent is waiting for input" state; handing a drift
   merge to an agent (1.0 shows the diff).
+- User tags (added on the owner's request after the first hands-on look): a plain
+  `tags.toml` in the config folder, tag definitions with an optional colour and the tags of
+  each project keyed by its absolute path. The file is always among the reference roots,
+  so a move rewrites a project's entry with the rest of its references, under the same
+  journal and rollback; no separate id is needed. Updates are load, change and write under
+  a folder lock, so the app and the CLI do not overwrite each other. "work", "personal"
+  and "local" are reserved for the ownership marks.
 - Moves across machines in 1.0: the plan runs on one machine; every other machine that
   receives the folder through file sync runs `fbraid move adopt` with the same paths for its
   own references, links and agent data. Pausing the sync tool and reporting back are left

@@ -39,6 +39,9 @@ enum Command {
         /// Show projects as a folder tree
         #[arg(long)]
         tree: bool,
+        /// Only projects with all these tags
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -51,6 +54,11 @@ enum Command {
         dry_run: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Your own project tags: create, colour, assign and remove them
+    Tag {
+        #[command(subcommand)]
+        action: TagAction,
     },
     /// The config file: where it is, what it holds, what is wrong with it
     Config {
@@ -145,6 +153,51 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum TagAction {
+    /// Every tag with its colour and project count, or the tags of one project
+    List {
+        #[arg(value_name = "PROJECT_DIR")]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a tag
+    Create {
+        name: String,
+        /// red, orange, yellow, green, teal, blue, purple, pink or grey
+        #[arg(long)]
+        colour: Option<String>,
+    },
+    /// Change or clear a tag's colour
+    Colour {
+        name: String,
+        colour: Option<String>,
+    },
+    Rename {
+        old: String,
+        new: String,
+    },
+    /// Delete a tag and remove it from every project
+    Delete {
+        name: String,
+    },
+    /// Add tags to a project (a missing tag is created)
+    Add {
+        #[arg(value_name = "PROJECT_DIR")]
+        project: PathBuf,
+        #[arg(required = true)]
+        tags: Vec<String>,
+    },
+    /// Remove tags from a project
+    Remove {
+        #[arg(value_name = "PROJECT_DIR")]
+        project: PathBuf,
+        #[arg(required = true)]
+        tags: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ConfigAction {
     /// Print the path of the config file in use
     Path,
@@ -211,10 +264,12 @@ fn main() -> Result<()> {
     };
     let config = load_config(cli.config.as_deref())?;
     match command {
+        Command::Tag { action } => tag_command(action)?,
         Command::List {
             root,
             max_depth,
             tree,
+            tags,
             json,
         } => {
             let root = root
@@ -224,7 +279,16 @@ fn main() -> Result<()> {
                 max_depth,
                 ..ScanOptions::default()
             };
-            let catalogue = scan(&root, &config, &options)?;
+            let mut catalogue = scan(&root, &config, &options)?;
+            if !tags.is_empty() {
+                let known = match forgebraid_core::tags::default_path() {
+                    Some(path) => forgebraid_core::tags::Tags::load(&path)?,
+                    None => forgebraid_core::tags::Tags::default(),
+                };
+                catalogue
+                    .projects
+                    .retain(|project| tags.iter().all(|tag| known.has(&project.path, tag)));
+            }
             match (json, tree) {
                 (true, false) => println!("{}", serde_json::to_string_pretty(&catalogue)?),
                 (true, true) => {
@@ -484,6 +548,95 @@ fn main() -> Result<()> {
             }
         }
         Command::Hub(command) => hub::run(command, &config)?,
+    }
+    Ok(())
+}
+
+fn tag_command(action: TagAction) -> Result<()> {
+    use forgebraid_core::tags::{self, Colour, Tags};
+    let path = tags::default_path()
+        .context("cannot find the config folder: set XDG_CONFIG_HOME or HOME")?;
+    let colour = |name: Option<String>| -> Result<Option<Colour>> {
+        name.map(|name| {
+            Colour::parse(&name).with_context(|| {
+                let names: Vec<&str> = Colour::ALL.iter().map(|colour| colour.name()).collect();
+                format!("unknown colour {name}; use one of {}", names.join(", "))
+            })
+        })
+        .transpose()
+    };
+    let project = |dir: &std::path::Path| {
+        std::fs::canonicalize(dir).with_context(|| format!("cannot resolve {}", dir.display()))
+    };
+    match action {
+        TagAction::List { project: dir, json } => {
+            let known = Tags::load(&path)?;
+            match dir {
+                Some(dir) => {
+                    let dir = project(&dir)?;
+                    let names = known.of(&dir);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&names)?);
+                    } else {
+                        for name in names {
+                            println!("{name}");
+                        }
+                    }
+                }
+                None if json => println!("{}", serde_json::to_string_pretty(&known)?),
+                None => {
+                    let counts = known.counts();
+                    for (name, tag) in &known.tags {
+                        let colour = tag.colour.map(Colour::name).unwrap_or("-");
+                        println!(
+                            "{name}  {colour}  {}",
+                            counts.get(name.as_str()).unwrap_or(&0)
+                        );
+                    }
+                    for missing in known.missing_projects() {
+                        eprintln!("warning: tagged project not found: {missing}");
+                    }
+                }
+            }
+        }
+        TagAction::Create {
+            name,
+            colour: chosen,
+        } => {
+            let chosen = colour(chosen)?;
+            tags::update(&path, |known| known.create(&name, chosen))?;
+        }
+        TagAction::Colour {
+            name,
+            colour: chosen,
+        } => {
+            let chosen = colour(chosen)?;
+            tags::update(&path, |known| known.set_colour(&name, chosen))?;
+        }
+        TagAction::Rename { old, new } => {
+            tags::update(&path, |known| known.rename(&old, &new))?;
+        }
+        TagAction::Delete { name } => {
+            tags::update(&path, |known| known.delete(&name))?;
+        }
+        TagAction::Add {
+            project: dir,
+            tags: names,
+        } => {
+            let dir = project(&dir)?;
+            tags::update(&path, |known| {
+                names.iter().try_for_each(|name| known.assign(&dir, name))
+            })?;
+        }
+        TagAction::Remove {
+            project: dir,
+            tags: names,
+        } => {
+            let dir = project(&dir)?;
+            tags::update(&path, |known| {
+                names.iter().try_for_each(|name| known.unassign(&dir, name))
+            })?;
+        }
     }
     Ok(())
 }

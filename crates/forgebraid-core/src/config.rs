@@ -330,8 +330,10 @@ impl Config {
         }
     }
 
+    /// The configured (or default) reference roots, plus the tags file, which holds
+    /// absolute project paths a move has to rewrite.
     pub fn resolved_reference_roots(&self) -> Vec<PathBuf> {
-        match &self.reference_roots {
+        let mut roots: Vec<PathBuf> = match &self.reference_roots {
             Some(roots) => roots.iter().map(|root| expand_home(root)).collect(),
             None => home_dir()
                 .map(|home| {
@@ -342,7 +344,13 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
+        };
+        if let Some(tags) = crate::tags::default_path().filter(|tags| tags.is_file())
+            && !roots.iter().any(|root| tags.starts_with(root))
+        {
+            roots.push(tags);
         }
+        roots
     }
 
     pub fn launch_via_shell(&self) -> bool {

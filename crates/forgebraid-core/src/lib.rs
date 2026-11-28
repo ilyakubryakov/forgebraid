@@ -15,6 +15,7 @@ pub mod references;
 pub mod remote;
 pub mod review;
 pub mod selfbuild;
+pub mod tags;
 pub mod textfile;
 pub mod tree;
 
