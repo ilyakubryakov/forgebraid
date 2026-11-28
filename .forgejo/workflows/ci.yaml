@@ -56,23 +56,30 @@ jobs:
     # The Windows port is in progress; failures are reported but do not fail the run.
     continue-on-error: true
     steps:
+      # Windows PowerShell 5.1 (no pwsh on the runner): a failing native command does
+      # not stop the script, so every step checks the exit code itself.
       - name: Checkout
-        shell: pwsh
+        shell: powershell
         run: |
           if (Test-Path src) { Remove-Item -Recurse -Force src }
           git init -q src
           Set-Location src
           $server = $env:GITHUB_SERVER_URL -replace '^https://', ''
           git fetch -q --depth 1 "https://token:${{ github.token }}@$server/${{ github.repository }}.git" "${{ github.sha }}"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           git checkout -q FETCH_HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check
-        shell: pwsh
+        shell: powershell
         working-directory: src
         run: |
           $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
           cargo fmt --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --workspace --no-fail-fast
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   release-linux:
     if: startsWith(github.ref, 'refs/tags/v')
