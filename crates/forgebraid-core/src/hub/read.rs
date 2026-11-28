@@ -369,8 +369,13 @@ mod tests {
     fn opened_descriptors_are_checked_after_open() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let status = File::open("/proc/self/status").unwrap();
-        assert!(verify_opened(Kind::Data, &status).is_err());
+        let pseudo = if cfg!(target_os = "linux") {
+            "/proc/self/status"
+        } else {
+            "/dev/null"
+        };
+        let pseudo = File::open(pseudo).unwrap();
+        assert!(verify_opened(Kind::Data, &pseudo).is_err());
         let env = root.join(".env");
         std::fs::write(&env, "API_TOKEN=s3cret").unwrap();
         let file = File::open(&env).unwrap();

@@ -392,6 +392,10 @@ fn symlinked_directory_is_not_listed() {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "APFS refuses file names that are not valid UTF-8"
+)]
 fn json_survives_non_utf8_directory_name() {
     use std::os::unix::ffi::OsStrExt;
     let fixture = fixture(PERSONAL);
@@ -408,6 +412,10 @@ fn json_survives_non_utf8_directory_name() {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "APFS refuses file names that are not valid UTF-8"
+)]
 fn table_survives_non_utf8_directory_name() {
     use std::os::unix::ffi::OsStrExt;
     let fixture = fixture(PERSONAL);

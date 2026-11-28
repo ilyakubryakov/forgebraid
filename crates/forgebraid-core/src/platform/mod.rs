@@ -13,9 +13,14 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod fallback;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use fallback::*;
 
 /// How fully a check could run on this system. Anything but `Full` means the check did
@@ -49,6 +54,6 @@ pub enum OpenedFile {
     /// A pseudo filesystem or a descriptor whose path cannot be read back.
     Refused,
     /// This system cannot tell what the descriptor refers to.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
     Unknown,
 }

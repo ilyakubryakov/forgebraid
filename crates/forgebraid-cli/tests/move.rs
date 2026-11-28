@@ -104,6 +104,10 @@ impl World {
                 "user.name=Test User",
                 "-c",
                 "user.email=test@example.invalid",
+                // Detached auto maintenance leaves lock files that come and go in the
+                // tree snapshots.
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .output()

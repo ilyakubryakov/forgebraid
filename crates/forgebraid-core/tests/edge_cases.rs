@@ -119,6 +119,10 @@ fn paths_with_spaces_and_unicode() {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "APFS refuses file names that are not valid UTF-8"
+)]
 fn non_utf8_directory_name_is_scanned() {
     use std::os::unix::ffi::OsStrExt;
     let root = tempfile::tempdir().unwrap();

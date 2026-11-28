@@ -881,6 +881,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "APFS refuses file names that are not valid UTF-8"
+    )]
     fn stages_and_unstages_a_non_utf8_path_without_touching_its_lossy_alias() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
@@ -943,8 +947,9 @@ mod tests {
     #[test]
     fn reference_search_includes_the_projects_root_and_configured_roots() {
         let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        let external = dir.path().join("external");
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let projects = root.join("projects");
+        let external = root.join("external");
         let target = projects.join("group").join("project");
         fs::create_dir_all(&target).unwrap();
         fs::create_dir(&external).unwrap();

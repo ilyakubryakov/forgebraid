@@ -325,8 +325,13 @@ pub fn update<T>(
             });
         }
     };
+    let target = match current {
+        Some(_) => std::fs::canonicalize(path),
+        None => std::path::absolute(path),
+    }
+    .map_err(write)?;
     if current.is_some() {
-        atomic::check_replaceable(path).map_err(|message| TagError::NotWritable {
+        atomic::check_replaceable(&target).map_err(|message| TagError::NotWritable {
             path: path.to_owned(),
             message,
         })?;
@@ -340,7 +345,7 @@ pub fn update<T>(
             message: error.to_string(),
         })?
     );
-    atomic::write_atomically(path, text.as_bytes(), current.as_deref(), Some(path)).map_err(
+    atomic::write_atomically(&target, text.as_bytes(), current.as_deref(), Some(path)).map_err(
         |error| match error {
             WriteError::Changed => TagError::Changed {
                 path: path.to_owned(),

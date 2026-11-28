@@ -32,6 +32,7 @@ pub struct FileLock {
 #[derive(Debug, Default)]
 pub struct ProcTable {
     root: PathBuf,
+    unavailable: bool,
     pub agents: BTreeMap<u32, Process>,
     pub locks: Vec<FileLock>,
 }
@@ -42,24 +43,37 @@ impl ProcTable {
             root: proc_root.to_owned(),
             ..ProcTable::default()
         };
-        if let Ok(entries) = std::fs::read_dir(proc_root) {
-            for entry in entries.filter_map(Result::ok) {
-                let Some(pid) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|name| name.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                if let Some(process) = table.agent_process(pid) {
-                    table.agents.insert(pid, process);
+        match std::fs::read_dir(proc_root) {
+            Ok(entries) => {
+                for entry in entries.filter_map(Result::ok) {
+                    let Some(pid) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|name| name.parse::<u32>().ok())
+                    else {
+                        continue;
+                    };
+                    if let Some(process) = table.agent_process(pid) {
+                        table.agents.insert(pid, process);
+                    }
                 }
             }
+            Err(_) => table.unavailable = true,
         }
         if let Some(bytes) = table.proc_file(None, ProcFile::Locks, LOCKS_CAP) {
             table.locks = parse_locks(&String::from_utf8_lossy(&bytes));
         }
         table
+    }
+
+    /// Whether live sessions could be looked for at all. When they could not, a session
+    /// without a live process may still be running.
+    pub fn support(&self) -> crate::Support {
+        if self.unavailable {
+            crate::Support::Unsupported("live session detection is unavailable on this system")
+        } else {
+            crate::Support::Full
+        }
     }
 
     fn proc_file(&self, pid: Option<u32>, file: ProcFile, cap: u64) -> Option<Vec<u8>> {
@@ -250,6 +264,15 @@ pub fn tmux_panes(socket: Option<&str>) -> Vec<Pane> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_process_table_is_reported_as_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = ProcTable::read(&dir.path().join("proc"));
+        assert!(missing.agents.is_empty());
+        assert!(matches!(missing.support(), crate::Support::Unsupported(_)));
+        assert_eq!(ProcTable::read(dir.path()).support(), crate::Support::Full);
+    }
 
     #[test]
     fn recognises_agents_by_argv0() {

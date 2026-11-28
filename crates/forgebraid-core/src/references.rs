@@ -163,9 +163,10 @@ pub fn find(search: &Search) -> Report {
     collected.skipped_large.dedup();
 
     let matcher = Matcher::new(&target, search);
+    let is_inside = |path: &Path| matcher.inside(path);
     let (mut references, unreadable_files) = scan_files(
         &collected.files,
-        |file| !search.include_inside && file.starts_with(&target),
+        |file| !search.include_inside && is_inside(file),
         |file, bytes| {
             let mut found = matcher.scan_file(file, bytes);
             if collected.history_links.contains(file) {
@@ -178,7 +179,7 @@ pub fn find(search: &Search) -> Report {
     );
     let failed = Mutex::new(unreadable_files);
     for link in &collected.symlinks {
-        if !search.include_inside && link.starts_with(&target) {
+        if !search.include_inside && is_inside(link) {
             continue;
         }
         match std::fs::read_link(link) {
@@ -196,7 +197,7 @@ pub fn find(search: &Search) -> Report {
                         matched: destination.to_string_lossy().into_owned(),
                         resolves_to: matcher.canonical(&resolved),
                         form: Form::Symlink,
-                        kind: if link.starts_with(&target) {
+                        kind: if is_inside(link) {
                             Kind::Inside
                         } else {
                             Kind::Text
@@ -397,6 +398,7 @@ fn collect(path: &Path, collected: &mut Collected, is_root: bool) {
 
 struct Matcher {
     target: PathBuf,
+    real_target: PathBuf,
     aliases: Vec<PathBuf>,
     absolutes: Vec<(String, PathBuf)>,
     home_rest: Vec<(String, PathBuf)>,
@@ -437,6 +439,7 @@ impl Matcher {
         };
         Self {
             target: target.to_owned(),
+            real_target: std::fs::canonicalize(target).unwrap_or_else(|_| target.to_owned()),
             aliases,
             absolutes,
             home_rest,
@@ -458,7 +461,7 @@ impl Matcher {
     }
 
     fn inside(&self, path: &Path) -> bool {
-        path.starts_with(&self.target)
+        path.starts_with(&self.target) || path.starts_with(&self.real_target)
     }
 
     fn scan_file(&self, file: &Path, bytes: &[u8]) -> Vec<Reference> {

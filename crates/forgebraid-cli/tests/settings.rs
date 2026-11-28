@@ -12,8 +12,9 @@ struct Home {
 impl Home {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home dir");
-        let xdg_config = dir.path().join("xdg config");
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("home dir");
+        let xdg_config = root.join("xdg config");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&xdg_config).unwrap();
         Self {
