@@ -514,13 +514,18 @@ impl App {
         let Some(file) = editor.file.clone() else {
             return Task::none();
         };
+        let Some(folder) = self.conflict_dir.clone() else {
+            editor.error =
+                Some("No state folder to keep a copy in: set XDG_STATE_HOME or HOME.".into());
+            return Task::none();
+        };
         let text = editor.content.text().replace("\r\n", "\n");
         editor.pending = FilePending::Saving;
         editor.error = None;
         let revision = self.file_revision;
         Task::perform(
             worker::run("save text copy", move || {
-                textfile::save_copy(&file, &text).map_err(FileError::from)
+                textfile::save_copy(&file, &text, &folder).map_err(FileError::from)
             }),
             move |result| {
                 Message::File(FileMessage::CopySaved(

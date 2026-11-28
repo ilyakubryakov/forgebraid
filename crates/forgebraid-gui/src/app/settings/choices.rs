@@ -1,5 +1,4 @@
 use std::fmt;
-use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 
 use forgebraid_core::Config;
@@ -168,27 +167,8 @@ pub(super) fn same_pattern(left: &str, right: &str) -> bool {
     left_host.eq_ignore_ascii_case(right_host) && left_owner == right_owner
 }
 
-fn unbracket_host(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host)
-}
-
 pub(super) fn personal_pattern(pattern: &str) -> Option<String> {
-    let pattern = pattern.trim();
-    let (host, suffix) = pattern.split_at(pattern.find('/').unwrap_or(pattern.len()));
-    let unbracketed = unbracket_host(host);
-    let is_ipv6 = unbracketed.parse::<Ipv6Addr>().is_ok();
-    let scp = pattern.split_once(':').is_some_and(|(authority, path)| {
-        !authority.contains(['[', '/']) && !path.is_empty() && !is_ipv6
-    });
-    if host.is_empty() || pattern.contains("://") || pattern.contains('@') || scp {
-        None
-    } else if is_ipv6 {
-        Some(format!("{unbracketed}{suffix}"))
-    } else {
-        Some(pattern.to_owned())
-    }
+    forgebraid_core::config::personal_pattern(pattern).ok()
 }
 
 pub(super) fn source_path(config: &Config) -> Option<PathBuf> {

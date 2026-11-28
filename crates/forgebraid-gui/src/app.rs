@@ -178,6 +178,7 @@ pub struct App {
     pub file_editor: Option<FileEditor>,
     file_revision: u64,
     layout: layout::Layout,
+    conflict_dir: Option<PathBuf>,
     layout_saving: bool,
     layout_save_queued: bool,
     pub layout_error: Option<String>,
@@ -265,6 +266,10 @@ impl App {
             file_editor: None,
             file_revision: 0,
             layout,
+            conflict_dir: (!cfg!(test))
+                .then(Config::state_dir)
+                .flatten()
+                .map(|dir| dir.join("conflicts")),
             layout_saving: false,
             layout_save_queued: false,
             layout_error,
@@ -2132,15 +2137,14 @@ mod tests {
         assert_eq!(editor.comparison.as_ref().unwrap().text(), "external\n");
         assert_eq!(editor.content.text(), "xold\n");
 
-        let copy = path.with_file_name("AGENTS.md.mine");
-        fs::write(&copy, "previous copy").unwrap();
+        let conflicts = path.parent().unwrap().join("state/conflicts");
+        app.conflict_dir = Some(conflicts.clone());
         let saved = task_output(app.update(Message::File(Edit::SaveCopy)));
         let _ = app.update(saved);
         let editor = app.file_editor.as_ref().unwrap();
         let saved_path = editor.saved_copy.as_ref().unwrap();
-        assert_eq!(saved_path, &path.with_file_name("AGENTS.md.mine-2"));
+        assert!(saved_path.starts_with(&conflicts), "{saved_path:?}");
         assert_eq!(fs::read_to_string(saved_path).unwrap(), "xold\r\n");
-        assert_eq!(fs::read_to_string(&copy).unwrap(), "previous copy");
         assert_eq!(fs::read_to_string(&path).unwrap(), "external\r\n");
         assert!(editor.changed_on_disk);
         assert_eq!(app.update(Message::File(Edit::Revert)).units(), 0);
@@ -2590,7 +2594,7 @@ mod tests {
         let draft = app.settings.as_ref().unwrap();
         assert_eq!(
             draft.config.personal_remotes,
-            ["git.example/Team/Sub/", "2001:db8::1/Team/Sub"]
+            ["git.example/Team/Sub", "2001:db8::1/Team/Sub"]
         );
         assert_eq!(
             draft.config.ownership(&RemoteLocation::parse(

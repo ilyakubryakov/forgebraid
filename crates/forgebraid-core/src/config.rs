@@ -243,17 +243,8 @@ impl Config {
             );
         }
         for pattern in &self.personal_remotes {
-            let trimmed = pattern.trim();
-            if trimmed.is_empty() {
-                report(
-                    "personal_remotes",
-                    "an empty pattern matches nothing".into(),
-                );
-            } else if trimmed.contains("://") || trimmed.contains('@') || trimmed.contains(':') {
-                report(
-                    "personal_remotes",
-                    format!("{trimmed:?}: write a host or host/owner, e.g. github.com/alice"),
-                );
+            if let Err(message) = personal_pattern(pattern) {
+                report("personal_remotes", message);
             }
         }
         if let Some(roots) = &self.reference_roots {
@@ -395,6 +386,47 @@ const DEFAULT_REFERENCE_ROOTS: &[&str] = &[
     ".gemini/antigravity-cli/cache/last_conversations.json",
     ".gemini/config",
 ];
+
+/// Checks a `personal_remotes` pattern and returns it in the form remotes are matched
+/// in: `host`, `host/owner` or `host/group/subgroup`, an IPv6 host without brackets,
+/// no trailing slash.
+pub fn personal_pattern(input: &str) -> Result<String, String> {
+    let form = |what: &str| {
+        format!(
+            "{what:?}: write a host or host/owner, e.g. github.com/alice or gitlab.example.org/team/sub"
+        )
+    };
+    let pattern = input.trim().trim_end_matches('/');
+    if pattern.is_empty() {
+        return Err("an empty pattern matches nothing".into());
+    }
+    if pattern.contains("://")
+        || pattern.contains('@')
+        || pattern
+            .chars()
+            .any(|character| character.is_whitespace() || character == '\\')
+    {
+        return Err(form(input.trim()));
+    }
+    let (host, rest) = pattern.split_at(pattern.find('/').unwrap_or(pattern.len()));
+    let host = match host.strip_prefix('[') {
+        Some(inner) => inner
+            .strip_suffix(']')
+            .filter(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
+            .ok_or_else(|| form(input.trim()))?,
+        None if host.contains(':') => {
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(form(input.trim()));
+            }
+            host
+        }
+        None => host,
+    };
+    if host.is_empty() || rest.split('/').skip(1).any(str::is_empty) {
+        return Err(form(input.trim()));
+    }
+    Ok(format!("{}{rest}", host.to_ascii_lowercase()))
+}
 
 fn argv_problem(argv: &[String], placeholders: &[&str]) -> Option<String> {
     if argv.first().is_none_or(|program| program.trim().is_empty()) {
@@ -996,6 +1028,38 @@ mod tests {
         );
         let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(leftovers, 2);
+    }
+
+    #[test]
+    fn personal_patterns_are_checked_and_normalised() {
+        for (input, normal) in [
+            ("github.com/alice", "github.com/alice"),
+            (
+                "  GitLab.example.org/team/sub/ ",
+                "gitlab.example.org/team/sub",
+            ),
+            ("[2001:db8::1]/Team", "2001:db8::1/Team"),
+            ("2001:db8::1/Team", "2001:db8::1/Team"),
+            ("git.example.org", "git.example.org"),
+        ] {
+            assert_eq!(personal_pattern(input).as_deref(), Ok(normal), "{input}");
+        }
+        for bad in [
+            "",
+            "ssh://git.example.org/a",
+            "git@github.com:alice",
+            "github.com:alice/tool",
+            "git.example:",
+            "[2001:db8::1]:22/Team",
+            "[git.example]:Team/Sub",
+            "[2001:db8::1",
+            "git example.org",
+            "github.com/alice bob",
+            "host\\owner",
+            "host//owner",
+        ] {
+            assert!(personal_pattern(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

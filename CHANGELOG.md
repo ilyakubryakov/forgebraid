@@ -15,7 +15,7 @@
   pickers, personal remotes ticked from the hosts and namespaces in the catalogue.
 - Built-in editor for instruction, memory, config and changed files, with syntax
   highlighting; a file changed on disk is never overwritten, the user's version can be
-  kept as a copy.
+  kept as a private copy in the state folder.
 - Moves: the journal lock covers the live checks, and a busy lock is retried briefly
   (a child process could hold it until it started).
 

@@ -215,36 +215,57 @@ pub fn save(file: &TextFile, text: &str) -> Result<TextFile, TextError> {
     })
 }
 
-/// Writes `text` to a new file next to `file`, named after it with `.mine` (or
-/// `.mine-2` and so on), never replacing anything. Used when a save conflicts, so the
-/// user's version is kept without overwriting the newer file.
-pub fn save_copy(file: &TextFile, text: &str) -> Result<PathBuf, TextError> {
+/// Keeps the user's version of `file` when a save conflicts, without touching the
+/// newer file: a new private file (mode 0600, folder 0700) in `folder`, named after
+/// the original with a timestamp. It is kept outside the project so it cannot be
+/// committed or read by others, whatever the original's ignore rules and mode were.
+pub fn save_copy(file: &TextFile, text: &str, folder: &Path) -> Result<PathBuf, TextError> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let write = |path: &Path, source| TextError::Write {
+        path: path.to_owned(),
+        source,
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+        .map_err(|source| write(folder, source))?;
     let name = file
         .target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let raw = match file.line_ending {
         LineEnding::CrLf => text.replace("\r\n", "\n").replace('\n', "\r\n"),
         LineEnding::Lf => text.to_owned(),
     };
-    for attempt in 1..100 {
-        let suffix = if attempt == 1 {
-            ".mine".to_owned()
-        } else {
-            format!(".mine-{attempt}")
-        };
-        let copy = file.target.with_file_name(format!("{name}{suffix}"));
-        match atomic::write_atomically(&copy, raw.as_bytes(), None, None) {
-            Ok(()) => return Ok(copy),
-            Err(WriteError::Changed) => continue,
-            Err(WriteError::Io(source)) => return Err(TextError::Write { path: copy, source }),
+    for attempt in 1..1000 {
+        let copy = folder.join(format!("{stamp}-{attempt}-{name}"));
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&copy);
+        match created {
+            Ok(mut out) => {
+                out.write_all(raw.as_bytes())
+                    .and_then(|()| out.sync_all())
+                    .map_err(|source| write(&copy, source))?;
+                return Ok(copy);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(write(&copy, source)),
         }
     }
-    Err(TextError::Write {
-        path: file.target.clone(),
-        source: std::io::Error::from(std::io::ErrorKind::AlreadyExists),
-    })
+    Err(write(
+        folder,
+        std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+    ))
 }
 
 #[cfg(test)]
@@ -365,18 +386,30 @@ mod tests {
     }
 
     #[test]
-    fn a_conflicting_version_can_be_kept_as_a_copy() {
+    fn a_conflicting_version_is_kept_as_a_private_copy_outside_the_project() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("notes.md");
+        let path = dir.path().join(".env");
         std::fs::write(&path, "one\r\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let file = open(&path).unwrap();
         std::fs::write(&path, "theirs\r\n").unwrap();
         assert!(matches!(save(&file, "mine\n"), Err(TextError::Changed(_))));
-        let copy = save_copy(&file, "mine\n").unwrap();
-        assert_eq!(copy, dir.path().join("notes.md.mine"));
+        let conflicts = dir.path().join("state/conflicts");
+        let copy = save_copy(&file, "mine\n", &conflicts).unwrap();
+        assert!(copy.starts_with(&conflicts));
+        assert!(
+            copy.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-.env")
+        );
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "mine\r\n");
-        let second = save_copy(&file, "again\n").unwrap();
-        assert_eq!(second, dir.path().join("notes.md.mine-2"));
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&copy), 0o600);
+        assert_eq!(mode(&conflicts), 0o700);
+        let second = save_copy(&file, "again\n", &conflicts).unwrap();
+        assert_ne!(second, copy);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\r\n");
     }
 

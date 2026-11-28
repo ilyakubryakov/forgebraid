@@ -888,7 +888,7 @@ impl App {
         };
         draft.problems.clear();
         draft.validation_error = None;
-        let mut config = draft.config.clone();
+        let config = draft.config.clone();
         let source = choices::source_path(&config);
         let refresh_source = if source != draft.upstream_source {
             draft.upstreams.clear();
@@ -898,10 +898,6 @@ impl App {
             None
         };
         draft.upstreams_loading = refresh_source.is_some();
-        // Core's generic pattern check rejects colons, including IPv6 hosts.
-        config
-            .personal_remotes
-            .retain(|pattern| choices::personal_pattern(pattern).is_none());
         let revision = self.next_settings_revision();
         let (task, handle) = Task::perform(
             async move {
