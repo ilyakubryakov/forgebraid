@@ -8,6 +8,16 @@
   without an editor set, `$VISUAL` or `$EDITOR` opens in the terminal.
 - Project tree: the catalogue as folders, groups and nested repositories, in the app's
   sidebar and with `fbraid list --tree`.
+- Desktop app redesign: a resizable sidebar with the project tree, tabs for the project,
+  an icon set (Lucide) tinted from the theme, the app logo, clear Start, Continue and
+  Resume buttons for agent sessions.
+- Settings with choosers: detected editors and terminals, tmux sockets in use, folder
+  pickers, personal remotes ticked from the hosts and namespaces in the catalogue.
+- Built-in editor for instruction, memory, config and changed files, with syntax
+  highlighting; a file changed on disk is never overwritten, the user's version can be
+  kept as a copy.
+- Moves: the journal lock covers the live checks, and a busy lock is retried briefly
+  (a child process could hold it until it started).
 
 ## 1.0.0-rc.2
 
