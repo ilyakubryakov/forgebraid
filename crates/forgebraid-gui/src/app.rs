@@ -1597,13 +1597,9 @@ mod tests {
         assert!(dialog.rollback.confirmation.is_none());
     }
 
-    // Installed builds are switched through symlinks, which Windows does not do yet.
-    #[cfg(unix)]
     #[test]
     fn opening_the_window_schedules_startup_confirmation_and_shows_its_result() {
         use forgebraid_core::selfbuild;
-        use std::os::unix::fs::symlink;
-
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_owned();
         let active = root.join("builds/active");
@@ -1612,8 +1608,8 @@ mod tests {
         fs::create_dir_all(&previous).unwrap();
         let exe = previous.join("forgebraid");
         fs::write(&exe, "").unwrap();
-        symlink(&active, selfbuild::current_link(&root)).unwrap();
-        symlink(&previous, selfbuild::previous_link(&root)).unwrap();
+        selfbuild::point_link(&selfbuild::current_link(&root), &active).unwrap();
+        selfbuild::point_link(&selfbuild::previous_link(&root), &previous).unwrap();
         fs::write(selfbuild::pending_marker(&root), "active\n0\n").unwrap();
         let (mut app, _task) = App::new(test_args(temp.path()), None);
         assert!(app.startup_notice.is_none());
@@ -1632,7 +1628,7 @@ mod tests {
                 .contains("restored the previous build")
         );
         assert_eq!(
-            fs::read_link(selfbuild::current_link(temp.path())).unwrap(),
+            selfbuild::read_build_link(&selfbuild::current_link(temp.path())).unwrap(),
             previous
         );
     }

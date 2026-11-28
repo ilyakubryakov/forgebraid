@@ -1221,12 +1221,8 @@ mod tests {
         }
     }
 
-    // Installed builds are switched through symlinks, which Windows does not do yet.
-    #[cfg(unix)]
     #[test]
     fn only_an_installed_gui_start_can_confirm_or_recover_a_build() {
-        use std::os::unix::fs::symlink;
-
         let temp = tempfile::tempdir().unwrap();
         let install_root = temp.path().join("installation");
         let active = install_root.join("builds/active");
@@ -1237,8 +1233,8 @@ mod tests {
             fs::write(dir.join("forgebraid"), "").unwrap();
         }
         let current = selfbuild::current_link(&install_root);
-        symlink(&active, &current).unwrap();
-        symlink(&previous, selfbuild::previous_link(&install_root)).unwrap();
+        selfbuild::point_link(&current, &active).unwrap();
+        selfbuild::point_link(&selfbuild::previous_link(&install_root), &previous).unwrap();
         let pending = selfbuild::pending_marker(&install_root);
         fs::write(&pending, "active\n0\n").unwrap();
 
@@ -1246,20 +1242,20 @@ mod tests {
             confirm_installed_start(&install_root, &dev.join("forgebraid")).unwrap(),
             None
         );
-        assert_eq!(fs::read_link(&current).unwrap(), active);
+        assert_eq!(selfbuild::read_build_link(&current).unwrap(), active);
         assert!(pending.is_file());
 
         assert_eq!(
             confirm_installed_start(&install_root, &current.join("forgebraid")).unwrap(),
             None
         );
-        assert_eq!(fs::read_link(&current).unwrap(), active);
+        assert_eq!(selfbuild::read_build_link(&current).unwrap(), active);
         assert!(!pending.exists());
 
         fs::write(&pending, "active\n0\n").unwrap();
         let notice = confirm_installed_start(&install_root, &previous.join("forgebraid")).unwrap();
         assert!(notice.unwrap().contains("restored the previous build"));
-        assert_eq!(fs::read_link(current).unwrap(), previous);
+        assert_eq!(selfbuild::read_build_link(&current).unwrap(), previous);
         assert!(!pending.exists());
     }
 
@@ -1279,10 +1275,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-    )]
     fn move_subset_keeps_the_required_steps_and_the_full_original_plan() {
         let temp = tempfile::tempdir().unwrap();
         let root = forgebraid_core::canonicalize(temp.path()).unwrap();
@@ -1308,10 +1300,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-    )]
     fn apply_verifies_selected_steps_and_keeps_the_journal_for_rollback() {
         let temp = tempfile::tempdir().unwrap();
         let root = forgebraid_core::canonicalize(temp.path())
@@ -1434,10 +1422,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-    )]
     fn journals_list_valid_applies_and_report_broken_entries() {
         let temp = tempfile::tempdir().unwrap();
         let projects = temp.path().join("projects");
@@ -1487,10 +1471,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-    )]
     fn rollback_checks_for_work_remotes_at_the_moved_checkout() {
         let temp = tempfile::tempdir().unwrap();
         let root = forgebraid_core::canonicalize(temp.path()).unwrap();
@@ -1530,7 +1510,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         windows,
-        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+        ignore = "the journal lock is a lock file on Windows, not a lock on the folder"
     )]
     fn rollback_explains_a_journal_lock_and_can_retry_after_release() {
         let temp = tempfile::tempdir().unwrap();
@@ -1674,18 +1654,15 @@ mod tests {
         assert_eq!(fs::read_to_string(memory).unwrap(), "existing memory");
     }
 
-    #[cfg(unix)]
     #[test]
     fn restart_rejects_a_build_that_has_been_replaced_since_confirmation() {
-        use std::os::unix::fs::symlink;
-
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let previous = root.join("previous-build");
         let active = root.join("active-build");
         fs::create_dir(&previous).unwrap();
         fs::create_dir(&active).unwrap();
-        symlink(&active, selfbuild::current_link(root)).unwrap();
+        selfbuild::point_link(&selfbuild::current_link(root), &active).unwrap();
         let restart = RestartTarget {
             install_root: root.to_owned(),
             build: previous,

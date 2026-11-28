@@ -235,7 +235,7 @@ pub fn recover(install_root: &Path, grace: Duration) -> Option<PathBuf> {
     if pending.age() < grace {
         return None;
     }
-    let still_current = std::fs::read_link(current_link(install_root))
+    let still_current = read_build_link(&current_link(install_root))
         .is_ok_and(|current| same_dir(&current, &pending.dir));
     if !still_current {
         let _ = clear_pending(install_root);
@@ -265,9 +265,6 @@ impl Builder {
         if !is_source(&self.source) {
             return Err(BuildError::NotSource(self.source.clone()));
         }
-        if cfg!(windows) {
-            return Err(io(&self.install_root)(swap_unsupported()));
-        }
         let dirty_source = crate::git::status(&self.source)
             .map(|status| !status.changes.is_clean())
             .unwrap_or(false);
@@ -287,21 +284,21 @@ impl Builder {
             let built = release.join(binary_file(binary));
             if built.is_file() {
                 let installed = staging.join(binary_file(binary));
-                std::fs::copy(&built, &installed).map_err(io(&installed))?;
+                retry_busy(|| std::fs::copy(&built, &installed)).map_err(io(&installed))?;
             }
         }
         if let Err(error) = health_check(&staging) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(error);
         }
-        std::fs::rename(&staging, &dir).map_err(io(&dir))?;
+        retry_busy(|| std::fs::rename(&staging, &dir)).map_err(io(&dir))?;
 
         let current = current_link(&self.install_root);
-        let previous = std::fs::read_link(&current).ok();
+        let previous = read_build_link(&current).ok();
         if let Some(old) = &previous {
-            swap_link(&previous_link(&self.install_root), old)?;
+            point_link(&previous_link(&self.install_root), old)?;
         }
-        swap_link(&current, &dir)?;
+        point_link(&current, &dir)?;
         write_pending(&self.install_root, &id)?;
         Ok(Installed {
             id,
@@ -374,17 +371,17 @@ pub fn health_check(dir: &Path) -> Result<(), BuildError> {
 
 pub fn rollback(install_root: &Path) -> Result<PathBuf, BuildError> {
     let previous =
-        std::fs::read_link(previous_link(install_root)).map_err(|_| BuildError::NoPrevious)?;
+        read_build_link(&previous_link(install_root)).map_err(|_| BuildError::NoPrevious)?;
     if !previous.is_dir() {
         return Err(BuildError::NoPrevious);
     }
     let current = current_link(install_root);
-    let now = std::fs::read_link(&current).ok();
-    swap_link(&current, &previous)?;
+    let now = read_build_link(&current).ok();
+    point_link(&current, &previous)?;
     match now {
-        Some(now) => swap_link(&previous_link(install_root), &now)?,
+        Some(now) => point_link(&previous_link(install_root), &now)?,
         None => {
-            let _ = std::fs::remove_file(previous_link(install_root));
+            let _ = remove_link(&previous_link(install_root));
         }
     }
     clear_pending(install_root)?;
@@ -408,8 +405,8 @@ pub fn status(install_root: &Path, cargo: &Path) -> Status {
         .unwrap_or_default();
     builds.sort();
     Status {
-        current: std::fs::read_link(current_link(install_root)).ok(),
-        previous: std::fs::read_link(previous_link(install_root)).ok(),
+        current: read_build_link(&current_link(install_root)).ok(),
+        previous: read_build_link(&previous_link(install_root)).ok(),
         builds,
         pending: pending(install_root),
         toolchain: Toolchain {
@@ -540,19 +537,47 @@ fn git_failure(args: &str, output: &std::process::Output) -> crate::git::GitErro
     }
 }
 
+/// How long a file written a moment ago may stay busy: on Linux a child that another
+/// thread is forking can hold it open (ETXTBSY) until that child execs; on Windows an
+/// antivirus scan opens every new executable.
+const BUSY_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 10 } else { 1 });
+
+fn transiently_busy(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION};
+        if [ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION]
+            .iter()
+            .any(|&code| error.raw_os_error() == Some(code as i32))
+        {
+            return true;
+        }
+    }
+    crate::platform::is_text_file_busy(error)
+}
+
+fn retry_busy<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let started = std::time::Instant::now();
+    loop {
+        match operation() {
+            Err(error) if transiently_busy(&error) && started.elapsed() < BUSY_WAIT => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn run_retrying(
     make: impl Fn() -> Command,
     timeout: Duration,
 ) -> Result<std::process::Output, crate::git::GitError> {
-    let mut attempts = 0;
+    let started = std::time::Instant::now();
     loop {
         match crate::git::output_with_timeout(make(), timeout) {
-            // A binary written a moment ago can still be open in a child that another
-            // thread is forking; exec then fails with ETXTBSY until that child execs.
             Err(crate::git::GitError::Spawn(error))
-                if crate::platform::is_text_file_busy(&error) && attempts < 50 =>
+                if transiently_busy(&error) && started.elapsed() < BUSY_WAIT =>
             {
-                attempts += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }
             other => return other,
@@ -573,27 +598,40 @@ fn version(program: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn swap_unsupported() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "switching between installed builds is not available on Windows yet",
-    )
+/// Where the `current` or `previous` link points.
+pub fn read_build_link(link: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    return crate::platform::read_junction(link);
+    #[cfg(not(windows))]
+    std::fs::read_link(link)
 }
 
-fn swap_link(link: &Path, target: &Path) -> Result<(), BuildError> {
-    if cfg!(windows) {
-        return Err(io(link)(swap_unsupported()));
-    }
+fn remove_link(link: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return crate::platform::remove_junction(link);
+    #[cfg(not(windows))]
+    std::fs::remove_file(link)
+}
+
+/// Points the `current` or `previous` link at a build folder without a moment when the
+/// link is missing: a new symlink is renamed over the old one, and on Windows, where
+/// symlinks need a privilege, a directory junction is retargeted in place.
+pub fn point_link(link: &Path, target: &Path) -> Result<(), BuildError> {
     let parent = link.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(io(parent))?;
-    let temporary = parent.join(format!(
-        ".{}.{}",
-        link.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&temporary);
-    crate::platform::symlink(target, &temporary).map_err(io(&temporary))?;
-    std::fs::rename(&temporary, link).map_err(io(link))
+    #[cfg(windows)]
+    return crate::platform::point_junction(link, target).map_err(io(link));
+    #[cfg(not(windows))]
+    {
+        let temporary = parent.join(format!(
+            ".{}.{}",
+            link.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&temporary);
+        crate::platform::symlink(target, &temporary).map_err(io(&temporary))?;
+        std::fs::rename(&temporary, link).map_err(io(link))
+    }
 }
 
 fn now_ms() -> u64 {

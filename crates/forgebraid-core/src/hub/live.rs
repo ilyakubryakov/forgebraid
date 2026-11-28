@@ -18,6 +18,8 @@ pub struct Process {
     pub start_time: u64,
     pub agent: Agent,
     pub cwd: Option<PathBuf>,
+    /// The session named on the command line (`codex resume <id>`), when there is one.
+    pub resumed: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,16 +30,33 @@ pub struct FileLock {
     pub inode: u64,
 }
 
+/// Where the table comes from: a procfs tree (Linux, and tests everywhere) or the
+/// system's own process interface (macOS and Windows).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    #[default]
+    Procfs,
+    Native,
+}
+
 #[derive(Debug, Default)]
 pub struct ProcTable {
     root: PathBuf,
+    source: Source,
     unavailable: bool,
+    skipped: bool,
     pub agents: BTreeMap<u32, Process>,
     pub locks: Vec<FileLock>,
 }
 
 impl ProcTable {
+    /// Reads the process table. On macOS and Windows the default root
+    /// ([`crate::platform::PROC_ROOT`]) means the system's process list.
     pub fn read(proc_root: &Path) -> Self {
+        #[cfg(any(target_os = "macos", windows))]
+        if proc_root == Path::new(crate::platform::PROC_ROOT) {
+            return Self::read_native();
+        }
         let mut table = ProcTable {
             root: proc_root.to_owned(),
             ..ProcTable::default()
@@ -65,13 +84,74 @@ impl ProcTable {
         table
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    fn read_native() -> Self {
+        let mut table = ProcTable {
+            source: Source::Native,
+            ..ProcTable::default()
+        };
+        let Some((processes, skipped)) = crate::platform::user_processes() else {
+            table.unavailable = true;
+            return table;
+        };
+        table.skipped = skipped;
+        for info in processes {
+            let Some(agent) = agent_of(&info.cmdline) else {
+                continue;
+            };
+            let Some((_, start_time)) = crate::platform::process_stat(info.pid) else {
+                continue;
+            };
+            table.agents.insert(
+                info.pid,
+                Process {
+                    pid: info.pid,
+                    ppid: info.ppid,
+                    start_time,
+                    agent,
+                    cwd: crate::platform::process_cwd(info.pid),
+                    resumed: (agent == Agent::Codex)
+                        .then(|| resumed_session(&info.cmdline))
+                        .flatten(),
+                },
+            );
+        }
+        table
+    }
+
+    /// Whether the table comes from the system's process interface rather than procfs;
+    /// start times are then in that system's units (see [`ProcTable::start_time`]).
+    pub fn is_native(&self) -> bool {
+        self.source == Source::Native
+    }
+
     /// Whether live sessions could be looked for at all. When they could not, a session
     /// without a live process may still be running.
     pub fn support(&self) -> crate::Support {
         if self.unavailable {
             crate::Support::Unsupported("live session detection is unavailable on this system")
+        } else if self.skipped {
+            crate::Support::Partial(
+                "some of this user's processes could not be inspected, so a session they run \
+                 may show as not live",
+            )
+        } else if self.is_native() {
+            crate::Support::Partial(
+                "this system does not show which process holds a lock file, so Codex and \
+                 Antigravity sessions are live only when their command line names them",
+            )
         } else {
             crate::Support::Full
+        }
+    }
+
+    fn cmdline(&self, pid: u32) -> Option<Vec<u8>> {
+        match self.source {
+            Source::Procfs => self.proc_file(Some(pid), ProcFile::Cmdline, CMDLINE_CAP),
+            #[cfg(any(target_os = "macos", windows))]
+            Source::Native => crate::platform::process_cmdline(pid),
+            #[cfg(not(any(target_os = "macos", windows)))]
+            Source::Native => None,
         }
     }
 
@@ -89,7 +169,7 @@ impl ProcTable {
     }
 
     fn agent_process(&self, pid: u32) -> Option<Process> {
-        let cmdline = self.proc_file(Some(pid), ProcFile::Cmdline, CMDLINE_CAP)?;
+        let cmdline = self.cmdline(pid)?;
         let agent = agent_of(&cmdline)?;
         let (ppid, start_time) = self.stat(pid)?;
         Some(Process {
@@ -98,12 +178,23 @@ impl ProcTable {
             start_time,
             agent,
             cwd: std::fs::read_link(self.root.join(pid.to_string()).join("cwd")).ok(),
+            resumed: None,
         })
     }
 
+    /// The parent and the start time of a running process: clock ticks since boot from
+    /// procfs, microseconds since the epoch on macOS, a FILETIME on Windows.
     pub fn stat(&self, pid: u32) -> Option<(u32, u64)> {
-        let bytes = self.proc_file(Some(pid), ProcFile::Stat, STAT_CAP)?;
-        parse_stat(&String::from_utf8_lossy(&bytes))
+        match self.source {
+            Source::Procfs => {
+                let bytes = self.proc_file(Some(pid), ProcFile::Stat, STAT_CAP)?;
+                parse_stat(&String::from_utf8_lossy(&bytes))
+            }
+            #[cfg(any(target_os = "macos", windows))]
+            Source::Native => crate::platform::process_stat(pid),
+            #[cfg(not(any(target_os = "macos", windows)))]
+            Source::Native => None,
+        }
     }
 
     pub fn start_time(&self, pid: u32) -> Option<u64> {
@@ -129,10 +220,21 @@ impl ProcTable {
             return false;
         }
         snapshot.is_none_or(|process| {
-            self.proc_file(Some(pid), ProcFile::Cmdline, CMDLINE_CAP)
-                .and_then(|cmdline| agent_of(&cmdline))
-                == Some(process.agent)
+            self.cmdline(pid).and_then(|cmdline| agent_of(&cmdline)) == Some(process.agent)
         })
+    }
+
+    /// The running `agent` process whose command line resumes session `id`, for systems
+    /// where lock file holders cannot be seen.
+    pub fn resuming(&self, agent: Agent, id: &str) -> Option<u32> {
+        if !self.is_native() {
+            return None;
+        }
+        self.agents
+            .values()
+            .filter(|process| process.agent == agent && process.resumed.as_deref() == Some(id))
+            .map(|process| process.pid)
+            .find(|&pid| self.same_agent_still_running(pid, agent))
     }
 
     fn same_agent_still_running(&self, pid: u32, agent: Agent) -> bool {
@@ -158,7 +260,7 @@ pub fn split_dev(dev: u64) -> (u64, u64) {
 pub fn agent_of(cmdline: &[u8]) -> Option<Agent> {
     let mut args = cmdline.split(|&byte| byte == 0);
     let first = basename(args.next()?);
-    let name = if matches!(first, b"node" | b"bun") {
+    let name = if program_is(first, b"node") || program_is(first, b"bun") {
         basename(args.next()?)
     } else {
         first
@@ -167,16 +269,81 @@ pub fn agent_of(cmdline: &[u8]) -> Option<Agent> {
         .strip_prefix(b".")
         .and_then(|rest| rest.strip_suffix(b"-wrapped"))
         .unwrap_or(name);
-    match name {
-        b"claude" => Some(Agent::ClaudeCode),
-        b"codex" | b"codex.js" => Some(Agent::Codex),
-        b"agy" => Some(Agent::Antigravity),
-        _ => None,
+    if program_is(name, b"claude") {
+        Some(Agent::ClaudeCode)
+    } else if program_is(name, b"codex") || program_is(name, b"codex.js") {
+        Some(Agent::Codex)
+    } else if program_is(name, b"agy") {
+        Some(Agent::Antigravity)
+    } else {
+        None
     }
 }
 
+/// The program name without its folder and, on Windows, without `.exe` and in lower
+/// case, as file names there are case-insensitive.
 fn basename(arg: &[u8]) -> &[u8] {
-    arg.rsplit(|&byte| byte == b'/').next().unwrap_or(arg)
+    let name = arg
+        .rsplit(|&byte| byte == b'/' || (cfg!(windows) && byte == b'\\'))
+        .next()
+        .unwrap_or(arg);
+    if cfg!(windows) {
+        let length = name.len();
+        if length > 4 && name[length - 4..].eq_ignore_ascii_case(b".exe") {
+            return &name[..length - 4];
+        }
+    }
+    name
+}
+
+fn program_is(name: &[u8], wanted: &[u8]) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(wanted)
+    } else {
+        name == wanted
+    }
+}
+
+/// The session id after a `resume` argument (`codex resume <id>`,
+/// `codex exec resume <id>`); flags such as `--last` name none.
+pub fn resumed_session(cmdline: &[u8]) -> Option<String> {
+    let mut args = cmdline.split(|&byte| byte == 0).skip(1);
+    args.by_ref().find(|arg| *arg == b"resume")?;
+    let id = args.next()?;
+    let valid = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        && id[0] != b'-';
+    valid.then(|| String::from_utf8_lossy(id).into_owned())
+}
+
+/// Seconds since the epoch from `ps -o lstart` output in the C locale and UTC, as
+/// Claude Code records `procStart` on macOS: `Sat Nov 28 10:06:12 2026`.
+pub fn lstart_seconds(text: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    let [_, month, day, time, year] = fields.as_slice() else {
+        return None;
+    };
+    let month = MONTHS.iter().position(|name| name == month)? as i64 + 1;
+    let day: i64 = day.parse().ok().filter(|day| (1..=31).contains(day))?;
+    let year: i64 = year.parse().ok().filter(|year| *year >= 1970)?;
+    let mut clock = time.split(':').map(|part| part.parse::<i64>().ok());
+    let (hours, minutes, seconds) = (clock.next()??, clock.next()??, clock.next()??);
+    if clock.next().is_some() || hours > 23 || minutes > 59 || seconds > 60 {
+        return None;
+    }
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let of_era = shifted - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + day_of_year;
+    let days = era * 146_097 + of_cycle - 719_468;
+    u64::try_from(days * 86_400 + hours * 3600 + minutes * 60 + seconds).ok()
 }
 
 pub fn parse_stat(text: &str) -> Option<(u32, u64)> {
@@ -291,6 +458,48 @@ mod tests {
         assert_eq!(agent_of(b"codex-code-mode-host\0"), None);
         assert_eq!(agent_of(b"socat\0claude\0"), None);
         assert_eq!(agent_of(b"/opt/Codex Desktop/codex-app\0"), None);
+        if cfg!(windows) {
+            assert_eq!(
+                agent_of(b"C:\\Users\\a\\.local\\bin\\Claude.EXE\0"),
+                Some(Agent::ClaudeCode)
+            );
+            assert_eq!(
+                agent_of(b"C:\\Program Files\\nodejs\\node.exe\0C:\\npm\\codex.js\0"),
+                Some(Agent::Codex)
+            );
+        }
+    }
+
+    #[test]
+    fn resumed_sessions_come_from_the_command_line() {
+        assert_eq!(
+            resumed_session(b"codex\0resume\0a0199-b_c\0").as_deref(),
+            Some("a0199-b_c")
+        );
+        assert_eq!(
+            resumed_session(b"node\0/x/codex.js\0exec\0resume\0id1\0").as_deref(),
+            Some("id1")
+        );
+        assert_eq!(resumed_session(b"codex\0resume\0--last\0"), None);
+        assert_eq!(resumed_session(b"codex\0resume\0"), None);
+        assert_eq!(resumed_session(b"resume\0x\0"), None);
+        assert_eq!(resumed_session(b"codex\0resume\0a b\0"), None);
+    }
+
+    #[test]
+    fn lstart_is_read_as_utc_seconds() {
+        assert_eq!(lstart_seconds("Thu Jan  1 00:00:00 1970"), Some(0));
+        assert_eq!(
+            lstart_seconds("Sat Nov 28 10:06:12 2026"),
+            Some(1_795_860_372)
+        );
+        assert_eq!(
+            lstart_seconds("Thu Feb 29 23:59:59 2024"),
+            Some(1_709_251_199)
+        );
+        assert_eq!(lstart_seconds("3219"), None);
+        assert_eq!(lstart_seconds("Sat Foo 28 10:06:12 2026"), None);
+        assert_eq!(lstart_seconds("Sat Nov 28 25:06:12 2026"), None);
     }
 
     #[test]

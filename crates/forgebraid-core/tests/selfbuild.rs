@@ -4,7 +4,6 @@ mod support;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(unix)]
 use std::time::Duration;
 
 use forgebraid_core::selfbuild::{self, BuildError, Builder, UpdateError};
@@ -21,11 +20,20 @@ fn script(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// A fake cargo that "builds" both binaries by copying a template that either answers
+/// `--version` or fails.
 #[cfg(unix)]
-fn fake_cargo(dir: &Path, binary_body: &str, fail_tests: bool) -> PathBuf {
+fn fake_cargo(dir: &Path, healthy: bool, fail_tests: bool) -> PathBuf {
     let cargo = dir.join("cargo");
     let binary = dir.join("binary-template");
-    script(&binary, binary_body);
+    script(
+        &binary,
+        if healthy {
+            "echo fbraid 0.1.0"
+        } else {
+            "exit 3"
+        },
+    );
     script(
         &cargo,
         &format!(
@@ -46,7 +54,46 @@ cp "{binary}" "$target/release/forgebraid"
     cargo
 }
 
-#[cfg(unix)]
+/// On Windows the fake cargo is a batch file, and the template binaries are real
+/// programs: cargo itself answers `--version`, `whoami` refuses the flag.
+#[cfg(windows)]
+fn fake_cargo(dir: &Path, healthy: bool, fail_tests: bool) -> PathBuf {
+    let cargo = dir.join("cargo.cmd");
+    let binary = dir.join("binary-template.exe");
+    let source = if healthy {
+        PathBuf::from(env!("CARGO"))
+    } else {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\whoami.exe")
+    };
+    std::fs::copy(source, &binary).unwrap();
+    std::fs::write(
+        &cargo,
+        format!(
+            "@echo off\r\n\
+             setlocal\r\n\
+             set \"target=\"\r\n\
+             :loop\r\n\
+             if \"%~1\"==\"\" goto done\r\n\
+             if \"%~1\"==\"--target-dir\" set \"target=%~2\"\r\n\
+             if \"%~1\"==\"test\" if \"{fail}\"==\"yes\" (\r\n\
+             echo test failed 1>&2\r\n\
+             exit /b 101\r\n\
+             )\r\n\
+             shift\r\n\
+             goto loop\r\n\
+             :done\r\n\
+             mkdir \"%target%\\release\" 2>nul\r\n\
+             copy /y \"{binary}\" \"%target%\\release\\fbraid.exe\" >nul\r\n\
+             copy /y \"{binary}\" \"%target%\\release\\forgebraid.exe\" >nul\r\n\
+             exit /b 0\r\n",
+            fail = if fail_tests { "yes" } else { "no" },
+            binary = binary.display()
+        ),
+    )
+    .unwrap();
+    cargo
+}
+
 fn builder(root: &Path, cargo: PathBuf) -> Builder {
     let source = root.join("source");
     fake_source(&source);
@@ -59,58 +106,52 @@ fn builder(root: &Path, cargo: PathBuf) -> Builder {
     }
 }
 
-// The fake cargo is a shell script, and installed builds are switched through
-// symlinks, which Windows does not do yet.
-#[cfg(unix)]
 #[test]
 fn rebuild_swaps_current_and_keeps_previous_then_rolls_back() {
     let root = tempfile::tempdir().unwrap();
-    let cargo = fake_cargo(root.path(), "echo fbraid 0.1.0", false);
+    let cargo = fake_cargo(root.path(), true, false);
     let builder = builder(root.path(), cargo);
 
     let first = builder.rebuild().unwrap();
     assert!(first.previous.is_none());
     let current = selfbuild::current_link(&builder.install_root);
-    assert_eq!(std::fs::read_link(&current).unwrap(), first.dir);
+    assert_eq!(selfbuild::read_build_link(&current).unwrap(), first.dir);
 
     std::thread::sleep(std::time::Duration::from_millis(5));
     let second = builder.rebuild().unwrap();
     assert_eq!(second.previous.as_deref(), Some(first.dir.as_path()));
-    assert_eq!(std::fs::read_link(&current).unwrap(), second.dir);
+    assert_eq!(selfbuild::read_build_link(&current).unwrap(), second.dir);
 
     let restored = selfbuild::rollback(&builder.install_root).unwrap();
     assert_eq!(restored, first.dir);
-    assert_eq!(std::fs::read_link(&current).unwrap(), first.dir);
+    assert_eq!(selfbuild::read_build_link(&current).unwrap(), first.dir);
     assert_eq!(
-        std::fs::read_link(selfbuild::previous_link(&builder.install_root)).unwrap(),
+        selfbuild::read_build_link(&selfbuild::previous_link(&builder.install_root)).unwrap(),
         second.dir
     );
     let status = selfbuild::status(&builder.install_root, &builder.cargo);
     assert_eq!(status.builds.len(), 2);
 }
 
-// The fake cargo is a shell script, and installed builds are switched through
-// symlinks, which Windows does not do yet.
-#[cfg(unix)]
 #[test]
 fn failing_tests_or_unhealthy_build_leave_current_untouched() {
     let root = tempfile::tempdir().unwrap();
-    let good = fake_cargo(root.path(), "echo ok", false);
+    let good = fake_cargo(root.path(), true, false);
     let mut builder = builder(root.path(), good);
     let installed = builder.rebuild().unwrap();
     let current = selfbuild::current_link(&builder.install_root);
 
     let failing_dir = root.path().join("failing");
     std::fs::create_dir_all(&failing_dir).unwrap();
-    builder.cargo = fake_cargo(&failing_dir, "echo ok", true);
+    builder.cargo = fake_cargo(&failing_dir, true, true);
     assert!(matches!(builder.rebuild(), Err(BuildError::Step { .. })));
-    assert_eq!(std::fs::read_link(&current).unwrap(), installed.dir);
+    assert_eq!(selfbuild::read_build_link(&current).unwrap(), installed.dir);
 
     let broken_dir = root.path().join("broken");
     std::fs::create_dir_all(&broken_dir).unwrap();
-    builder.cargo = fake_cargo(&broken_dir, "exit 3", false);
+    builder.cargo = fake_cargo(&broken_dir, false, false);
     assert!(matches!(builder.rebuild(), Err(BuildError::Unhealthy(_))));
-    assert_eq!(std::fs::read_link(&current).unwrap(), installed.dir);
+    assert_eq!(selfbuild::read_build_link(&current).unwrap(), installed.dir);
     let status = selfbuild::status(&builder.install_root, &builder.cargo);
     assert_eq!(status.builds.len(), 1, "failed builds leave nothing behind");
 }
@@ -133,13 +174,10 @@ fn refuses_a_folder_that_is_not_the_source() {
     ));
 }
 
-// The fake cargo is a shell script, and installed builds are switched through
-// symlinks, which Windows does not do yet.
-#[cfg(unix)]
 #[test]
 fn confirmed_start_clears_the_pending_marker() {
     let root = tempfile::tempdir().unwrap();
-    let cargo = fake_cargo(root.path(), "echo ok", false);
+    let cargo = fake_cargo(root.path(), true, false);
     let builder = builder(root.path(), cargo);
     let first = builder.rebuild().unwrap();
     let pending = selfbuild::pending(&builder.install_root).unwrap();
@@ -155,18 +193,15 @@ fn confirmed_start_clears_the_pending_marker() {
         None
     );
     assert_eq!(
-        std::fs::read_link(selfbuild::current_link(&builder.install_root)).unwrap(),
+        selfbuild::read_build_link(&selfbuild::current_link(&builder.install_root)).unwrap(),
         first.dir
     );
 }
 
-// The fake cargo is a shell script, and installed builds are switched through
-// symlinks, which Windows does not do yet.
-#[cfg(unix)]
 #[test]
 fn unconfirmed_marker_older_than_grace_rolls_back() {
     let root = tempfile::tempdir().unwrap();
-    let cargo = fake_cargo(root.path(), "echo ok", false);
+    let cargo = fake_cargo(root.path(), true, false);
     let builder = builder(root.path(), cargo);
     let first = builder.rebuild().unwrap();
     selfbuild::mark_started(&builder.install_root, &first.dir).unwrap();
@@ -183,7 +218,7 @@ fn unconfirmed_marker_older_than_grace_rolls_back() {
     let restored = selfbuild::recover(&builder.install_root, Duration::from_millis(10));
     assert_eq!(restored.as_deref(), Some(first.dir.as_path()));
     let current = selfbuild::current_link(&builder.install_root);
-    assert_eq!(std::fs::read_link(&current).unwrap(), first.dir);
+    assert_eq!(selfbuild::read_build_link(&current).unwrap(), first.dir);
     assert!(selfbuild::pending(&builder.install_root).is_none());
     assert_eq!(
         selfbuild::recover(&builder.install_root, Duration::ZERO),
@@ -191,13 +226,10 @@ fn unconfirmed_marker_older_than_grace_rolls_back() {
     );
 }
 
-// The fake cargo is a shell script, and installed builds are switched through
-// symlinks, which Windows does not do yet.
-#[cfg(unix)]
 #[test]
 fn fresh_marker_is_left_alone() {
     let root = tempfile::tempdir().unwrap();
-    let cargo = fake_cargo(root.path(), "echo ok", false);
+    let cargo = fake_cargo(root.path(), true, false);
     let builder = builder(root.path(), cargo);
     builder.rebuild().unwrap();
     std::thread::sleep(Duration::from_millis(5));
@@ -207,30 +239,10 @@ fn fresh_marker_is_left_alone() {
         None
     );
     assert_eq!(
-        std::fs::read_link(selfbuild::current_link(&builder.install_root)).unwrap(),
+        selfbuild::read_build_link(&selfbuild::current_link(&builder.install_root)).unwrap(),
         second.dir
     );
     assert!(selfbuild::pending(&builder.install_root).is_some());
-}
-
-#[cfg(windows)]
-#[test]
-fn switching_builds_is_refused_before_building() {
-    let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source");
-    fake_source(&source);
-    let builder = Builder {
-        source,
-        install_root: root.path().join("install"),
-        target_dir: root.path().join("target"),
-        cargo: root.path().join("cargo-that-must-not-run"),
-        run_tests: false,
-    };
-    assert!(matches!(
-        builder.rebuild(),
-        Err(BuildError::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::Unsupported
-    ));
-    assert!(!root.path().join("target").exists());
 }
 
 #[test]

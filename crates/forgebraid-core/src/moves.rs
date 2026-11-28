@@ -1795,6 +1795,10 @@ fn inside_other_repository(to: &Path, from: &Path) -> Option<PathBuf> {
 }
 
 fn sync_dir(dir: &Path) -> Result<(), MoveError> {
+    // Windows cannot open a folder as a file to flush it; NTFS journals its metadata.
+    if cfg!(windows) {
+        return std::fs::metadata(dir).map(|_| ()).map_err(io(dir));
+    }
     std::fs::File::open(dir)
         .and_then(|folder| folder.sync_all())
         .map_err(io(dir))
