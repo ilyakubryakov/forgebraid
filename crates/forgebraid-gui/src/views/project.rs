@@ -377,7 +377,7 @@ fn agents(project: &Project) -> Element<'_, Message> {
 }
 
 fn open_actions(path: &Path, activity: &ProjectActivity) -> Element<'static, Message> {
-    let ready = !activity.opening && activity.pending_open.is_none();
+    let ready = activity.can_open();
     row![
         action_button(
             path,

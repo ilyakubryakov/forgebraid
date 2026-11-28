@@ -7,6 +7,10 @@ pub enum FileMessage {
     Open(PathBuf),
     Edit(text_editor::Action),
     Save,
+    SaveCopy,
+    Compare,
+    CompareEdit(text_editor::Action),
+    CloseCompare,
     Revert,
     External,
     ConfirmExternal,
@@ -20,6 +24,8 @@ pub enum FileMessage {
         Result<Arc<TextFile>, FileError>,
         Option<Result<Config, String>>,
     ),
+    CopySaved(u64, Result<PathBuf, FileError>),
+    Compared(u64, Result<Arc<TextFile>, FileError>),
     ExternalOpened(u64, Result<(), String>),
 }
 
@@ -35,10 +41,53 @@ impl From<TextError> for FileError {
         let message = display_error(&error);
         match error {
             TextError::Changed(_) => Self::Changed(message),
-            TextError::TooLarge { .. } | TextError::NotText(_) => Self::External(message),
+            TextError::TooLarge { .. } | TextError::NotText(_) | TextError::MixedLineEndings(_) => {
+                Self::External(message)
+            }
             _ => Self::Other(message),
         }
     }
+}
+
+impl FileError {
+    fn message(self) -> String {
+        match self {
+            Self::Changed(message) | Self::External(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+fn open_text_file(path: &Path, allow_create: bool) -> Result<Arc<TextFile>, FileError> {
+    let require_existing = || match path.try_exists() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(FileError::Other(format!(
+            "{} is missing from disk.",
+            path.display()
+        ))),
+        Err(error) => Err(TextError::Read {
+            path: path.to_owned(),
+            source: error,
+        }
+        .into()),
+    };
+    if !allow_create {
+        require_existing()?;
+    }
+    let file = textfile::open(path)?;
+    if !allow_create && file.text.is_empty() {
+        require_existing()?;
+    }
+    // A CRLF pair still present after opening contains a literal carriage return.
+    if !file.read_only
+        && file.line_ending == textfile::LineEnding::CrLf
+        && file.text.contains("\r\n")
+    {
+        return Err(FileError::External(format!(
+            "{} has extra carriage returns before line endings",
+            path.display()
+        )));
+    }
+    Ok(Arc::new(file))
 }
 
 pub enum EditorDestination {
@@ -52,6 +101,7 @@ pub enum EditorDestination {
 pub enum FilePending {
     Idle,
     Loading,
+    Comparing,
     Saving,
 }
 
@@ -62,8 +112,9 @@ pub struct FileEditor {
     pub dirty: bool,
     pub pending: FilePending,
     pub changed_on_disk: bool,
-    pub conflict_prompt: bool,
     pub conflict_detail: Option<String>,
+    pub saved_copy: Option<PathBuf>,
+    pub comparison: Option<text_editor::Content>,
     pub discard: Option<EditorDestination>,
     pub error: Option<String>,
     pub external_notice: Option<String>,
@@ -80,6 +131,22 @@ impl FileEditor {
             && !self.changed_on_disk
             && self.discard.is_none()
             && self.file.as_ref().is_some_and(|file| !file.read_only)
+    }
+
+    pub fn can_resolve_conflict(&self) -> bool {
+        self.changed_on_disk
+            && self.pending == FilePending::Idle
+            && self.discard.is_none()
+            && !self.opening_external
+    }
+
+    fn modified(&mut self) -> bool {
+        self.dirty = self.dirty
+            && self
+                .file
+                .as_ref()
+                .is_some_and(|file| file.is_modified(&self.content.text().replace("\r\n", "\n")));
+        self.dirty
     }
 }
 
@@ -104,8 +171,8 @@ impl App {
         operations_confirmed: bool,
     ) -> bool {
         if let Some(editor) = &mut self.file_editor
-            && editor.dirty
             && editor.pending != FilePending::Saving
+            && editor.modified()
         {
             editor.discard = Some(EditorDestination::Window(id, operations_confirmed));
             return true;
@@ -120,7 +187,7 @@ impl App {
         if editor.pending == FilePending::Saving || editor.discard.is_some() {
             return Task::none();
         }
-        if editor.dirty {
+        if editor.modified() {
             editor.discard = Some(target);
             return Task::none();
         }
@@ -161,8 +228,9 @@ impl App {
             dirty: false,
             pending: FilePending::Idle,
             changed_on_disk: false,
-            conflict_prompt: false,
             conflict_detail: None,
+            saved_copy: None,
+            comparison: None,
             discard: None,
             error: None,
             external_notice: None,
@@ -185,12 +253,14 @@ impl App {
         editor.error = None;
         editor.external_notice = None;
         editor.confirm_external = false;
+        editor.comparison = None;
         self.file_revision += 1;
         let revision = self.file_revision;
         let path = editor.path.clone();
+        let allow_create = editor.return_to_settings;
         Task::perform(
             worker::run("open text file", move || {
-                textfile::open(&path).map(Arc::new).map_err(FileError::from)
+                open_text_file(&path, allow_create)
             }),
             move |result| {
                 Message::File(FileMessage::Loaded(
@@ -233,17 +303,43 @@ impl App {
                 {
                     editor.content.perform(action);
                     if editing {
-                        editor.dirty = file.is_modified(&editor.content.text());
+                        editor.dirty = true;
                     }
                 }
             }
             FileMessage::Save if self.close_warning.is_none() => return self.save_file(),
+            FileMessage::SaveCopy if editor.can_resolve_conflict() => {
+                return self.save_file_copy();
+            }
+            FileMessage::Compare if editor.can_resolve_conflict() => {
+                editor.pending = FilePending::Comparing;
+                editor.error = None;
+                let revision = self.file_revision;
+                let path = editor.path.clone();
+                return Task::perform(
+                    worker::run("compare text file", move || open_text_file(&path, false)),
+                    move |result| {
+                        Message::File(FileMessage::Compared(
+                            revision,
+                            result.map_err(FileError::Other).and_then(|result| result),
+                        ))
+                    },
+                );
+            }
+            FileMessage::CompareEdit(action) if !action.is_edit() && editor.discard.is_none() => {
+                if let Some(content) = &mut editor.comparison {
+                    content.perform(action);
+                }
+            }
+            FileMessage::CloseCompare => editor.comparison = None,
             FileMessage::Revert
                 if editor.pending == FilePending::Idle && !editor.opening_external =>
             {
                 return self.leave_or_confirm_editor(EditorDestination::Reload);
             }
-            FileMessage::Close => return self.leave_or_confirm_editor(EditorDestination::Close),
+            FileMessage::Close if self.close_warning.is_none() => {
+                return self.leave_or_confirm_editor(EditorDestination::Close);
+            }
             FileMessage::External
                 if editor.pending == FilePending::Idle && editor.discard.is_none() =>
             {
@@ -254,11 +350,7 @@ impl App {
                 return self.open_external_file();
             }
             FileMessage::CancelExternal => editor.confirm_external = false,
-            FileMessage::KeepEditing => {
-                if editor.discard.take().is_none() {
-                    editor.conflict_prompt = false;
-                }
-            }
+            FileMessage::KeepEditing => editor.discard = None,
             FileMessage::Discard => {
                 if let Some(target) = editor.discard.take() {
                     return self.finish_editor_navigation(target);
@@ -266,6 +358,9 @@ impl App {
             }
             FileMessage::Loaded(revision, result) if revision == self.file_revision => {
                 editor.pending = FilePending::Idle;
+                if !matches!(editor.discard, Some(EditorDestination::Window(..))) {
+                    editor.discard = None;
+                }
                 let (file, external_notice) = match result {
                     Ok(file) => (Some(file), None),
                     Err(FileError::External(message)) => (None, Some(message)),
@@ -280,13 +375,29 @@ impl App {
                 editor.external_notice = external_notice;
                 editor.dirty = false;
                 editor.changed_on_disk = false;
-                editor.conflict_prompt = false;
                 editor.conflict_detail = None;
+                editor.saved_copy = None;
                 if let Some(EditorDestination::Window(id, confirmed)) = editor.discard.take() {
                     return self.finish_editor_navigation(EditorDestination::Window(id, confirmed));
                 }
                 if editor.external_notice.is_some() {
                     return self.request_external_file();
+                }
+            }
+            FileMessage::Compared(revision, result) if revision == self.file_revision => {
+                editor.pending = FilePending::Idle;
+                match result {
+                    Ok(file) => {
+                        editor.comparison = Some(text_editor::Content::with_text(&file.text));
+                    }
+                    Err(error) => editor.error = Some(error.message()),
+                }
+            }
+            FileMessage::CopySaved(revision, result) if revision == self.file_revision => {
+                editor.pending = FilePending::Idle;
+                match result {
+                    Ok(path) => editor.saved_copy = Some(path),
+                    Err(error) => editor.error = Some(error.message()),
                 }
             }
             FileMessage::Saved(revision, result, config) if revision == self.file_revision => {
@@ -296,7 +407,6 @@ impl App {
                         editor.file = Some(file);
                         editor.dirty = false;
                         editor.changed_on_disk = false;
-                        editor.conflict_prompt = false;
                         editor.conflict_detail = None;
                         if let Some(config) = config {
                             match config {
@@ -312,7 +422,6 @@ impl App {
                     Err(FileError::Changed(message)) => {
                         editor.error = None;
                         editor.changed_on_disk = true;
-                        editor.conflict_prompt = true;
                         editor.external_notice = None;
                         editor.conflict_detail = Some(message);
                     }
@@ -345,7 +454,11 @@ impl App {
         let Some(file) = editor.file.clone() else {
             return Task::none();
         };
-        let text = editor.content.text();
+        let text = editor.content.text().replace("\r\n", "\n");
+        if !file.is_modified(&text) {
+            editor.dirty = false;
+            return Task::none();
+        }
         let bytes = text.len()
             + if file.line_ending == textfile::LineEnding::CrLf {
                 text.bytes().filter(|&byte| byte == b'\n').count()
@@ -390,6 +503,30 @@ impl App {
                 let (result, config) =
                     result.unwrap_or_else(|error| (Err(FileError::Other(error)), None));
                 Message::File(FileMessage::Saved(revision, result, config))
+            },
+        )
+    }
+
+    fn save_file_copy(&mut self) -> Task<Message> {
+        let Some(editor) = &mut self.file_editor else {
+            return Task::none();
+        };
+        let Some(file) = editor.file.clone() else {
+            return Task::none();
+        };
+        let text = editor.content.text().replace("\r\n", "\n");
+        editor.pending = FilePending::Saving;
+        editor.error = None;
+        let revision = self.file_revision;
+        Task::perform(
+            worker::run("save text copy", move || {
+                textfile::save_copy(&file, &text).map_err(FileError::from)
+            }),
+            move |result| {
+                Message::File(FileMessage::CopySaved(
+                    revision,
+                    result.map_err(FileError::Other).and_then(|result| result),
+                ))
             },
         )
     }

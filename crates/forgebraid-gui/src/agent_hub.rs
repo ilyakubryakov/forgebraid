@@ -214,6 +214,7 @@ fn unverified_pids(
 #[derive(Default)]
 pub struct HubActivity {
     pub loading: bool,
+    pub start_confirmation: Option<u64>,
     pub show_non_interactive: bool,
     pub expanded_drift: Option<usize>,
     pub report: Option<Result<Arc<HubReport>, String>>,
@@ -312,6 +313,55 @@ pub(crate) mod tests {
     #[test]
     fn an_exited_pid_releases_claude_sessions_with_an_unverified_registry() {
         check_exited_pid(true);
+    }
+
+    #[test]
+    fn most_used_agent_prefers_interactive_count_then_recency_then_launch_plan() {
+        use forgebraid_core::hub::instructions::AgentStatus;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut report, _) = live_report(temp.path(), temp.path(), false);
+        let claude = report.sessions.sessions[0].clone();
+        let codex = Session {
+            agent: Agent::Codex,
+            ..claude.clone()
+        };
+        let non_interactive = Session {
+            agent: Agent::Antigravity,
+            interactive: false,
+            ..claude.clone()
+        };
+        report.sessions.sessions = vec![
+            non_interactive.clone(),
+            non_interactive.clone(),
+            non_interactive,
+            codex.clone(),
+            claude.clone(),
+            claude.clone(),
+        ];
+        assert_eq!(report.most_used_agent(), Agent::ClaudeCode);
+        report.sessions.sessions.pop();
+        assert_eq!(report.most_used_agent(), Agent::Codex);
+        report.sessions.sessions.swap(3, 4);
+        assert_eq!(report.most_used_agent(), Agent::ClaudeCode);
+
+        report.sessions.sessions.clear();
+        report.instructions.agents = vec![AgentStatus {
+            agent: Agent::Codex,
+            configured: true,
+            trusted: None,
+            trust_level: None,
+        }];
+        assert_eq!(report.most_used_agent(), Agent::Codex);
+        let claude_plan = report.new_sessions.remove(&Agent::ClaudeCode).unwrap();
+        assert!(claude_plan.is_ok());
+        report.new_sessions.clear();
+        report.new_sessions.insert(Agent::ClaudeCode, claude_plan);
+        assert_eq!(report.most_used_agent(), Agent::ClaudeCode);
+        report.new_sessions.clear();
+        assert_eq!(report.most_used_agent(), Agent::Codex);
+        report.instructions.agents.clear();
+        assert_eq!(report.most_used_agent(), Agent::ClaudeCode);
     }
 
     pub(crate) fn live_report(

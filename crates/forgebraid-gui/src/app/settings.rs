@@ -47,6 +47,8 @@ pub enum SettingsMessage {
     Personal(String, bool),
     ChooseFolder(FolderField),
     FolderChosen(u64, FolderField, Option<PathBuf>),
+    ReferenceInput(String),
+    SubmitReference,
     Toggle(ToggleField, bool),
     ShowPattern,
     PatternInput(String),
@@ -97,6 +99,8 @@ pub struct Settings {
     pub upstreams_loading: bool,
     upstream_source: Option<PathBuf>,
     pub folder_picker: Option<u64>,
+    pub folder_notice: Option<FolderField>,
+    pub reference_input: Option<String>,
     pub builtin: bool,
     pub new_pattern: Option<String>,
     pub pattern_error: Option<String>,
@@ -129,6 +133,8 @@ impl Settings {
             upstreams_loading: false,
             upstream_source: None,
             folder_picker: None,
+            folder_notice: None,
+            reference_input: None,
             builtin: false,
             new_pattern: None,
             pattern_error: None,
@@ -194,6 +200,7 @@ impl Settings {
                     .new_pattern
                     .as_ref()
                     .is_some_and(|value| !value.trim().is_empty())
+                || self.has_pending_reference()
                 || original != &self.config
                 || self.editor != command_text(&original.editor)
                 || self.terminal != command_text(&original.terminal)
@@ -217,12 +224,19 @@ impl Settings {
                 .is_none_or(|value| value.trim().is_empty())
             && self.editor_error.is_none()
             && self.terminal_error.is_none()
+            && !self.has_pending_reference()
             && !self
                 .config
                 .reference_roots
                 .iter()
                 .flatten()
                 .any(|path| path.as_os_str().is_empty())
+    }
+
+    fn has_pending_reference(&self) -> bool {
+        self.reference_input
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty())
     }
 
     pub fn problems_for(&self, key: &'static str) -> impl Iterator<Item = &str> {
@@ -289,6 +303,7 @@ impl Settings {
             ));
         }
         self.new_pattern.clone_from(&previous.new_pattern);
+        self.reference_input.clone_from(&previous.reference_input);
         self.pattern_error.clone_from(&previous.pattern_error);
         if previous.builtin != previous.original_builtin {
             self.builtin = previous.builtin;
@@ -316,8 +331,18 @@ impl Settings {
             SettingsMessage::Text(field, text) => {
                 let value = (!text.trim().is_empty()).then(|| text.clone());
                 match field {
-                    TextField::ProjectsRoot => self.config.projects_root = value.map(PathBuf::from),
-                    TextField::SourceDir => self.config.source_dir = value.map(PathBuf::from),
+                    TextField::ProjectsRoot => {
+                        self.config.projects_root = value.map(PathBuf::from);
+                        if self.folder_notice == Some(FolderField::Projects) {
+                            self.folder_notice = None;
+                        }
+                    }
+                    TextField::SourceDir => {
+                        self.config.source_dir = value.map(PathBuf::from);
+                        if self.folder_notice == Some(FolderField::Source) {
+                            self.folder_notice = None;
+                        }
+                    }
                     TextField::TmuxSocket => self.config.tmux_socket = value,
                     TextField::Editor => {
                         update_argv(
@@ -350,11 +375,23 @@ impl Settings {
             SettingsMessage::Socket(choice) => self.config.tmux_socket = choice.0,
             SettingsMessage::Upstream(remote) => self.config.upstream_remote = remote,
             SettingsMessage::Personal(pattern, enabled) => {
-                self.config
-                    .personal_remotes
-                    .retain(|value| !choices::same_pattern(value, &pattern));
-                if enabled {
+                if !enabled {
+                    self.config
+                        .personal_remotes
+                        .retain(|value| !choices::same_pattern(value, &pattern));
+                } else if !self.has_pattern(&pattern) {
                     self.config.personal_remotes.push(pattern);
+                }
+            }
+            SettingsMessage::ReferenceInput(value) if self.reference_input.is_some() => {
+                self.reference_input = Some(value);
+                if self.folder_notice == Some(FolderField::Reference) {
+                    self.folder_notice = None;
+                }
+            }
+            SettingsMessage::SubmitReference if self.has_pending_reference() => {
+                if let Some(value) = self.reference_input.take() {
+                    self.set_folder(FolderField::Reference, PathBuf::from(value.trim()));
                 }
             }
             SettingsMessage::Toggle(field, enabled) => match field {
@@ -374,6 +411,10 @@ impl Settings {
                     self.config.launch_via_shell = toggle_value(explicit, true, enabled);
                 }
                 ToggleField::DefaultReferenceRoots if enabled => {
+                    self.reference_input = None;
+                    if self.folder_notice == Some(FolderField::Reference) {
+                        self.folder_notice = None;
+                    }
                     if let Some(roots) = self.config.reference_roots.take() {
                         self.custom_reference_roots = roots;
                     }
@@ -399,22 +440,18 @@ impl Settings {
                 self.pattern_error = None;
             }
             SettingsMessage::SubmitPattern => {
-                if let Some(pattern) = self.new_pattern.as_deref().map(str::trim) {
-                    let valid = !pattern.is_empty()
-                        && !pattern.contains([':', '@', '\\'])
-                        && !pattern.chars().any(char::is_whitespace)
-                        && pattern.split_once('/').is_none_or(|(host, owner)| {
-                            !host.is_empty() && !owner.is_empty() && !owner.contains('/')
-                        });
-                    if valid {
-                        if !self.has_pattern(pattern) {
-                            self.config.personal_remotes.push(pattern.to_owned());
+                if let Some(input) = &self.new_pattern {
+                    if let Some(pattern) = choices::personal_pattern(input) {
+                        if !self.has_pattern(&pattern) {
+                            self.config.personal_remotes.push(pattern);
                         }
                         self.new_pattern = None;
                         self.pattern_error = None;
                     } else {
-                        self.pattern_error =
-                            Some("Enter a host or host/owner, such as github.com/alice.".into());
+                        self.pattern_error = Some(
+                            "Enter a host or host/namespace such as git.example.org/team/subgroup. Leave out the scheme, login and SCP-style colon."
+                                .into(),
+                        );
                     }
                 }
             }
@@ -640,8 +677,16 @@ impl App {
                     draft.folder_picker = None;
                     if let Some(folder) = folder {
                         draft.set_folder(field, folder);
+                        return self.validate_settings();
                     }
-                    return self.validate_settings();
+                    draft.folder_notice = Some(field);
+                    if field == FolderField::Reference {
+                        draft.reference_input.get_or_insert_with(String::new);
+                    }
+                    return Task::batch([
+                        self.validate_settings(),
+                        iced::widget::operation::focus(field.input_id()),
+                    ]);
                 }
             }
             message @ (SettingsMessage::Text(..)
@@ -649,6 +694,8 @@ impl App {
             | SettingsMessage::Socket(..)
             | SettingsMessage::Upstream(..)
             | SettingsMessage::Personal(..)
+            | SettingsMessage::ReferenceInput(_)
+            | SettingsMessage::SubmitReference
             | SettingsMessage::Toggle(..)
             | SettingsMessage::ShowPattern
             | SettingsMessage::PatternInput(_)
@@ -712,6 +759,7 @@ impl App {
         let revision = self.next_settings_revision();
         if let Some(draft) = &mut self.settings {
             draft.folder_picker = Some(revision);
+            draft.folder_notice = None;
         }
         Task::perform(
             async move {
@@ -747,6 +795,7 @@ impl App {
         };
         if draft.discard.is_some()
             || draft.pending != Pending::Idle
+            || draft.folder_picker.is_some()
             || keep_edits && !draft.changed_on_disk
         {
             return Task::none();
@@ -839,7 +888,7 @@ impl App {
         };
         draft.problems.clear();
         draft.validation_error = None;
-        let config = draft.config.clone();
+        let mut config = draft.config.clone();
         let source = choices::source_path(&config);
         let refresh_source = if source != draft.upstream_source {
             draft.upstreams.clear();
@@ -849,6 +898,10 @@ impl App {
             None
         };
         draft.upstreams_loading = refresh_source.is_some();
+        // Core's generic pattern check rejects colons, including IPv6 hosts.
+        config
+            .personal_remotes
+            .retain(|pattern| choices::personal_pattern(pattern).is_none());
         let revision = self.next_settings_revision();
         let (task, handle) = Task::perform(
             async move {
@@ -881,9 +934,9 @@ impl App {
         };
         let config = settings.config.clone();
         if config == original {
-            self.finish_editor_preference();
+            let layout = self.finish_editor_preference();
             self.leave_settings();
-            return Task::none();
+            return layout;
         }
         settings.pending = Pending::Saving;
         settings.error = None;
@@ -925,18 +978,19 @@ impl App {
             }
         };
 
-        self.finish_editor_preference();
+        let layout = self.finish_editor_preference();
         self.leave_settings();
-        self.apply_config(config)
+        Task::batch([layout, self.apply_config(config)])
     }
 
-    fn finish_editor_preference(&mut self) {
+    fn finish_editor_preference(&mut self) -> Task<Message> {
         if let Some(settings) = &self.settings
             && self.prefers_builtin_editor() != settings.builtin
         {
             self.layout.preferences.built_in_editor = settings.builtin;
-            self.save_layout();
+            return self.save_layout();
         }
+        Task::none()
     }
 
     pub(super) fn apply_config(&mut self, config: Config) -> Task<Message> {

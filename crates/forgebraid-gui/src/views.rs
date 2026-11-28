@@ -4,19 +4,16 @@ mod icons;
 mod management;
 mod project;
 mod settings;
+mod splitter;
 
 use forgebraid_core::agents::Agent;
 use forgebraid_core::tree::{Node, NodeKind};
 use iced::alignment::Vertical;
 use iced::widget::text::Wrapping;
-use iced::widget::{
-    button, column, container, mouse_area, pick_list, row, rule, space, svg, text, tooltip,
-};
+use iced::widget::{button, column, container, pick_list, row, rule, space, svg, text, tooltip};
 use iced::{Element, Fill, Padding, Shrink};
 
-use crate::app::{
-    App, LIST_SCROLL, Message, SEARCH, SettingsMessage, Splitter, TREE_ROW_HEIGHT, TreeAction,
-};
+use crate::app::{App, LIST_SCROLL, Message, SEARCH, SettingsMessage, TREE_ROW_HEIGHT, TreeAction};
 use crate::catalogue::{GitFilter, ProjectKind};
 use crate::management::Message as Manage;
 use crate::theme::ThemeChoice;
@@ -42,6 +39,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     BODY,
                 )),
                 column(running.iter().cloned().map(|operation| mono(operation).into())).spacing(4),
+                app.layout_error
+                    .as_deref()
+                    .map(|error| error_notice("Window preferences", error)),
                 row![
                     action(Icon::Back, "Keep window open").style(primary).on_press(Message::WaitForOperations),
                     (!blocks_close).then(|| action(Icon::Close, if running.is_empty() { "Close window" } else { "Close anyway" })
@@ -66,7 +66,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         separator(),
         row![
             sidebar(app),
-            splitter(),
+            splitter::view(),
             if let Some(editor) = &app.file_editor {
                 file_editor::view(editor, file_editor::dark(app.theme(), app.system_theme))
             } else {
@@ -115,18 +115,6 @@ fn toolbar(app: &App) -> Element<'_, Message> {
     .padding([8, 16])
     .width(Fill)
     .style(surface)
-    .into()
-}
-
-fn splitter() -> Element<'static, Message> {
-    mouse_area(
-        container(rule::vertical(1).style(rule::weak))
-            .center_x(7)
-            .height(Fill),
-    )
-    .interaction(iced::mouse::Interaction::ResizingHorizontally)
-    .on_press(Message::Splitter(Splitter::Press))
-    .on_double_click(Message::Splitter(Splitter::Reset))
     .into()
 }
 

@@ -24,7 +24,7 @@ pub(super) fn panel<'a>(
 ) -> Element<'a, Message> {
     let path = &project.path;
     let hub = &activity.hub;
-    let enabled = !activity.opening && activity.pending_open.is_none() && !hub.loading;
+    let enabled = activity.can_open() && !hub.loading;
     let load: Element<'_, Message> = if hub.loading {
         status_line(Icon::Pending, "Loading agent hub…", BODY)
     } else {
@@ -437,14 +437,16 @@ pub(super) fn shortcut(path: &Path, activity: &ProjectActivity) -> Element<'stat
         .as_ref()
         .and_then(|result| result.as_ref().ok());
     let favorite = report.map(|report| report.most_used_agent());
-    let enabled = !activity.opening && activity.pending_open.is_none();
+    let enabled = activity.can_open();
     let options: Vec<_> = Agent::ALL
         .into_iter()
         .filter(|agent| Some(*agent) != favorite)
         .map(AgentOption)
         .collect();
     let target = path.to_owned();
-    let primary_button = if let Some((report, agent)) = report.zip(favorite) {
+    let primary_button = if activity.hub.start_confirmation.is_some() {
+        status_line(Icon::Pending, "Finding most-used agent…", SMALL)
+    } else if let Some((report, agent)) = report.zip(favorite) {
         launch_button(
             path,
             Icon::Terminal,

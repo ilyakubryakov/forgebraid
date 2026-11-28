@@ -110,7 +110,11 @@ impl TreeState {
 
 impl App {
     pub(super) fn focus_search(&self) -> Task<Message> {
-        if self.settings.is_some() || self.management.is_some() || self.close_warning.is_some() {
+        if self.settings.is_some()
+            || self.management.is_some()
+            || self.close_warning.is_some()
+            || self.file_editor.is_some()
+        {
             Task::none()
         } else {
             operation::focus(SEARCH)
@@ -123,6 +127,11 @@ impl App {
             return Task::none();
         }
         if self.settings.is_some() || self.management.is_some() || self.close_warning.is_some() {
+            return Task::none();
+        }
+        if self.file_editor.is_some()
+            && !matches!(action, TreeAction::Click(_) | TreeAction::Toggle(_))
+        {
             return Task::none();
         }
         let filtering = self.filters.is_active();
@@ -225,6 +234,9 @@ pub(super) fn keyboard_message(
     }
     if modifiers == Modifiers::CTRL && key.to_latin(physical_key) == Some('s') {
         return Some(Message::File(FileMessage::Save));
+    }
+    if modifiers == Modifiers::ALT && key == Key::Named(Named::ArrowLeft) {
+        return Some(Message::File(FileMessage::Close));
     }
     if status != Status::Ignored || !modifiers.is_empty() {
         return None;

@@ -318,12 +318,12 @@ fn changed_files<'a>(
             row![
                 mono(format!("{}{}", file.staged, file.unstaged)).width(28),
                 inline_path(name, tooltip::Position::Bottom),
-                action_button(
+                (!crate::project_actions::deleted_in_worktree(file)).then(|| action_button(
                     path,
                     Icon::Editor,
                     "Edit",
                     enabled.then(|| ProjectMessage::EditFile(path.join(&file.raw_path))),
-                ),
+                )),
                 file_button(Icon::Stage, "Stage", stage_file(file)),
                 file_button(Icon::Unstage, "Unstage", unstage_file(file)),
             ]

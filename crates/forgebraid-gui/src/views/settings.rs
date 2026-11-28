@@ -174,7 +174,9 @@ pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
                         ToggleField::DefaultReferenceRoots,
                         enabled
                     )))),
-                reference_roots.map(|roots| reference_locations(draft, roots)),
+                (reference_roots.is_some() || draft.reference_input.is_some()).then(|| {
+                    reference_locations(draft, reference_roots.map_or(&[], Vec::as_slice))
+                }),
             ]
             .spacing(8)
             .into()
@@ -294,7 +296,7 @@ fn path_field<'a>(
     column![
         heading(label, BODY),
         row![
-            text_field(draft, placeholder, &path, field),
+            text_field(draft, placeholder, &path, field).id(folder.input_id()),
             action(Icon::FolderOpen, "Browse…").on_press_maybe(
                 draft
                     .editable()
@@ -303,10 +305,16 @@ fn path_field<'a>(
         ]
         .spacing(8)
         .align_y(Vertical::Center),
+        folder_notice(draft, folder),
         issues(draft, key),
     ]
     .spacing(4)
     .into()
+}
+
+fn folder_notice(draft: &Settings, field: FolderField) -> Option<Element<'static, Message>> {
+    (draft.folder_notice == Some(field))
+        .then(|| caption("No folder dialog available? Type the path.", SMALL).into())
 }
 
 fn field<'a>(
@@ -535,6 +543,24 @@ fn reference_locations<'a>(
             )),
         ]
         .align_y(Vertical::Center),
+        folder_notice(draft, FolderField::Reference),
+        draft.reference_input.as_ref().map(|value| {
+            row![
+                input("Reference folder path", value)
+                    .font(Font::MONOSPACE)
+                    .id(FolderField::Reference.input_id())
+                    .on_input_maybe(
+                        edit.then_some(|value| Message::Settings(Edit::ReferenceInput(value)))
+                    )
+                    .on_submit_maybe(edit.then_some(Message::Settings(Edit::SubmitReference))),
+                action(Icon::Stage, "Add path").on_press_maybe(
+                    (edit && !value.trim().is_empty())
+                        .then_some(Message::Settings(Edit::SubmitReference))
+                ),
+            ]
+            .align_y(Vertical::Center)
+            .spacing(8)
+        }),
         column(roots.iter().enumerate().map(|(index, path)| {
             row![
                 inline_path(path_text(path), tooltip::Position::Bottom),
@@ -579,6 +605,7 @@ fn personal_remotes(draft: &Settings) -> Element<'_, Message> {
                     let owner_toggles =
                         column(owners.remove(host.host.as_str()).into_iter().flatten().map(
                             |owner| {
+                                let inherited = draft.inherits_pattern(&owner.pattern);
                                 personal_toggle(
                                     &owner.pattern,
                                     format!(
@@ -586,8 +613,8 @@ fn personal_remotes(draft: &Settings) -> Element<'_, Message> {
                                         owner.owner.as_deref().unwrap_or_default(),
                                         owner.projects
                                     ),
-                                    all_personal || draft.has_pattern(&owner.pattern),
-                                    edit && !all_personal,
+                                    inherited || draft.has_pattern(&owner.pattern),
+                                    edit && !inherited,
                                 )
                             },
                         ))
@@ -622,7 +649,7 @@ fn personal_remotes(draft: &Settings) -> Element<'_, Message> {
     )
     .spacing(4);
     let new_pattern = draft.new_pattern.as_ref().map(|value| {
-        let mut field = input("Host or host/owner", value).font(Font::MONOSPACE);
+        let mut field = input("Host or host/namespace", value).font(Font::MONOSPACE);
         if edit {
             field = field
                 .on_input(|value| Message::Settings(Edit::PatternInput(value)))

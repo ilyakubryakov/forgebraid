@@ -13,6 +13,7 @@ impl App {
     pub fn blocks_close(&self) -> bool {
         self.saving_settings()
             || self.saving_file()
+            || self.layout_saving
             || match self.management.as_ref() {
                 Some(Screen::Move(dialog)) => dialog.applying || dialog.rollback.busy,
                 Some(Screen::Journal(dialog)) => dialog.rollback.busy,

@@ -54,15 +54,38 @@ pub(super) fn view(editor: &FileEditor, dark: bool) -> Element<'_, Message> {
         } else {
             highlighter::Theme::InspiredGitHub
         };
-        text_editor(&editor.content)
+        let draft = text_editor(&editor.content)
             .highlight(syntax(&editor.path, &file.text), syntax_theme)
             .font(Font::MONOSPACE)
             .size(BODY)
             .padding(12)
             .style(editor_style)
             .height(Fill)
-            .on_action(|action| Message::File(Edit::Edit(action)))
+            .on_action(|action| Message::File(Edit::Edit(action)));
+        if let Some(disk) = &editor.comparison {
+            row![
+                column![heading("Your draft", BODY), draft]
+                    .width(Fill)
+                    .spacing(4),
+                column![
+                    heading("Disk version at comparison", BODY),
+                    text_editor(disk)
+                        .font(Font::MONOSPACE)
+                        .size(BODY)
+                        .padding(12)
+                        .style(editor_style)
+                        .height(Fill)
+                        .on_action(|action| Message::File(Edit::CompareEdit(action))),
+                ]
+                .width(Fill)
+                .spacing(4),
+            ]
+            .spacing(8)
+            .height(Fill)
             .into()
+        } else {
+            draft.into()
+        }
     });
     column![
         container(
@@ -96,7 +119,7 @@ pub(super) fn view(editor: &FileEditor, dark: bool) -> Element<'_, Message> {
                         (idle && !editor.opening_external && !editor.confirm_external)
                             .then_some(Message::File(Edit::External))
                     ),
-                    action(Icon::Close, "Close editor").on_press_maybe(
+                    action(Icon::Close, "Close editor (Alt+←)").on_press_maybe(
                         (editor.pending != FilePending::Saving)
                             .then_some(Message::File(Edit::Close))
                     ),
@@ -114,7 +137,7 @@ pub(super) fn view(editor: &FileEditor, dark: bool) -> Element<'_, Message> {
             column![
                 read_only.then(|| notice(
                     "Read-only file",
-                    "You can select and copy text from this file."
+                    "This file cannot be replaced safely (read-only, hard-linked or in a read-only folder); open it in the external editor"
                 )),
                 editor
                     .file
@@ -129,19 +152,23 @@ pub(super) fn view(editor: &FileEditor, dark: bool) -> Element<'_, Message> {
                 editor.conflict_detail.as_ref().map(|detail| {
                     column![
                         notice("File changed on disk", detail),
-                        editor.conflict_prompt.then(|| {
-                            row![
-                                action(Icon::Refresh, "Reload")
-                                    .style(primary)
-                                    .on_press_maybe(
-                                        (idle && !editor.opening_external)
-                                            .then_some(Message::File(Edit::Revert))
-                                    ),
-                                action(Icon::Back, "Keep editing")
-                                    .style(outlined)
-                                    .on_press(Message::File(Edit::KeepEditing)),
-                            ]
-                            .spacing(8)
+                        row![
+                            action(Icon::Copy, "Save my version as a copy")
+                                .style(primary)
+                                .on_press_maybe(
+                                    editor.can_resolve_conflict().then_some(Message::File(Edit::SaveCopy))
+                                ),
+                            action(
+                                Icon::Diff,
+                                if editor.comparison.is_some() { "Close comparison" } else { "Compare" }
+                            ).on_press_maybe(editor.can_resolve_conflict().then_some(Message::File(
+                                if editor.comparison.is_some() { Edit::CloseCompare } else { Edit::Compare }
+                            ))),
+                        ]
+                        .spacing(8)
+                        .wrap(),
+                        editor.saved_copy.as_ref().map(|path| {
+                            notice("Copy saved", path.display().to_string())
                         }),
                     ]
                     .spacing(4)
@@ -167,6 +194,8 @@ pub(super) fn view(editor: &FileEditor, dark: bool) -> Element<'_, Message> {
                 .spacing(4)),
                 match editor.pending {
                     FilePending::Loading => Some(status_line(Icon::Pending, "Loading file…", BODY)),
+                    FilePending::Comparing =>
+                        Some(status_line(Icon::Pending, "Loading disk version…", BODY)),
                     FilePending::Saving => Some(status_line(Icon::Pending, "Saving file…", BODY)),
                     FilePending::Idle if editor.opening_external =>
                         Some(status_line(Icon::Pending, "Opening external editor…", BODY)),

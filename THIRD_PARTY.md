@@ -14,3 +14,14 @@ The built-in editor enables Iced's [syntax highlighter](https://github.com/iced-
 (MIT). It uses [Syntect](https://github.com/trishume/syntect) (MIT) and
 [two-face](https://github.com/CosmicHorrorDev/two-face) (MIT OR Apache-2.0)
 for the bundled grammars.
+
+## Syntax definitions and themes
+
+Iced uses the syntax bundle from two-face 0.4.5 and Syntect's Base16 Mocha and
+Inspired GitHub themes. The two-face release packages syntax definitions and
+color themes such as Nord, Solarized and Dracula, curated by
+[bat](https://github.com/sharkdp/bat).
+
+The individual assets carry their own notices. See the versioned
+[two-face acknowledgements](https://github.com/CosmicHorrorDev/two-face/blob/v0.4.5/generated/acknowledgements_full.md)
+for the asset names, authors and licenses.

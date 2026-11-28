@@ -51,6 +51,7 @@ pub const DIFF_SCROLL: &str = "project-diff";
 pub enum Message {
     Refresh,
     Splitter(Splitter),
+    LayoutSaved(Result<(), String>),
     File(FileMessage),
     Scanned(Result<Arc<Snapshot>, String>),
     Search(String),
@@ -177,6 +178,8 @@ pub struct App {
     pub file_editor: Option<FileEditor>,
     file_revision: u64,
     layout: layout::Layout,
+    layout_saving: bool,
+    layout_save_queued: bool,
     pub layout_error: Option<String>,
     config_revision: u64,
     settings_revision: u64,
@@ -262,6 +265,8 @@ impl App {
             file_editor: None,
             file_revision: 0,
             layout,
+            layout_saving: false,
+            layout_save_queued: false,
             layout_error,
             config_revision: 0,
             settings_revision: 0,
@@ -303,8 +308,7 @@ impl App {
         if self.file_editor.is_some()
             && matches!(
                 message,
-                Message::Select(_)
-                    | Message::Tab(_)
+                Message::Tab(_)
                     | Message::Manage(_)
                     | Message::Settings(SettingsMessage::Open | SettingsMessage::OpenEditor)
             )
@@ -315,9 +319,20 @@ impl App {
             Message::File(message) => return self.update_file(message),
             Message::Splitter(action) => {
                 if self.layout.update(action) {
-                    self.save_layout();
+                    return self.save_layout();
                 }
                 return Task::none();
+            }
+            Message::LayoutSaved(result) => {
+                self.layout_saving = false;
+                self.layout_error = result
+                    .err()
+                    .map(|error| format!("Could not save window preferences: {error}"));
+                return if std::mem::take(&mut self.layout_save_queued) {
+                    self.save_layout()
+                } else {
+                    Task::none()
+                };
             }
             Message::CopyPath(path) => return iced::clipboard::write(path.display().to_string()),
             Message::Refresh => {
@@ -357,12 +372,16 @@ impl App {
                     .copied()
                     .find(|&i| self.projects()[i].path == path);
                 if next.is_some() {
-                    self.preferred_path = Some(path);
                     if next != self.selected {
+                        if self.file_editor.is_some() {
+                            return self.editor_navigation(Message::Select(path));
+                        }
                         self.selection_changed();
                         self.selected = next;
+                        self.preferred_path = Some(path);
                         return Task::batch([reset_details_scroll(), self.load_visible_hub()]);
                     }
+                    self.preferred_path = Some(path);
                 }
                 return Task::none();
             }
@@ -427,6 +446,18 @@ impl App {
                 {
                     activity.hub.loading = false;
                     activity.hub.expanded_drift = None;
+                    if let Some(id) = activity.hub.start_confirmation.take() {
+                        match &result {
+                            Ok(report) => {
+                                let request = OpenRequest::Start(Some(report.most_used_agent()));
+                                activity.pending_open = Some((id, request, Instant::now()));
+                            }
+                            Err(error) => {
+                                activity.open_error =
+                                    Some(project_actions::OpenError::Other(display_error(error)));
+                            }
+                        }
+                    }
                     activity.hub.report = Some(result.map_err(display_error));
                 }
                 return Task::none();
@@ -501,12 +532,14 @@ impl App {
         self.layout.preferences.built_in_editor
     }
 
-    fn save_layout(&mut self) {
-        self.layout_error = self
-            .layout
-            .save()
-            .err()
-            .map(|error| format!("Could not save window preferences: {error}"));
+    fn save_layout(&mut self) -> Task<Message> {
+        if self.layout_saving {
+            self.layout_save_queued = true;
+        } else if let Some(task) = self.layout.save() {
+            self.layout_saving = true;
+            return task;
+        }
+        Task::none()
     }
 
     pub fn projects(&self) -> &[Project] {
@@ -570,20 +603,22 @@ impl App {
     }
 
     fn request_close(&mut self, id: window::Id) -> Task<Message> {
-        if self.layout.update(Splitter::Release) {
-            self.save_layout();
-        }
+        let layout = if self.layout.update(Splitter::Release) {
+            self.save_layout()
+        } else {
+            Task::none()
+        };
         if self.confirm_settings_discard(DiscardTarget::Window(id, false))
             || self.confirm_editor_close(id, false)
         {
             self.close_warning = None;
-            return Task::none();
+            return layout;
         }
         if self.running_operations().is_empty() {
             return window::close(id);
         }
         self.close_warning = Some(id);
-        Task::none()
+        layout
     }
 
     pub fn running_operations(&self) -> Vec<String> {
@@ -606,6 +641,9 @@ impl App {
         if self.saving_file() {
             running.push("Saving text file".into());
         }
+        if self.layout_saving {
+            running.push("Saving window preferences".into());
+        }
         running.sort();
         running
     }
@@ -615,6 +653,7 @@ impl App {
         for activity in self.activity.values_mut() {
             activity.confirmation = None;
             activity.pending_open = None;
+            activity.hub.start_confirmation = None;
         }
     }
 
@@ -916,17 +955,26 @@ impl App {
                     );
                 }
             }
-            ProjectMessage::Open(action)
-                if !activity.opening && activity.pending_open.is_none() =>
-            {
+            ProjectMessage::Open(action) if activity.can_open() => {
                 let target = path.clone();
                 return start_open(path, self.config_revision, activity, move || {
                     project_actions::open(&target, action, &snapshot.config)
                 });
             }
-            ProjectMessage::EditFile(file)
-                if !activity.opening && activity.pending_open.is_none() =>
-            {
+            ProjectMessage::EditFile(file) if activity.can_open() => {
+                if activity
+                    .files
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .is_some_and(|files| {
+                        files.iter().any(|status| {
+                            file.strip_prefix(&path).ok() == Some(status.raw_path.as_path())
+                                && project_actions::deleted_in_worktree(status)
+                        })
+                    })
+                {
+                    return Task::none();
+                }
                 return self.update_file(FileMessage::Open(file));
             }
             ProjectMessage::LoadHub if !activity.hub.loading && activity.pending_open.is_none() => {
@@ -944,10 +992,25 @@ impl App {
                 activity.hub.expanded_drift =
                     (activity.hub.expanded_drift != Some(index)).then_some(index);
             }
-            ProjectMessage::HubOpen(request)
-                if !activity.opening && activity.pending_open.is_none() =>
-            {
+            ProjectMessage::HubOpen(mut request) if activity.can_open() => {
                 if ProjectKind::of(project) == ProjectKind::Work {
+                    if matches!(request, OpenRequest::Start(None)) {
+                        if let Some(Ok(report)) = &activity.hub.report {
+                            request = OpenRequest::Start(Some(report.most_used_agent()));
+                        } else {
+                            activity.open_error = None;
+                            activity.hub.start_confirmation = Some(id);
+                            if !activity.hub.loading {
+                                return start_hub_load(
+                                    path,
+                                    self.config_revision,
+                                    activity,
+                                    snapshot.config.clone(),
+                                );
+                            }
+                            return Task::none();
+                        }
+                    }
                     activity.pending_open = Some((id, request, Instant::now()));
                 } else {
                     let target = path.clone();
@@ -1098,7 +1161,6 @@ impl App {
             hub,
             iced::system::theme_changes().map(Message::SystemTheme),
             iced::event::listen_with(tree::keyboard_message),
-            iced::event::listen_with(layout::mouse_message),
             window::close_requests().map(Message::CloseRequested),
             window::open_events().map(|_| Message::WindowOpened),
         ])
@@ -2040,7 +2102,7 @@ mod tests {
     }
 
     #[test]
-    fn file_save_conflict_keeps_edits_until_reload_is_confirmed() {
+    fn file_save_conflict_compares_and_saves_a_copy_before_reload() {
         use FileMessage as Edit;
         use iced::widget::text_editor::{Action, Edit as Change};
 
@@ -2058,23 +2120,319 @@ mod tests {
         let _ = app.update(saved);
         let editor = app.file_editor.as_ref().unwrap();
         assert!(editor.changed_on_disk);
-        assert!(editor.conflict_prompt);
         assert_eq!(editor.content.text(), "xold\n");
         assert_eq!(app.update(Message::File(Edit::Save)).units(), 0);
-        let _ = app.update(Message::File(Edit::KeepEditing));
-        assert!(app.file_editor.as_ref().unwrap().dirty);
+
+        let compared = task_output(app.update(Message::File(Edit::Compare)));
+        let _ = app.update(compared);
+        let _ = app.update(Message::File(Edit::CompareEdit(Action::Edit(
+            Change::Insert('!'),
+        ))));
+        let editor = app.file_editor.as_ref().unwrap();
+        assert_eq!(editor.comparison.as_ref().unwrap().text(), "external\n");
+        assert_eq!(editor.content.text(), "xold\n");
+
+        let copy = path.with_file_name("AGENTS.md.mine");
+        fs::write(&copy, "previous copy").unwrap();
+        let saved = task_output(app.update(Message::File(Edit::SaveCopy)));
+        let _ = app.update(saved);
+        let editor = app.file_editor.as_ref().unwrap();
+        let saved_path = editor.saved_copy.as_ref().unwrap();
+        assert_eq!(saved_path, &path.with_file_name("AGENTS.md.mine-2"));
+        assert_eq!(fs::read_to_string(saved_path).unwrap(), "xold\r\n");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "previous copy");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external\r\n");
+        assert!(editor.changed_on_disk);
         assert_eq!(app.update(Message::File(Edit::Revert)).units(), 0);
+        assert!(matches!(
+            app.file_editor.as_ref().unwrap().discard,
+            Some(EditorDestination::Reload)
+        ));
+        let _ = app.update(Message::File(Edit::KeepEditing));
+        assert_eq!(app.file_editor.as_ref().unwrap().content.text(), "xold\n");
+        let _ = app.update(Message::File(Edit::Revert));
         let loaded = task_output(app.update(Message::File(Edit::Discard)));
         let _ = app.update(loaded);
         let editor = app.file_editor.as_ref().unwrap();
         assert_eq!(editor.content.text(), "external\n");
         assert!(!editor.changed_on_disk);
+        assert!(editor.comparison.is_none());
 
         let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('x')))));
         let saved = task_output(app.update(Message::File(Edit::Save)));
         let _ = app.update(saved);
         assert!(!app.file_editor.as_ref().unwrap().dirty);
         assert_eq!(fs::read_to_string(&path).unwrap(), "xexternal\r\n");
+    }
+
+    #[test]
+    fn file_reload_drops_navigation_prompts_received_during_reload() {
+        use FileMessage as Edit;
+        use iced::widget::text_editor::{Action, Edit as Change};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        fs::write(&path, "initial").unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let loaded = task_output(app.update(Message::File(Edit::Open(path))));
+        let _ = app.update(loaded);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('x')))));
+        let _ = app.update(Message::File(Edit::Revert));
+        let reload = app.update(Message::File(Edit::Discard));
+        let _ = app.update(Message::Tab(ProjectTab::Git));
+        let _ = app.update(task_output(reload));
+        let editor = app.file_editor.as_ref().unwrap();
+        assert_eq!(editor.content.text(), "initial");
+        assert!(editor.discard.is_none());
+        assert!(!editor.dirty);
+    }
+
+    #[test]
+    fn tree_enter_and_selecting_the_same_project_keep_the_editor_open() {
+        use FileMessage as Edit;
+        use iced::widget::text_editor::{Action, Edit as Change};
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = marked_project(dir.path(), "alpha");
+        let second = marked_project(dir.path(), "beta");
+        let path = first.join("notes.md");
+        fs::write(&path, "initial").unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+        let loaded = task_output(app.update(Message::File(Edit::Open(path))));
+        let _ = app.update(loaded);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('x')))));
+
+        app.tree_state.cursor = Some("beta".into());
+        assert_eq!(app.update(Message::Tree(TreeAction::Enter)).units(), 0);
+        assert_eq!(app.update(Message::Select(first.clone())).units(), 0);
+        assert_eq!(app.selected().unwrap().path, first);
+        assert!(app.file_editor.as_ref().unwrap().discard.is_none());
+
+        let _ = app.update(Message::Tree(TreeAction::Click("beta".into())));
+        assert!(matches!(
+            app.file_editor.as_ref().unwrap().discard,
+            Some(EditorDestination::Navigate(_))
+        ));
+        let _ = app.update(Message::File(Edit::Discard));
+        assert_eq!(app.selected().unwrap().path, second);
+    }
+
+    #[test]
+    fn window_cannot_close_while_a_file_save_is_pending() {
+        use FileMessage as Edit;
+        use iced::widget::text_editor::{Action, Edit as Change};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        fs::write(&path, "initial").unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let loaded = task_output(app.update(Message::File(Edit::Open(path.clone()))));
+        let _ = app.update(loaded);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('x')))));
+        let save = app.update(Message::File(Edit::Save));
+
+        let id = window::Id::unique();
+        assert_eq!(app.update(Message::CloseRequested(id)).units(), 0);
+        assert_eq!(app.close_warning, Some(id));
+        assert_eq!(app.running_operations(), ["Saving text file"]);
+        assert!(app.blocks_close());
+        assert_eq!(app.update(Message::CloseAnyway(id)).units(), 0);
+        assert!(app.file_editor.as_ref().unwrap().discard.is_none());
+
+        let _ = app.update(task_output(save));
+        assert!(!app.blocks_close());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "xinitial");
+        assert_eq!(app.update(Message::CloseAnyway(id)).units(), 1);
+    }
+
+    #[test]
+    fn unsupported_line_endings_fall_back_to_the_external_editor() {
+        use FileMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (content, reason) in [
+            ("first\r\nsecond\n", "mixes CRLF and LF"),
+            ("first\r\r\nsecond\r\n", "extra carriage returns"),
+        ] {
+            let path = dir.path().join("unsupported.txt");
+            fs::write(&path, content).unwrap();
+            let (mut app, _) = App::new(test_args(dir.path()), None);
+            let loaded = task_output(app.update(Message::File(Edit::Open(path.clone()))));
+            let external = app.update(loaded);
+            assert_eq!(external.units(), 1);
+            let editor = app.file_editor.as_ref().unwrap();
+            assert!(editor.file.is_none());
+            assert!(editor.external_notice.as_deref().unwrap().contains(reason));
+            assert_eq!(fs::read_to_string(path).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn crlf_paste_can_save_at_the_encoded_size_limit() {
+        use FileMessage as Edit;
+        use forgebraid_core::textfile::MAX_SIZE;
+        use iced::widget::text_editor::{Action, Edit as Change};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crlf.txt");
+        let initial = "start\r\n";
+        fs::write(&path, initial).unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let loaded = task_output(app.update(Message::File(Edit::Open(path.clone()))));
+        let _ = app.update(loaded);
+        let pasted = "x".repeat(MAX_SIZE as usize - initial.len() - 2) + "\r\n";
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Paste(
+            Arc::new(pasted),
+        )))));
+
+        let saved = task_output(app.update(Message::File(Edit::Save)));
+        let _ = app.update(saved);
+        assert!(app.file_editor.as_ref().unwrap().error.is_none());
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_SIZE);
+        assert!(fs::read_to_string(path).unwrap().ends_with("\r\nstart\r\n"));
+    }
+
+    #[test]
+    fn disappeared_project_file_cannot_be_recreated_by_reloading() {
+        use FileMessage as Edit;
+        use iced::widget::text_editor::{Action, Edit as Change};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone.txt");
+        fs::write(&path, "initial").unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let loaded = task_output(app.update(Message::File(Edit::Open(path.clone()))));
+        let _ = app.update(loaded);
+        let _ = app.update(Message::File(Edit::Edit(Action::Edit(Change::Insert('x')))));
+        fs::remove_file(&path).unwrap();
+        let saved = task_output(app.update(Message::File(Edit::Save)));
+        let _ = app.update(saved);
+        assert!(app.file_editor.as_ref().unwrap().changed_on_disk);
+
+        let _ = app.update(Message::File(Edit::Revert));
+        let reload = task_output(app.update(Message::File(Edit::Discard)));
+        let _ = app.update(reload);
+        let editor = app.file_editor.as_ref().unwrap();
+        assert_eq!(editor.content.text(), "xinitial");
+        assert!(
+            editor
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("missing from disk")
+        );
+        assert!(!editor.can_save());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn worktree_deletions_cannot_open_in_the_built_in_editor() {
+        use forgebraid_core::git::{ChangeKind, ChangedFile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = marked_project(dir.path(), "tool");
+        let relative = PathBuf::from("deleted.txt");
+        let path = project.join(&relative);
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+
+        for (staged, unstaged) in [('.', 'D'), ('D', '.')] {
+            app.activity.entry(project.clone()).or_default().files =
+                Some(Ok(Arc::new([ChangedFile {
+                    path: relative.display().to_string(),
+                    original_path: None,
+                    raw_path: relative.clone(),
+                    raw_original_path: None,
+                    staged,
+                    unstaged,
+                    kind: ChangeKind::Ordinary,
+                }])));
+            let edit = app.update(Message::Project(
+                project.clone(),
+                ProjectMessage::EditFile(path.clone()),
+            ));
+            assert_eq!(edit.units(), 0);
+            assert!(app.file_editor.is_none());
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn queued_layout_write_persists_the_latest_preferences_after_the_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui.json");
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        app.layout = layout::Layout::with_path(Some(path.clone()));
+        let _ = app.update(Message::Splitter(Splitter::Press(300.0)));
+        let _ = app.update(Message::Splitter(Splitter::Move(350.0)));
+        let first_width = app.sidebar_width();
+        let first = app.update(Message::Splitter(Splitter::Release));
+        assert_eq!(first.units(), 1);
+        assert_eq!(app.update(Message::Splitter(Splitter::Reset)).units(), 0);
+        let final_width = app.sidebar_width();
+        assert_ne!(first_width, final_width);
+
+        let completed = task_output(first);
+        assert_eq!(
+            layout::Layout::load(Some(path.clone())).unwrap().width(),
+            first_width
+        );
+        let second = app.update(completed);
+        assert_eq!(second.units(), 1);
+        let _ = app.update(task_output(second));
+        assert!(!app.blocks_close());
+        assert_eq!(
+            layout::Layout::load(Some(path)).unwrap().width(),
+            final_width
+        );
+    }
+
+    #[test]
+    fn work_header_resolves_the_agent_before_showing_a_start_confirmation() {
+        use forgebraid_core::remote::Ownership;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = marked_project(dir.path(), "tool");
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let mut snapshot = load_catalogue(app.args.clone()).unwrap();
+        snapshot.catalogue.projects[0].ownership = Some(Ownership::Work);
+        let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
+        assert_eq!(ProjectKind::of(app.selected().unwrap()), ProjectKind::Work);
+        let start = || {
+            Message::Project(
+                project.clone(),
+                ProjectMessage::HubOpen(OpenRequest::Start(None)),
+            )
+        };
+
+        assert_eq!(app.update(start()).units(), 1);
+        let activity = app.activity(&project);
+        assert!(activity.hub.loading);
+        assert!(activity.pending_open.is_none());
+        let id = activity.hub.start_confirmation.unwrap();
+        assert_eq!(app.update(start()).units(), 0);
+        assert_eq!(
+            app.update(Message::Project(
+                project.clone(),
+                ProjectMessage::ConfirmOpen(id)
+            ))
+            .units(),
+            0
+        );
+
+        let (mut report, _) = agent_hub::tests::live_report(dir.path(), &project, false);
+        report.sessions.sessions[0].agent = Agent::Codex;
+        let _ = app.update(Message::HubLoaded(project.clone(), 0, Ok(Arc::new(report))));
+        let activity = app.activity(&project);
+        let (shown_id, request, _) = activity.pending_open.as_ref().unwrap();
+        assert_eq!(*shown_id, id);
+        assert!(matches!(request, OpenRequest::Start(Some(Agent::Codex))));
+        assert_eq!(
+            request.description(&project),
+            format!("Allow Codex to run in {}?", project.display())
+        );
+        assert!(!activity.opening);
     }
 
     #[test]
@@ -2149,6 +2507,163 @@ mod tests {
             true,
         )));
         assert_eq!(app.settings.as_ref().unwrap().config, Config::default());
+    }
+
+    #[test]
+    fn personal_checklist_toggles_exact_patterns_and_keeps_manual_patterns() {
+        use SettingsMessage as Edit;
+        use forgebraid_core::remote::{Ownership, RemoteLocation};
+
+        let dir = tempfile::tempdir().unwrap();
+        let args = test_args(dir.path());
+        let manual = "manual.example/archive";
+        Config {
+            personal_remotes: vec![manual.into(), "Git.Example/Team/Sub/".into()],
+            ..Config::default()
+        }
+        .save(args.default_config.as_deref().unwrap())
+        .unwrap();
+        let (mut app, _) = App::new(args, None);
+        edit_settings(&mut app, Edit::Open);
+
+        let host = "git.example";
+        let team = "git.example/Team";
+        let sub = "git.example/Team/Sub";
+        for pattern in [host, team, sub] {
+            let _ = app.update(Message::Settings(Edit::Personal(pattern.into(), true)));
+        }
+        let draft = app.settings.as_ref().unwrap();
+        assert_eq!(
+            draft.config.personal_remotes,
+            [manual, "Git.Example/Team/Sub/", host, team]
+        );
+        assert!(draft.inherits_pattern(sub));
+        assert!(!draft.has_pattern("git.example/team/sub"));
+
+        let _ = app.update(Message::Settings(Edit::Personal(
+            "GIT.EXAMPLE/".into(),
+            false,
+        )));
+        let draft = app.settings.as_ref().unwrap();
+        assert!(draft.has_pattern(team));
+        assert!(draft.inherits_pattern(sub));
+        let _ = app.update(Message::Settings(Edit::Personal(
+            "GIT.EXAMPLE/Team/".into(),
+            false,
+        )));
+        let draft = app.settings.as_ref().unwrap();
+        assert!(!draft.inherits_pattern(sub));
+        assert!(draft.has_pattern(sub));
+        for (url, expected) in [
+            ("https://git.example/Team/Sub/repo.git", Ownership::Personal),
+            ("https://git.example/Team/repo.git", Ownership::Work),
+        ] {
+            assert_eq!(
+                draft.config.ownership(&RemoteLocation::parse(url)),
+                expected
+            );
+        }
+        let _ = app.update(Message::Settings(Edit::Personal(sub.into(), false)));
+        assert_eq!(
+            app.settings.as_ref().unwrap().config.personal_remotes,
+            [manual]
+        );
+    }
+
+    #[test]
+    fn manual_personal_patterns_accept_nested_namespaces_and_ipv6_hosts() {
+        use SettingsMessage as Edit;
+        use forgebraid_core::remote::{Ownership, RemoteLocation};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        edit_settings(&mut app, Edit::Open);
+        for pattern in ["git.example/Team/Sub/", "[2001:db8::1]/Team/Sub"] {
+            let _ = app.update(Message::Settings(Edit::ShowPattern));
+            let _ = app.update(Message::Settings(Edit::PatternInput(pattern.into())));
+            let validated = task_output(app.update(Message::Settings(Edit::SubmitPattern)));
+            let _ = app.update(validated);
+            let draft = app.settings.as_ref().unwrap();
+            assert!(draft.pattern_error.is_none());
+            assert!(draft.problems_for("personal_remotes").next().is_none());
+        }
+        let draft = app.settings.as_ref().unwrap();
+        assert_eq!(
+            draft.config.personal_remotes,
+            ["git.example/Team/Sub/", "2001:db8::1/Team/Sub"]
+        );
+        assert_eq!(
+            draft.config.ownership(&RemoteLocation::parse(
+                "ssh://[2001:db8::1]/Team/Sub/repo.git"
+            )),
+            Ownership::Personal,
+        );
+        for pattern in [
+            "ssh://git.example/Team/Sub",
+            "git@git.example/Team",
+            "git.example:Team/Sub",
+            "git.example:/Team/Sub",
+        ] {
+            let _ = app.update(Message::Settings(Edit::ShowPattern));
+            let _ = app.update(Message::Settings(Edit::PatternInput(pattern.into())));
+            let _ = app.update(Message::Settings(Edit::SubmitPattern));
+            let draft = app.settings.as_ref().unwrap();
+            assert!(draft.pattern_error.is_some(), "{pattern}");
+            assert_eq!(draft.config.personal_remotes.len(), 2);
+        }
+    }
+
+    #[test]
+    fn missing_folder_selection_focuses_manual_reference_input_and_reload_keeps_it() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args = test_args(dir.path());
+        let config_path = args.default_config.clone().unwrap();
+        Config {
+            reference_roots: Some(vec![dir.path().to_owned()]),
+            ..Config::default()
+        }
+        .save(&config_path)
+        .unwrap();
+        let (mut app, _) = App::new(args, None);
+        edit_settings(&mut app, Edit::Open);
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::TmuxSocket,
+            "coding".into(),
+        )));
+        fs::write(config_path, "").unwrap();
+        edit_settings(&mut app, Edit::Save);
+        assert!(app.settings.as_ref().unwrap().changed_on_disk);
+        let field = FolderField::Reference;
+        let _ = app.update(Message::Settings(Edit::ChooseFolder(field)));
+        let revision = app.settings.as_ref().unwrap().folder_picker.unwrap();
+        let result = app.update(Message::Settings(Edit::FolderChosen(revision, field, None)));
+        assert_eq!(result.units(), 2);
+        let draft = app.settings.as_ref().unwrap();
+        assert_eq!(draft.folder_notice, Some(field));
+        assert_eq!(draft.reference_input.as_deref(), Some(""));
+        assert!(draft.folder_picker.is_none());
+        let path = dir.path().join("references");
+        fs::create_dir(&path).unwrap();
+        let written_path = path.display().to_string();
+        let _ = app.update(Message::Settings(Edit::ReferenceInput(
+            written_path.clone(),
+        )));
+        edit_settings(&mut app, Edit::ReloadKeepEdits);
+        let draft = app.settings.as_ref().unwrap();
+        assert!(draft.config.reference_roots.is_none());
+        assert_eq!(
+            draft.reference_input.as_deref(),
+            Some(written_path.as_str())
+        );
+        let _ = app.update(Message::Settings(Edit::SubmitReference));
+        let draft = app.settings.as_ref().unwrap();
+        assert_eq!(
+            draft.config.reference_roots.as_deref(),
+            Some([path].as_slice())
+        );
+        assert!(draft.reference_input.is_none());
     }
 
     #[test]

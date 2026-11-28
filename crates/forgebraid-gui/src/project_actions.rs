@@ -377,6 +377,17 @@ pub struct ProjectActivity {
     pub hub: HubActivity,
 }
 
+impl ProjectActivity {
+    pub fn can_open(&self) -> bool {
+        !self.opening && self.pending_open.is_none() && self.hub.start_confirmation.is_none()
+    }
+}
+
+pub fn deleted_in_worktree(file: &ChangedFile) -> bool {
+    file.kind != ChangeKind::Unmerged
+        && (file.unstaged == 'D' || file.staged == 'D' && matches!(file.unstaged, '.' | ' '))
+}
+
 pub fn git_action(
     path: &Path,
     checkout: CheckoutKind,
