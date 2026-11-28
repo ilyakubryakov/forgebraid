@@ -44,11 +44,6 @@ pub fn umask() -> u32 {
         .unwrap_or(0o022)
 }
 
-/// Copies what extended attributes it can and ignores failures.
-pub fn copy_xattrs(from: &Path, to: &Path) {
-    let _ = try_copy_xattrs(from, to);
-}
-
 /// Copies every extended attribute, ACLs included. Every attribute is tried; the
 /// first failure is returned at the end.
 pub fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {

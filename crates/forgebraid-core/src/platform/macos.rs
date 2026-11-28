@@ -46,11 +46,6 @@ fn c_path(path: &Path) -> std::io::Result<CString> {
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
 }
 
-/// Copies what extended attributes it can and ignores failures.
-pub fn copy_xattrs(from: &Path, to: &Path) {
-    let _ = try_copy_xattrs(from, to);
-}
-
 /// Copies every extended attribute. Every attribute is tried; the first failure is
 /// returned at the end.
 pub fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {

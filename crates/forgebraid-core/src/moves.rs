@@ -1996,7 +1996,7 @@ fn write_atomic(
         if let Some(metadata) = &original {
             std::fs::set_permissions(&temporary, metadata.permissions())?;
             platform::match_group_at(&temporary, metadata)?;
-            platform::copy_xattrs(keep_metadata_of.unwrap_or(path), &temporary);
+            platform::sync_xattrs(keep_metadata_of.unwrap_or(path), &temporary)?;
         }
         Ok(())
     })();

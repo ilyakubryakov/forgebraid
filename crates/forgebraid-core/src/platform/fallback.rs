@@ -19,8 +19,6 @@ pub fn umask() -> u32 {
     0o022
 }
 
-pub fn copy_xattrs(_from: &Path, _to: &Path) {}
-
 pub fn try_copy_xattrs(_from: &Path, _to: &Path) -> std::io::Result<()> {
     Ok(())
 }
