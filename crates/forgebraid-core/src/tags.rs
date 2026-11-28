@@ -352,14 +352,18 @@ pub fn update<T>(
             message: error.to_string(),
         })?
     );
-    atomic::write_atomically(&target, text.as_bytes(), current.as_deref(), Some(path)).map_err(
-        |error| match error {
-            WriteError::Changed => TagError::Changed {
-                path: path.to_owned(),
-            },
-            WriteError::Io(source) => write(source),
+    atomic::write_atomically(
+        &target,
+        text.as_bytes(),
+        current.as_deref(),
+        current.is_some().then_some(path),
+    )
+    .map_err(|error| match error {
+        WriteError::Changed => TagError::Changed {
+            path: path.to_owned(),
         },
-    )?;
+        WriteError::Io(source) => write(source),
+    })?;
     Ok((tags, value))
 }
 
