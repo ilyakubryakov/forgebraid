@@ -35,6 +35,8 @@ pub enum EditorError {
     NotConfigured,
     #[error("the editor command is empty")]
     Empty,
+    #[error("the first word of the editor command must be the program, not {{path}}")]
+    PlaceholderProgram,
     #[error("editor argument {0:?} embeds a placeholder: use {{path}} as a whole argument")]
     EmbeddedPlaceholder(String),
     #[error("$VISUAL or $EDITOR cannot be split into words: {0}")]
@@ -141,6 +143,9 @@ fn editor_argv(editor: &[String], path: &Path) -> Result<Vec<OsString>, EditorEr
     {
         return Err(EditorError::Empty);
     }
+    if PLACEHOLDERS.contains(&editor[0].as_str()) {
+        return Err(EditorError::PlaceholderProgram);
+    }
     let mut placed = false;
     let mut argv: Vec<OsString> = Vec::with_capacity(editor.len() + 1);
     argv.push(expand_program(&editor[0]));
@@ -223,6 +228,15 @@ mod tests {
         assert!(matches!(
             plan_with_env(&config(Some(&[""]), None), dir.path(), no_env),
             Err(EditorError::Empty)
+        ));
+        assert!(matches!(
+            plan_with_env(&config(Some(&["{path}"]), None), dir.path(), no_env),
+            Err(EditorError::PlaceholderProgram)
+        ));
+        let from_env = |_: &str| Some("{path} x".to_owned());
+        assert!(matches!(
+            plan_with_env(&Config::default(), dir.path(), from_env),
+            Err(EditorError::PlaceholderProgram)
         ));
     }
 

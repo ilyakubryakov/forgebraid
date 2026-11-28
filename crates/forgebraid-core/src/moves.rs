@@ -2062,8 +2062,8 @@ fn copy_xattrs(from: &Path, to: &Path) {
     let _ = try_copy_xattrs(from, to);
 }
 
-/// Copies every extended attribute, ACLs included, failing on the first one that
-/// cannot be read or written.
+/// Copies every extended attribute, ACLs included. Every attribute is tried; the
+/// first failure is returned at the end.
 pub(crate) fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -2091,14 +2091,19 @@ pub(crate) fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
         if size < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        let mut first_error = None;
         for name in names[..size as usize].split(|&byte| byte == 0) {
             if name.is_empty() {
                 continue;
             }
-            let name_c = CString::new(name).map_err(|_| invalid())?;
+            let Ok(name_c) = CString::new(name) else {
+                first_error.get_or_insert_with(invalid);
+                continue;
+            };
             let length = libc::lgetxattr(from_c.as_ptr(), name_c.as_ptr(), std::ptr::null_mut(), 0);
             if length < 0 {
-                return Err(std::io::Error::last_os_error());
+                first_error.get_or_insert_with(std::io::Error::last_os_error);
+                continue;
             }
             let mut value = vec![0u8; length as usize];
             let length = libc::lgetxattr(
@@ -2108,7 +2113,8 @@ pub(crate) fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
                 value.len(),
             );
             if length < 0 {
-                return Err(std::io::Error::last_os_error());
+                first_error.get_or_insert_with(std::io::Error::last_os_error);
+                continue;
             }
             if libc::lsetxattr(
                 to_c.as_ptr(),
@@ -2118,8 +2124,11 @@ pub(crate) fn try_copy_xattrs(from: &Path, to: &Path) -> std::io::Result<()> {
                 0,
             ) != 0
             {
-                return Err(std::io::Error::last_os_error());
+                first_error.get_or_insert_with(std::io::Error::last_os_error);
             }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
     }
     Ok(())

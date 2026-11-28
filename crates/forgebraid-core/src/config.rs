@@ -1,3 +1,4 @@
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -73,21 +74,21 @@ pub enum ConfigError {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        {
-            use std::os::unix::fs::FileTypeExt;
-            if std::fs::metadata(path).is_ok_and(|metadata| {
-                metadata.file_type().is_fifo() || metadata.file_type().is_socket()
-            }) {
-                return Err(ConfigError::Read {
-                    path: path.to_owned(),
-                    source: std::io::Error::other("a pipe or socket is not a config file"),
-                });
-            }
-        }
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        let read = |source| ConfigError::Read {
             path: path.to_owned(),
             source,
-        })?;
+        };
+        let bytes = match std::fs::metadata(path) {
+            Ok(metadata) if !metadata.is_file() && !metadata.file_type().is_char_device() => {
+                return Err(read(std::io::Error::other("not a regular file")));
+            }
+            Ok(metadata) if metadata.is_file() => {
+                crate::atomic::read_regular(path).map_err(read)?
+            }
+            _ => std::fs::read(path).map_err(read)?,
+        };
+        let text = String::from_utf8(bytes)
+            .map_err(|error| read(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
         toml::from_str(&text).map_err(|source| ConfigError::Parse {
             path: path.to_owned(),
             source,
@@ -143,12 +144,12 @@ impl Config {
             path: parent.clone(),
             source,
         })?;
-        let _lock = DirLock::take(&parent).map_err(|source| ConfigError::Write {
+        let _lock = crate::atomic::DirLock::take(&parent).map_err(|source| ConfigError::Write {
             path: parent.clone(),
             source,
         })?;
         if target.symlink_metadata().is_ok() {
-            check_replaceable(&target).map_err(edit)?;
+            crate::atomic::check_replaceable(&target).map_err(edit)?;
         }
         let current = read_existing(&target)?;
         let on_disk: Config =
@@ -211,18 +212,19 @@ impl Config {
                 "the written config would read back differently".into(),
             ));
         }
-        if resolve_target(path)? != target {
-            return Err(ConfigError::Changed(target));
-        }
-        write_atomically(&target, text.as_bytes(), current.as_deref()).map_err(
-            |error| match error {
-                WriteError::Changed => ConfigError::Changed(target.clone()),
-                WriteError::Io(source) => ConfigError::Write {
-                    path: target.clone(),
-                    source,
-                },
-            },
+        crate::atomic::write_atomically(
+            &target,
+            text.as_bytes(),
+            current.as_deref().map(str::as_bytes),
+            Some(path),
         )
+        .map_err(|error| match error {
+            crate::atomic::WriteError::Changed => ConfigError::Changed(target.clone()),
+            crate::atomic::WriteError::Io(source) => ConfigError::Write {
+                path: target.clone(),
+                source,
+            },
+        })
     }
 
     /// Values that would make an action fail later, reported per key so a settings
@@ -433,52 +435,16 @@ fn resolve_target(path: &Path) -> Result<PathBuf, ConfigError> {
 }
 
 fn read_existing(target: &Path) -> Result<Option<String>, ConfigError> {
-    match std::fs::read_to_string(target) {
+    match crate::atomic::read_regular(target).and_then(|bytes| {
+        String::from_utf8(bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(ConfigError::Read {
             path: target.to_owned(),
             source,
         }),
-    }
-}
-
-/// Replacing the file by rename gives it a new owner and drops its ACL, so a file the
-/// user could not write in place, or one owned by someone else, is left alone.
-fn check_replaceable(target: &Path) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(target).map_err(|error| error.to_string())?;
-    if !metadata.is_file() {
-        return Err("the config is not a regular file".into());
-    }
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    if metadata.uid() != unsafe { libc::geteuid() } {
-        return Err("the config file belongs to another user".into());
-    }
-    let path = std::ffi::CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| "the config path holds a NUL byte".to_owned())?;
-    // SAFETY: the path is a valid NUL-terminated string.
-    if unsafe { libc::access(path.as_ptr(), libc::W_OK) } != 0 {
-        return Err("the config file is read-only".into());
-    }
-    Ok(())
-}
-
-struct DirLock {
-    _file: std::fs::File,
-}
-
-impl DirLock {
-    fn take(dir: &Path) -> std::io::Result<Self> {
-        use std::os::fd::AsRawFd;
-        let file = std::fs::File::open(dir)?;
-        // SAFETY: the descriptor is open for the lifetime of the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            Ok(Self { _file: file })
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
     }
 }
 
@@ -533,8 +499,20 @@ fn merge_array(old: &toml_edit::Array, new: &toml_edit::Array) -> toml_edit::Arr
         indent: &'a str,
         after: &'a str,
     }
-    let trailing = parts(old.trailing().as_str().unwrap_or_default());
     let values: Vec<&toml_edit::Value> = old.iter().collect();
+    // Without a trailing comma, the text between the last entry and `]` is that
+    // entry's suffix rather than the array's trailing text.
+    let mut trailing_text = old.trailing().as_str().unwrap_or_default().to_owned();
+    if !old.trailing_comma()
+        && let Some(suffix) = values
+            .last()
+            .and_then(|last| last.decor().suffix())
+            .and_then(|suffix| suffix.as_str())
+            .filter(|suffix| suffix.contains('\n'))
+    {
+        trailing_text.insert_str(0, suffix);
+    }
+    let trailing = parts(&trailing_text);
     let multiline = values.iter().any(|value| prefix(value).contains('\n'))
         || !trailing.after_previous.is_empty();
     let header = match values.first() {
@@ -590,10 +568,20 @@ fn merge_array(old: &toml_edit::Array, new: &toml_edit::Array) -> toml_edit::Arr
             (false, 0) => String::new(),
             (false, _) => " ".to_owned(),
         };
-        value
-            .decor_mut()
-            .set_prefix(format!("{previous_after}{lead}{own_indent}"));
-        if value.decor().suffix().is_none() {
+        let break_before_lead = if !lead.is_empty() && !previous_after.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        value.decor_mut().set_prefix(format!(
+            "{previous_after}{break_before_lead}{lead}{own_indent}"
+        ));
+        let suffix_has_text = value
+            .decor()
+            .suffix()
+            .and_then(|suffix| suffix.as_str())
+            .is_some_and(|suffix| suffix.contains('\n') || suffix.contains('#'));
+        if value.decor().suffix().is_none() || suffix_has_text {
             value.decor_mut().set_suffix("");
         }
         merged.push_formatted(value);
@@ -601,8 +589,8 @@ fn merge_array(old: &toml_edit::Array, new: &toml_edit::Array) -> toml_edit::Arr
     }
     let mut kept = String::new();
     for entry in entries.into_iter().flatten() {
-        if let Some(end) = entry.lead.rfind("\n\n") {
-            kept.push_str(&entry.lead[..end + 1]);
+        if let Some(end) = blank_line_end(entry.lead) {
+            kept.push_str(&entry.lead[..end]);
         }
     }
     let trailing = if merged.is_empty() {
@@ -614,6 +602,21 @@ fn merge_array(old: &toml_edit::Array, new: &toml_edit::Array) -> toml_edit::Arr
     merged.set_trailing_comma(old.trailing_comma() && !merged.is_empty());
     *merged.decor_mut() = old.decor().clone();
     merged
+}
+
+/// The end of the last line holding nothing but whitespace (`\r` included).
+fn blank_line_end(text: &str) -> Option<usize> {
+    let mut end = None;
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        if character == '\n' {
+            if text[start..index].trim().is_empty() {
+                end = Some(index + 1);
+            }
+            start = index + 1;
+        }
+    }
+    end
 }
 
 /// Comment lines above a key belong to it in toml_edit, so removing the key would
@@ -636,8 +639,8 @@ fn remove_keeping_context(document: &mut toml_edit::DocumentMut, key: &str) {
     if document.remove(key).is_none() {
         return;
     }
-    let kept = match prefix.rfind("\n\n") {
-        Some(end) => &prefix[..end + 2],
+    let kept = match blank_line_end(&prefix) {
+        Some(end) => &prefix[..end],
         None => "",
     };
     if kept.is_empty() {
@@ -658,80 +661,6 @@ fn remove_keeping_context(document: &mut toml_edit::DocumentMut, key: &str) {
             document.set_trailing(format!("{kept}{trailing}"));
         }
     }
-}
-
-fn umask() -> u32 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("Umask:"))
-                .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
-        })
-        .unwrap_or(0o022)
-}
-
-enum WriteError {
-    Changed,
-    Io(std::io::Error),
-}
-
-impl From<std::io::Error> for WriteError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-/// `expected` is what was read under the lock; it is compared again right before the
-/// rename, so an editor that saved meanwhile is not overwritten (a write landing
-/// between that check and the rename is still lost; the lock only covers ForgeBraid).
-fn write_atomically(target: &Path, bytes: &[u8], expected: Option<&str>) -> Result<(), WriteError> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    let parent = match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let mode = std::fs::metadata(target)
-        .map(|metadata| metadata.permissions().mode() & 0o7777)
-        .unwrap_or(0o666 & !umask());
-    let mut file = tempfile::Builder::new()
-        .prefix(".config.toml.")
-        .tempfile_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(mode))?;
-    if expected.is_some() {
-        use std::os::unix::fs::MetadataExt;
-        let original = std::fs::metadata(target)?;
-        if file.as_file().metadata()?.gid() != original.gid() {
-            std::os::unix::fs::fchown(file.as_file(), None, Some(original.gid()))?;
-        }
-        crate::moves::try_copy_xattrs(target, file.path())?;
-    }
-    file.as_file().sync_all()?;
-    match expected {
-        Some(expected) => {
-            let regular =
-                std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file());
-            if !regular || std::fs::read_to_string(target).ok().as_deref() != Some(expected) {
-                return Err(WriteError::Changed);
-            }
-            file.persist(target).map_err(|error| error.error)?;
-        }
-        None => match file.persist_noclobber(target) {
-            Ok(_) => {}
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(WriteError::Changed);
-            }
-            Err(error) => return Err(error.error.into()),
-        },
-    }
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
 }
 
 fn matches_personal(pattern: &str, host: &str, path: &str) -> bool {
@@ -981,6 +910,54 @@ mod tests {
     }
 
     #[test]
+    fn array_edge_cases_from_review() {
+        let no_comma = "personal_remotes = [\n  \"a.example\",\n  \"b.example\"\n  # footer\n]\n";
+        let removed = save_text(no_comma, |config| {
+            config.personal_remotes.pop();
+        });
+        assert!(removed.contains("# footer\n]"), "{removed}");
+        let appended = save_text(no_comma, |config| {
+            config.personal_remotes.push("c.example".into())
+        });
+        let footer = appended.find("# footer").unwrap();
+        assert!(appended.find("c.example").unwrap() < footer, "{appended}");
+        let tab_blank =
+            "personal_remotes = [\n  \"a.example\",\n  # general\n\t\n  \"b.example\",\n]\n";
+        let kept = save_text(tab_blank, |config| {
+            config.personal_remotes.remove(1);
+        });
+        assert!(kept.contains("# general"), "{kept}");
+        let mixed =
+            "personal_remotes = [\"a.example\", \"b.example\",\n\t# about c\n\t\"c.example\",\n]\n";
+        let reordered = save_text(mixed, |config| config.personal_remotes.swap(1, 2));
+        assert!(
+            !reordered.contains("\"a.example\",\t# about c"),
+            "{reordered}"
+        );
+        assert!(
+            reordered.contains("\n\t# about c\n\t\"c.example\""),
+            "{reordered}"
+        );
+    }
+
+    #[test]
+    fn a_link_pointed_elsewhere_before_the_rename_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.toml");
+        let b = dir.path().join("b.toml");
+        std::fs::write(&a, "old").unwrap();
+        std::fs::write(&b, "other").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        assert!(matches!(
+            crate::atomic::write_atomically(&a, b"new", Some(b"old"), Some(&link)),
+            Err(crate::atomic::WriteError::Changed)
+        ));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "other");
+    }
+
+    #[test]
     fn an_explicit_empty_list_survives_an_unrelated_save() {
         let text = save_text("personal_remotes = [] # fill in later\n", |config| {
             config.tmux_socket = Some("a".into())
@@ -1003,15 +980,15 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "edited meanwhile").unwrap();
         assert!(matches!(
-            write_atomically(&path, b"new", Some("as read")),
-            Err(WriteError::Changed)
+            crate::atomic::write_atomically(&path, b"new", Some(b"as read"), None),
+            Err(crate::atomic::WriteError::Changed)
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited meanwhile");
         let fresh = dir.path().join("fresh.toml");
         std::fs::write(&fresh, "created meanwhile").unwrap();
         assert!(matches!(
-            write_atomically(&fresh, b"new", None),
-            Err(WriteError::Changed)
+            crate::atomic::write_atomically(&fresh, b"new", None, None),
+            Err(crate::atomic::WriteError::Changed)
         ));
         assert_eq!(
             std::fs::read_to_string(&fresh).unwrap(),

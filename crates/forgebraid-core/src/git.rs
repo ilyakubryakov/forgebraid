@@ -539,3 +539,64 @@ mod tests {
         assert_eq!(redact_url("git@github.com:a/b"), "git@github.com:a/b");
     }
 }
+
+/// Reverses git's C-style quoting of a path in diff headers (`core.quotePath`):
+/// `"a\\303\\251.txt"` becomes `a\u{e9}.txt`. Unquoted text is returned as is.
+pub fn unquote_path(text: &str) -> String {
+    let Some(inner) = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return text.to_owned();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut chars = inner.bytes().peekable();
+    while let Some(byte) = chars.next() {
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        match chars.next() {
+            Some(b'n') => bytes.push(b'\n'),
+            Some(b't') => bytes.push(b'\t'),
+            Some(b'r') => bytes.push(b'\r'),
+            Some(b'a') => bytes.push(7),
+            Some(b'b') => bytes.push(8),
+            Some(b'f') => bytes.push(12),
+            Some(b'v') => bytes.push(11),
+            Some(digit @ b'0'..=b'7') => {
+                let mut value = u32::from(digit - b'0');
+                for _ in 0..2 {
+                    match chars.peek() {
+                        Some(next @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(next - b'0');
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                bytes.push(value as u8);
+            }
+            Some(other) => bytes.push(other),
+            None => bytes.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
+mod unquote_tests {
+    #[test]
+    fn unquotes_git_paths() {
+        use super::unquote_path;
+        assert_eq!(unquote_path("plain.txt"), "plain.txt");
+        assert_eq!(
+            unquote_path(r#""b/\321\204\320\260\320\271\320\273.txt""#),
+            "b/\u{444}\u{430}\u{439}\u{43b}.txt"
+        );
+        assert_eq!(
+            unquote_path(r#""with\t tab \"q\" \\.bin""#),
+            "with\t tab \"q\" \\.bin"
+        );
+    }
+}
