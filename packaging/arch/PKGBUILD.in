@@ -38,4 +38,9 @@ package() {
   install -Dm644 packaging/linux/forgebraid.desktop "$pkgdir/usr/share/applications/forgebraid.desktop"
   install -Dm644 packaging/icons/forgebraid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/forgebraid.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 THIRD_PARTY.md "$pkgdir/usr/share/doc/$pkgname/THIRD_PARTY.md"
+  install -Dm644 crates/forgebraid-gui/assets/icons/LICENSE "$pkgdir/usr/share/doc/$pkgname/notices/lucide-LICENSE"
+  install -Dm644 crates/forgebraid-gui/assets/icons/LICENSE.feather "$pkgdir/usr/share/doc/$pkgname/notices/feather-LICENSE"
+  install -Dm644 crates/forgebraid-gui/assets/themes/LICENSE.omarchy "$pkgdir/usr/share/doc/$pkgname/notices/omarchy-LICENSE"
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/notices" packaging/notices/*
 }

@@ -2,7 +2,7 @@
 #
 # Runners (repository-scoped to this repository):
 #   forgebraid-linux   container jobs on the cluster runner (Docker-in-Docker)
-#   macos-arm64        host jobs on a Mac (Rust from nix, Apple clang as linker)
+#   macos-arm64        host jobs on a Mac (Rust from rustup, Xcode's clang)
 #   windows-x64        host jobs on a Windows machine (rustup stable-msvc)
 name: ci
 
@@ -35,23 +35,21 @@ jobs:
 
   macos:
     runs-on: macos-arm64
-    env:
-      CC: /usr/bin/cc
-      CXX: /usr/bin/c++
-      CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER: /usr/bin/cc
     steps:
       - name: Checkout
         run: |
           rm -rf src && git init -q src && cd src
           git fetch -q --depth 1 "https://token:${{ github.token }}@${GITHUB_SERVER_URL#https://}/${{ github.repository }}.git" "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - name: Check
+      - name: Format
         working-directory: src
-        run: |
-          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
-          nix --extra-experimental-features "nix-command flakes" shell \
-            nixpkgs#cargo nixpkgs#rustc nixpkgs#clippy nixpkgs#rustfmt nixpkgs#git \
-            -c sh -c 'cargo fmt --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace'
+        run: cargo fmt --check
+      - name: Clippy
+        working-directory: src
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        working-directory: src
+        run: cargo test --locked --workspace
 
   windows:
     runs-on: windows-x64

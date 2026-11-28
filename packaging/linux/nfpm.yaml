@@ -1,6 +1,6 @@
 # Filled from the environment by `cargo xtask release`: VERSION, ARCH (amd64/arm64 for
 # deb; nfpm maps it for rpm), BIN_DIR (the folder with the release binaries),
-# LICENSES (the generated licence report of the Rust dependencies).
+# NOTICES (the assembled licence and notice files). Paths need `expand: true`.
 name: forgebraid
 arch: ${ARCH}
 platform: linux
@@ -24,22 +24,30 @@ overrides:
   deb:
     depends:
       - git
+      - libc6 (>= 2.28)
       - libwayland-client0
       - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libx11-xcb1
       - libvulkan1 | libgl1
   rpm:
     depends:
       - git
+      - glibc >= 2.28
       - libwayland-client
       - libxkbcommon
+      - libxkbcommon-x11
+      - libX11-xcb
       - vulkan-loader
 contents:
   - src: ${BIN_DIR}/forgebraid
     dst: /usr/bin/forgebraid
+    expand: true
     file_info:
       mode: 0755
   - src: ${BIN_DIR}/fbraid
     dst: /usr/bin/fbraid
+    expand: true
     file_info:
       mode: 0755
   - src: ./packaging/linux/forgebraid.desktop
@@ -48,7 +56,7 @@ contents:
     dst: /usr/share/icons/hicolor/scalable/apps/forgebraid.svg
   - src: ./LICENSE
     dst: /usr/share/licenses/forgebraid/LICENSE
-  - src: ./THIRD_PARTY.md
-    dst: /usr/share/doc/forgebraid/THIRD_PARTY.md
-  - src: ${LICENSES}
-    dst: /usr/share/doc/forgebraid/THIRD_PARTY_LICENSES.html
+  - src: ${NOTICES}
+    dst: /usr/share/doc/forgebraid/notices
+    type: tree
+    expand: true

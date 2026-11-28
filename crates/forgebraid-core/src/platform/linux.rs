@@ -275,11 +275,18 @@ mod tests {
             return;
         }
         sync_xattrs(&from, &to).unwrap();
-        let names: Vec<String> = xattr_names(&to)
-            .unwrap()
-            .into_iter()
-            .map(|name| name.into_string().unwrap())
-            .collect();
-        assert_eq!(names, ["user.kept"]);
+        // Labels the system puts on every file (security.selinux) are on both sides.
+        let names = |path: &Path| {
+            let mut names: Vec<String> = xattr_names(path)
+                .unwrap()
+                .into_iter()
+                .map(|name| name.into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&to), names(&from));
+        assert!(names(&to).contains(&"user.kept".to_owned()));
+        assert!(!names(&to).contains(&"user.inherited".to_owned()));
     }
 }

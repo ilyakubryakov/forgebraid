@@ -30,7 +30,7 @@ This repository is public and is read by every user and contributor. Keep it gen
   override must tell the agent to read this file first.
 - Never commit personal paths, host names, user or organisation names, tokens, or facts
   about one particular machine. Tests and fixtures use made-up names. The only names in
-  git are the author credits in `LICENSE` and `Cargo.toml`.
+  git are the author and maintainer credits (`LICENSE`, `Cargo.toml`, packaging metadata).
 
 ## Safety
 

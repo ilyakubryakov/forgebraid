@@ -81,23 +81,12 @@ fn wanted(options: &Options, platform: &str) -> bool {
 fn release(root: &Path, options: &Options) -> Result<()> {
     let version = version(root)?;
     std::fs::create_dir_all(&options.out).map_err(|error| error.to_string())?;
-    let licences = options.out.join("THIRD_PARTY_LICENSES.html");
-    run_command(
-        Command::new("cargo")
-            .current_dir(root)
-            .args([
-                "about",
-                "generate",
-                "-c",
-                "packaging/about.toml",
-                "packaging/about.hbs",
-                "-o",
-            ])
-            .arg(&licences),
-    )?;
-    let mut artifacts = vec![licences.clone()];
+    let out = std::fs::canonicalize(&options.out).map_err(|error| error.to_string())?;
+    let notices = out.join("notices");
+    assemble_notices(root, &notices)?;
+    let mut artifacts = Vec::new();
     if wanted(options, "linux") {
-        artifacts.extend(linux(root, &version, options, &licences)?);
+        artifacts.extend(linux(root, &version, options, &out, &notices)?);
     }
     for platform in ["macos", "windows"] {
         if wanted(options, platform) && !options.only.is_empty() {
@@ -112,15 +101,124 @@ fn release(root: &Path, options: &Options) -> Result<()> {
             .unwrap_or_default();
         let _ = writeln!(sums, "{}  {name}", sha256(artifact)?);
     }
-    std::fs::write(options.out.join("SHA256SUMS"), sums).map_err(|error| error.to_string())?;
-    println!("artifacts in {}:", options.out.display());
+    std::fs::write(out.join("SHA256SUMS"), sums).map_err(|error| error.to_string())?;
+    println!("artifacts in {}:", out.display());
     for artifact in &artifacts {
         println!("  {}", artifact.display());
+    }
+    println!(
+        "  {} (fill in its source checksum after the tag is published)",
+        out.join("PKGBUILD").display()
+    );
+    Ok(())
+}
+
+/// Every notice a binary distribution has to carry: ForgeBraid's licence, the bundled
+/// assets' licences (icons, palettes, syntaxes, themes), the licence texts of all Rust
+/// dependencies (cargo-about) and the NOTICE files Apache-licensed crates ship.
+fn assemble_notices(root: &Path, notices: &Path) -> Result<()> {
+    let _ = std::fs::remove_dir_all(notices);
+    std::fs::create_dir_all(notices.join("rust-crates")).map_err(|error| error.to_string())?;
+    for (from, to) in [
+        ("LICENSE", "LICENSE"),
+        ("THIRD_PARTY.md", "THIRD_PARTY.md"),
+        (
+            "crates/forgebraid-gui/assets/icons/LICENSE",
+            "lucide-LICENSE",
+        ),
+        (
+            "crates/forgebraid-gui/assets/icons/LICENSE.feather",
+            "feather-LICENSE",
+        ),
+        (
+            "crates/forgebraid-gui/assets/themes/LICENSE.omarchy",
+            "omarchy-LICENSE",
+        ),
+        (
+            "packaging/notices/two-face-0.4.5-acknowledgements.md",
+            "two-face-0.4.5-acknowledgements.md",
+        ),
+        (
+            "packaging/notices/syntect-default-themes.md",
+            "syntect-default-themes.md",
+        ),
+    ] {
+        copy(&root.join(from), &notices.join(to))?;
+    }
+    run_command(
+        Command::new("cargo")
+            .current_dir(root)
+            .args([
+                "about",
+                "generate",
+                "--locked",
+                "-c",
+                "packaging/about.toml",
+                "packaging/about.hbs",
+                "-o",
+            ])
+            .arg(notices.join("THIRD_PARTY_LICENSES.html")),
+    )?;
+    let metadata = Command::new("cargo")
+        .current_dir(root)
+        .args(["metadata", "--locked", "--format-version", "1"])
+        .output()
+        .map_err(|error| format!("cargo metadata: {error}"))?;
+    let text = String::from_utf8_lossy(&metadata.stdout);
+    for manifest in text.split("\"manifest_path\":\"").skip(1) {
+        let Some(path) = manifest.split('"').next() else {
+            continue;
+        };
+        let Some(dir) = Path::new(path).parent() else {
+            continue;
+        };
+        if dir.starts_with(root) {
+            continue;
+        }
+        let crate_name = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for candidate in ["NOTICE", "NOTICE.txt", "NOTICE.md"] {
+            let notice = dir.join(candidate);
+            if notice.is_file() {
+                copy(
+                    &notice,
+                    &notices
+                        .join("rust-crates")
+                        .join(format!("{crate_name}-{candidate}")),
+                )?;
+            }
+        }
     }
     Ok(())
 }
 
-fn linux(root: &Path, version: &str, options: &Options, licences: &Path) -> Result<Vec<PathBuf>> {
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).map_err(|error| error.to_string())?;
+    for entry in std::fs::read_dir(from).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let target = to.join(entry.file_name());
+        if entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            copy(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn linux(
+    root: &Path,
+    version: &str,
+    options: &Options,
+    out: &Path,
+    notices: &Path,
+) -> Result<Vec<PathBuf>> {
     let mut artifacts = Vec::new();
     for (triple, arch, deb_arch) in LINUX_TARGETS {
         let target_dir = root.join("target/dist");
@@ -134,7 +232,7 @@ fn linux(root: &Path, version: &str, options: &Options, licences: &Path) -> Resu
         )?;
         let bin_dir = target_dir.join(triple).join("release");
         let name = format!("forgebraid-{version}-{arch}-linux");
-        let stage = options.out.join(&name);
+        let stage = out.join(&name);
         let _ = std::fs::remove_dir_all(&stage);
         std::fs::create_dir_all(&stage).map_err(|error| error.to_string())?;
         for binary in BINARIES {
@@ -149,12 +247,11 @@ fn linux(root: &Path, version: &str, options: &Options, licences: &Path) -> Resu
             &stage.join("forgebraid.svg"),
         )?;
         copy(&root.join("LICENSE"), &stage.join("LICENSE"))?;
-        copy(&root.join("THIRD_PARTY.md"), &stage.join("THIRD_PARTY.md"))?;
-        copy(licences, &stage.join("THIRD_PARTY_LICENSES.html"))?;
-        let tarball = options.out.join(format!("{name}.tar.gz"));
+        copy_tree(notices, &stage.join("notices"))?;
+        let tarball = out.join(format!("{name}.tar.gz"));
         run_command(
             Command::new("tar")
-                .current_dir(&options.out)
+                .current_dir(out)
                 .args(["--owner=0", "--group=0", "--sort=name", "-czf"])
                 .arg(&tarball)
                 .arg(&name),
@@ -162,14 +259,28 @@ fn linux(root: &Path, version: &str, options: &Options, licences: &Path) -> Resu
         std::fs::remove_dir_all(&stage).map_err(|error| error.to_string())?;
         artifacts.push(tarball.clone());
 
-        for packager in ["deb", "rpm"] {
+        let rpm_arch = if *arch == "x86_64" {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
+        let rpm_version = version.replace('-', "~");
+        for (packager, file) in [
+            (
+                "deb",
+                format!("forgebraid_{}_{deb_arch}.deb", version.replace('-', "~")),
+            ),
+            ("rpm", format!("forgebraid-{rpm_version}-1.{rpm_arch}.rpm")),
+        ] {
+            let target = out.join(file);
+            let _ = std::fs::remove_file(&target);
             run_command(
                 Command::new("nfpm")
                     .current_dir(root)
                     .env("VERSION", version)
                     .env("ARCH", deb_arch)
                     .env("BIN_DIR", &bin_dir)
-                    .env("LICENSES", licences)
+                    .env("NOTICES", notices)
                     .args([
                         "package",
                         "--config",
@@ -178,50 +289,17 @@ fn linux(root: &Path, version: &str, options: &Options, licences: &Path) -> Resu
                     ])
                     .arg(packager)
                     .arg("--target")
-                    .arg(&options.out),
+                    .arg(&target),
             )?;
+            artifacts.push(target);
         }
-        artifacts.extend(newest_with_extension(
-            &options.out,
-            &["deb", "rpm"],
-            version,
-        )?);
 
         if *arch == "x86_64" {
-            artifacts.push(pkgbuild_bin(root, version, options, &tarball)?);
-            artifacts.push(pkgbuild_source(root, version, options)?);
+            artifacts.push(pkgbuild_bin(root, version, options, out, &tarball)?);
+            pkgbuild_source(root, version, options, out)?;
         }
     }
     Ok(artifacts)
-}
-
-fn newest_with_extension(dir: &Path, extensions: &[&str], version: &str) -> Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let matches_extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extensions.contains(&extension));
-        let version_variants = [
-            version.to_owned(),
-            version.replace('-', "~"),
-            version.replace('-', "_"),
-        ];
-        if matches_extension
-            && version_variants
-                .iter()
-                .any(|variant| name.contains(variant.as_str()))
-        {
-            found.push(path);
-        }
-    }
-    found.sort();
-    Ok(found)
 }
 
 fn render(template: &str, values: &[(&str, &str)]) -> String {
@@ -232,7 +310,13 @@ fn render(template: &str, values: &[(&str, &str)]) -> String {
         })
 }
 
-fn pkgbuild_bin(root: &Path, version: &str, options: &Options, tarball: &Path) -> Result<PathBuf> {
+fn pkgbuild_bin(
+    root: &Path,
+    version: &str,
+    options: &Options,
+    out: &Path,
+    tarball: &Path,
+) -> Result<PathBuf> {
     let template = read(&root.join("packaging/arch/PKGBUILD.bin.in"))?;
     let asset = tarball
         .file_name()
@@ -253,14 +337,14 @@ fn pkgbuild_bin(root: &Path, version: &str, options: &Options, tarball: &Path) -
             ("SHA256", &sha256(tarball)?),
         ],
     );
-    let path = options.out.join("PKGBUILD-bin");
+    let path = out.join("PKGBUILD-bin");
     std::fs::write(&path, text).map_err(|error| error.to_string())?;
     Ok(path)
 }
 
 /// The source PKGBUILD needs the checksum of the tag's archive on the forge, which only
 /// exists after the tag is pushed; the checksum is a placeholder until then.
-fn pkgbuild_source(root: &Path, version: &str, options: &Options) -> Result<PathBuf> {
+fn pkgbuild_source(root: &Path, version: &str, options: &Options, out: &Path) -> Result<PathBuf> {
     let template = read(&root.join("packaging/arch/PKGBUILD.in"))?;
     let text = render(
         &template,
@@ -271,7 +355,7 @@ fn pkgbuild_source(root: &Path, version: &str, options: &Options) -> Result<Path
             ("SOURCE_SHA256", "FILL-IN-AFTER-THE-TAG-IS-PUBLISHED"),
         ],
     );
-    let path = options.out.join("PKGBUILD");
+    let path = out.join("PKGBUILD");
     std::fs::write(&path, text).map_err(|error| error.to_string())?;
     Ok(path)
 }

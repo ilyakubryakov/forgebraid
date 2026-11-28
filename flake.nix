@@ -34,6 +34,20 @@
             filter = path: type: !(pkgs.lib.hasInfix "/target" path) && !(pkgs.lib.hasInfix "/docs/local" path);
           };
           cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [
+            "-p"
+            "forgebraid-cli"
+            "-p"
+            "forgebraid-gui"
+          ];
+          cargoTestFlags = [
+            "-p"
+            "forgebraid-core"
+            "-p"
+            "forgebraid-cli"
+            "-p"
+            "forgebraid-gui"
+          ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
           nativeCheckInputs = [ pkgs.git ];
           # The tests create git repositories and agent folders in temporary trees.
@@ -44,6 +58,11 @@
             install -Dm644 packaging/linux/forgebraid.desktop $out/share/applications/forgebraid.desktop
             install -Dm644 packaging/icons/forgebraid.svg $out/share/icons/hicolor/scalable/apps/forgebraid.svg
             install -Dm644 LICENSE $out/share/licenses/forgebraid/LICENSE
+            install -Dm644 THIRD_PARTY.md $out/share/doc/forgebraid/THIRD_PARTY.md
+            install -Dm644 crates/forgebraid-gui/assets/icons/LICENSE $out/share/doc/forgebraid/notices/lucide-LICENSE
+            install -Dm644 crates/forgebraid-gui/assets/icons/LICENSE.feather $out/share/doc/forgebraid/notices/feather-LICENSE
+            install -Dm644 crates/forgebraid-gui/assets/themes/LICENSE.omarchy $out/share/doc/forgebraid/notices/omarchy-LICENSE
+            install -Dm644 -t $out/share/doc/forgebraid/notices packaging/notices/*
           '';
           postFixup = ''
             wrapProgram $out/bin/forgebraid \
