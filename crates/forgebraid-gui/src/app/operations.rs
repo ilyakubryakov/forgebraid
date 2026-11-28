@@ -693,10 +693,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-    )]
     fn apply_requires_a_review_of_the_unchanged_selection_and_starts_only_once() {
         let (temp, snapshot, mut dialog, plan) = move_fixture();
         let edit = plan
@@ -739,10 +735,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-    )]
     fn partial_check_in_the_plan_requires_a_fresh_acknowledgement() {
         let (temp, snapshot, mut dialog, mut plan) = move_fixture();
         let data = Arc::get_mut(&mut plan).unwrap();
@@ -796,10 +788,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-    )]
     fn a_late_partial_check_shows_the_reason_and_applies_after_acknowledgement() {
         let (temp, snapshot, mut dialog, plan) = move_fixture();
         let from = plan.plan.from.clone();
@@ -854,10 +842,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-    )]
     fn journal_rollback_retries_the_same_move_only_after_acknowledgement() {
         fn rollback(app: &mut App) -> &mut management::Rollback {
             let Some(Screen::Journal(dialog)) = app.management.as_mut() else {

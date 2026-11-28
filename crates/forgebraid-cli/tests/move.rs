@@ -361,7 +361,7 @@ fn simple_project(world: &World) -> (PathBuf, PathBuf) {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
 )]
 fn full_cycle_with_json_plan_and_rollback_by_id() {
     let world = World::new();
@@ -414,10 +414,6 @@ fn full_cycle_with_json_plan_and_rollback_by_id() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-)]
 fn default_journal_lives_in_xdg_state_and_rollback_by_id_finds_it() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -437,10 +433,6 @@ fn default_journal_lives_in_xdg_state_and_rollback_by_id_finds_it() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-)]
 fn verify_fails_when_a_reference_is_left_behind() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -473,10 +465,6 @@ fn verify_fails_when_the_folder_was_not_moved() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-)]
 fn rollback_by_journal_folder() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -499,10 +487,6 @@ fn rollback_of_an_unknown_id_fails() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-)]
 fn apply_twice_is_refused_and_changes_nothing() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -515,10 +499,6 @@ fn apply_twice_is_refused_and_changes_nothing() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-)]
 fn apply_after_the_destination_appeared_is_refused() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -559,10 +539,6 @@ fn plan_into_itself_is_blocked() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-)]
 fn project_with_nested_repository_and_submodule() {
     let world = World::new();
     let upstream = world.base.join("upstream/lib");
@@ -610,7 +586,7 @@ fn project_with_nested_repository_and_submodule() {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
 )]
 fn moving_a_linked_worktree_itself() {
     let world = World::new();
@@ -657,7 +633,7 @@ fn moving_a_linked_worktree_itself() {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
 )]
 fn moving_a_main_repository_whose_worktree_is_outside_every_root() {
     let world = World::new();
@@ -696,7 +672,7 @@ fn moving_a_main_repository_whose_worktree_is_outside_every_root() {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
 )]
 fn cyrillic_and_spaces_in_both_paths() {
     let world = World::new();
@@ -741,7 +717,7 @@ fn percent_encode(path: &str) -> String {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
 )]
 fn crlf_bom_and_several_references_on_one_line() {
     let world = World::new();
@@ -823,7 +799,7 @@ fn mode(path: &Path) -> u32 {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
 )]
 fn symlinked_file_outside_roots_keeps_its_link() {
     let world = World::new();
@@ -846,7 +822,7 @@ fn symlinked_file_outside_roots_keeps_its_link() {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
 )]
 fn symlinked_file_inside_roots_is_edited_once() {
     let world = World::new();
@@ -870,10 +846,6 @@ fn symlinked_file_inside_roots_is_edited_once() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-)]
 fn hard_linked_file_stays_linked() {
     let world = World::new();
     let (from, to) = simple_project(&world);
@@ -902,7 +874,7 @@ fn hard_linked_file_stays_linked() {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
+    ignore = "Windows: process check (b2) and path forms (b4) not yet reconciled; being fixed"
 )]
 fn hand_added_edit_outside_the_roots_is_refused() {
     let world = World::new();
@@ -969,10 +941,6 @@ fn journal_inside_the_moved_folder_is_refused() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "moves are blocked on Windows until the active-process check exists (phase b2)"
-)]
 fn a_plan_without_its_worktree_repair_is_refused() {
     let world = World::new();
     let from = world.root.join("personal/main");

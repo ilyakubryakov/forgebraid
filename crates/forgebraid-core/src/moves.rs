@@ -1909,9 +1909,9 @@ fn inside_other_repository(to: &Path, from: &Path) -> Option<PathBuf> {
 }
 
 fn sync_dir(dir: &Path) -> Result<(), MoveError> {
-    // A folder cannot be opened as a file on Windows, and NTFS journals the names in it.
+    // Windows cannot open a folder as a file to flush it; NTFS journals its metadata.
     if cfg!(windows) {
-        return Ok(());
+        return std::fs::metadata(dir).map(|_| ()).map_err(io(dir));
     }
     std::fs::File::open(dir)
         .and_then(|folder| folder.sync_all())

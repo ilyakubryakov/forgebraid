@@ -8,8 +8,8 @@ use std::sync::OnceLock;
 
 use super::{OpenedFile, Process, Support};
 
-/// There is no procfs on macOS: the hub's process table finds nothing at this path and
-/// reports live session detection as unavailable.
+/// There is no procfs on macOS: the hub's process table reads libproc when it is given
+/// this path, and a procfs-like tree at any other path (tests use that).
 pub const PROC_ROOT: &str = "/proc";
 
 /// Renames `from` to `to`, failing instead of replacing anything already at `to`.
@@ -490,6 +490,153 @@ pub fn processes_inside(dir: &Path) -> (Vec<Process>, Support) {
     (found, support)
 }
 
+/// Arguments kept from a command line: enough to recognise an agent and its session,
+/// never the whole line, which can carry secrets.
+pub const ARGS_KEPT: usize = 32;
+
+/// One of this user's processes as the hub's process table needs it.
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    /// The first [`ARGS_KEPT`] arguments, separated by NUL bytes, as in procfs.
+    pub cmdline: Vec<u8>,
+}
+
+/// This user's processes with their arguments; `None` when the process list cannot be
+/// read, and `skipped` when some of this user's processes could not be read.
+pub fn user_processes() -> Option<(Vec<ProcessInfo>, bool)> {
+    let pids = all_pids()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let own = std::process::id() as c_int;
+    let mut found = Vec::new();
+    let mut skipped = false;
+    for pid in pids.into_iter().filter(|&pid| pid > 0 && pid != own) {
+        // SAFETY: the struct is plain data.
+        let mut bsd: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        if !pid_info(pid, libc::PROC_PIDT_SHORTBSDINFO, &mut bsd) {
+            skipped |= last_errno() != Some(libc::ESRCH);
+            continue;
+        }
+        if bsd.pbsi_uid != uid || bsd.pbsi_status == libc::SZOMB {
+            continue;
+        }
+        match arguments(pid) {
+            Ok(cmdline) => found.push(ProcessInfo {
+                pid: pid as u32,
+                ppid: bsd.pbsi_ppid,
+                cmdline,
+            }),
+            Err(gone) => skipped |= !gone,
+        }
+    }
+    Some((found, skipped))
+}
+
+/// The first [`ARGS_KEPT`] arguments of `pid` from `KERN_PROCARGS2`, NUL-separated.
+/// The environment that follows them in the same buffer is never looked at. `Err(true)`
+/// when the process is gone.
+fn arguments(pid: c_int) -> Result<Vec<u8>, bool> {
+    let mut max: c_int = 0;
+    let mut size = std::mem::size_of::<c_int>();
+    let mut name = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: the name has two levels and the output is one c_int of the size passed.
+    let ok = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            2,
+            (&raw mut max).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0;
+    if !ok || max <= 0 {
+        return Err(false);
+    }
+    let mut buffer = vec![0u8; max as usize];
+    let mut size = buffer.len();
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: the buffer holds `size` bytes.
+    let ok = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0;
+    if !ok {
+        let errno = last_errno();
+        // A process that ended, or a zombie, answers EINVAL or ESRCH.
+        return Err(matches!(errno, Some(libc::ESRCH) | Some(libc::EINVAL)));
+    }
+    Ok(parse_procargs(&buffer[..size.min(buffer.len())], ARGS_KEPT))
+}
+
+/// Reads `argc`, skips the executable path, and keeps the first `limit` arguments.
+/// The arguments start at the next 8-byte boundary after the path's NUL (counted from
+/// the end of `argc`), so an empty argument is never mistaken for padding; reading
+/// stops at `argc` or at the first empty argument, so the environment strings that
+/// follow are never read.
+pub fn parse_procargs(buffer: &[u8], limit: usize) -> Vec<u8> {
+    let Some(count) = buffer
+        .get(..4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(i32::from_ne_bytes)
+    else {
+        return Vec::new();
+    };
+    let rest = &buffer[4..];
+    let Some(after_path) = rest.iter().position(|&byte| byte == 0) else {
+        return Vec::new();
+    };
+    let start = (after_path + 1).next_multiple_of(8);
+    let Some(padding) = rest.get(after_path..start) else {
+        return Vec::new();
+    };
+    if padding.iter().any(|&byte| byte != 0) {
+        return Vec::new();
+    }
+    let mut cmdline = Vec::new();
+    for arg in rest[start..]
+        .split(|&byte| byte == 0)
+        .take((count.max(0) as usize).min(limit))
+        .take_while(|arg| !arg.is_empty())
+    {
+        cmdline.extend_from_slice(arg);
+        cmdline.push(0);
+    }
+    cmdline
+}
+
+/// The parent and the start time, in microseconds since the epoch, of a running process.
+pub fn process_stat(pid: u32) -> Option<(u32, u64)> {
+    // SAFETY: the struct is plain data.
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    if !pid_info(pid as c_int, libc::PROC_PIDTBSDINFO, &mut bsd) || bsd.pbi_status == libc::SZOMB {
+        return None;
+    }
+    Some((
+        bsd.pbi_ppid,
+        bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec,
+    ))
+}
+
+pub fn process_cmdline(pid: u32) -> Option<Vec<u8>> {
+    arguments(pid as c_int).ok()
+}
+
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+    // SAFETY: the struct is plain data.
+    let mut vnodes: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    pid_info(pid as c_int, libc::PROC_PIDVNODEPATHINFO, &mut vnodes)
+        .then(|| vnode_path(&vnodes.pvi_cdir))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
 /// Paths under devfs, which are never read as data.
 pub fn is_pseudo_path(path: &Path) -> bool {
     path.starts_with("/dev")
@@ -625,6 +772,58 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(found.iter().any(|process| process.pid == child.id()));
+    }
+
+    #[test]
+    fn procargs_keep_only_the_arguments() {
+        let procargs = |argc: i32, strings: &[u8]| {
+            let mut buffer = argc.to_ne_bytes().to_vec();
+            buffer.extend_from_slice(strings);
+            buffer
+        };
+        let buffer = procargs(
+            3,
+            b"/usr/local/bin/claude\0\0\0claude\0--resume\0abc\0HOME=/x\0SECRET=y\0",
+        );
+        assert_eq!(parse_procargs(&buffer, 32), b"claude\0--resume\0abc\0");
+        assert_eq!(parse_procargs(&buffer, 1), b"claude\0");
+        let empty_first = procargs(2, b"/bin/sleep\0\0\0\0\0\0\x005\0SECRET=y\0");
+        assert!(parse_procargs(&empty_first, 32).is_empty());
+        let lying = procargs(5, b"/bin/sleep\0\0\0\0\0\0sleep\x005\0\0SECRET=y\0");
+        assert_eq!(parse_procargs(&lying, 32), b"sleep\x005\0");
+        let path_of_seven = procargs(1, b"/bin/ab\0x\0SECRET=y\0");
+        assert_eq!(parse_procargs(&path_of_seven, 32), b"x\0");
+        assert!(parse_procargs(&procargs(1, b"/bin/sleep\0\0\0x\0"), 32).is_empty());
+        assert!(parse_procargs(&[1, 0], 32).is_empty());
+    }
+
+    #[test]
+    fn the_hub_table_reads_start_times_arguments_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let pid = child.id();
+        let (ppid, started) = process_stat(pid).unwrap();
+        assert_eq!(ppid, std::process::id());
+        assert_eq!(process_stat(pid).unwrap().1, started);
+        assert_eq!(process_cmdline(pid).unwrap(), b"sleep\x0030\0");
+        assert_eq!(
+            process_cwd(pid).unwrap(),
+            std::fs::canonicalize(dir.path()).unwrap()
+        );
+        let (listed, _) = user_processes().unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|process| process.pid == pid && process.ppid == ppid)
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(process_stat(pid).is_none());
     }
 
     #[test]

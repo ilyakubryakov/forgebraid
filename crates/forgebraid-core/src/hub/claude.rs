@@ -544,14 +544,9 @@ fn registry_entry(pid: u32, json: &Value, procs: &ProcTable) -> Option<RegistryE
         return None;
     }
     let started = procs.start_time(pid)?;
-    let proc_start = json.get("procStart").and_then(|value| match value {
-        Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.parse().ok(),
-        _ => None,
-    });
-    let verified = match proc_start {
-        Some(expected) if expected != started => return None,
-        Some(_) => true,
+    let verified = match recorded_start_matches(json, started, procs.is_native()) {
+        Some(false) => return None,
+        Some(true) => true,
         None if procs
             .agents
             .get(&pid)
@@ -574,6 +569,42 @@ fn registry_entry(pid: u32, json: &Value, procs: &ProcTable) -> Option<RegistryE
     })
 }
 
+/// Above this a Windows `procStartFt` is not a FILETIME; Claude Code itself treats such
+/// values as another clock.
+const FILETIME_LIMIT: u64 = 300_000_000_000_000_000;
+
+/// Compares the start time Claude Code recorded for its process with the one read here;
+/// `None` when nothing comparable was recorded. From procfs both are clock ticks since
+/// boot, and a mismatch means the pid was reused. On macOS Claude Code records
+/// `ps -o lstart` in UTC, to the second; on Windows it records the creation FILETIME as
+/// `procStartFt` and ignores `procStart`. Those formats were read off Claude Code itself
+/// rather than a documented contract, so there only a match counts: anything else
+/// leaves the session live but unverified instead of hiding it.
+fn recorded_start_matches(json: &Value, started: u64, native: bool) -> Option<bool> {
+    let text = |key: &str| match json.get(key)? {
+        Value::Number(number) => Some(number.to_string()),
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    };
+    if !native {
+        return text("procStart")?
+            .parse::<u64>()
+            .ok()
+            .map(|recorded| recorded == started);
+    }
+    let matched = if cfg!(windows) {
+        text("procStartFt")?
+            .parse::<u64>()
+            .ok()
+            .filter(|&recorded| recorded < FILETIME_LIMIT)
+            .is_some_and(|recorded| recorded == started)
+    } else {
+        super::live::lstart_seconds(&text("procStart")?)
+            .is_some_and(|recorded| recorded == started / 1_000_000)
+    };
+    matched.then_some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +615,39 @@ mod tests {
         assert_eq!(slug(Path::new("/a_b")), slug(Path::new("/a-b")));
         assert_eq!(slug(Path::new("/p/проект")), "-p-------");
         assert_eq!(slug(Path::new("/p/\u{1F600}x")), "-p---x");
+    }
+
+    #[test]
+    fn recorded_start_times_compare_in_each_systems_units() {
+        let json = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        assert_eq!(
+            recorded_start_matches(&json(r#"{"procStart":"3219"}"#), 3219, false),
+            Some(true)
+        );
+        assert_eq!(
+            recorded_start_matches(&json(r#"{"procStart":3220}"#), 3219, false),
+            Some(false)
+        );
+        assert_eq!(recorded_start_matches(&json("{}"), 3219, false), None);
+        let native = if cfg!(windows) {
+            json(r#"{"procStart":"x","procStartFt":"134087123456789012"}"#)
+        } else {
+            json(r#"{"procStart":"Sat Nov 28 10:06:12 2026"}"#)
+        };
+        let started = if cfg!(windows) {
+            134_087_123_456_789_012
+        } else {
+            1_795_860_372_654_321
+        };
+        assert_eq!(recorded_start_matches(&native, started, true), Some(true));
+        assert_eq!(
+            recorded_start_matches(&native, started + 2_000_000_000, true),
+            None
+        );
+        assert_eq!(
+            recorded_start_matches(&json(r#"{"procStart":"3219"}"#), 3219, true),
+            None
+        );
     }
 
     #[test]

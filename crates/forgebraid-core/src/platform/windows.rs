@@ -37,10 +37,11 @@ use windows_sys::Win32::System::Threading::{
     ResumeThread, THREAD_SUSPEND_RESUME,
 };
 
-use super::{FileIdentity, OpenedFile, Process, Support};
+use super::{FileIdentity, OpenedFile};
 
-/// There is no procfs on Windows: the hub's process table finds nothing at this path
-/// and reports live session detection as unavailable.
+/// There is no procfs on Windows: the hub's process table reads the system's process
+/// list when it is given this path, and a procfs-like tree at any other path (tests use
+/// that).
 pub const PROC_ROOT: &str = "/proc";
 
 const LOCK_FILE: &str = ".forgebraid.lock";
@@ -78,7 +79,7 @@ pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     Ok(simplify_verbatim(std::fs::canonicalize(path)?))
 }
 
-fn simplify_verbatim(path: PathBuf) -> PathBuf {
+pub(super) fn simplify_verbatim(path: PathBuf) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path;
     };
@@ -135,7 +136,7 @@ fn handle_information(file: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION
 }
 
 /// Opens `path` itself, folder or reparse point included, only to read its attributes.
-fn open_for_attributes(path: &Path, follow: bool) -> std::io::Result<File> {
+pub(super) fn open_for_attributes(path: &Path, follow: bool) -> std::io::Result<File> {
     let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
     if !follow {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
@@ -354,7 +355,7 @@ pub fn open_nofollow(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-fn reparse_tag(file: &File) -> std::io::Result<Option<u32>> {
+pub(super) fn reparse_tag(file: &File) -> std::io::Result<Option<u32>> {
     // SAFETY: FILE_ATTRIBUTE_TAG_INFO is plain data and is passed with its own size.
     unsafe {
         let mut information: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
@@ -478,11 +479,48 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     let to_w = wide(to);
     // SAFETY: both strings are NUL-terminated and live for the duration of the call.
     if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    let in_use = error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32);
+    if in_use
+        && from
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err(std::io::Error::new(
+            error.kind(),
+            FolderInUse {
+                folder: from.to_owned(),
+                error,
+            },
+        ));
+    }
+    Err(error)
+}
+
+/// Windows refuses to rename a folder while any program has it, or anything inside it,
+/// open.
+#[derive(Debug)]
+struct FolderInUse {
+    folder: PathBuf,
+    error: std::io::Error,
+}
+
+impl std::fmt::Display for FolderInUse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Windows refuses to move {} while a program has it or a file in it open \
+             (an editor, a terminal, a file watcher or an antivirus scan); close it and \
+             try again ({})",
+            self.folder.display(),
+            self.error
+        )
     }
 }
+
+impl std::error::Error for FolderInUse {}
 
 /// An exclusive lock on a folder: a lock file inside it, opened without sharing, so no
 /// second handle (and so no second lock, delete or rename) can exist while it is held.
@@ -782,13 +820,6 @@ pub fn run_killable(
         stdout: out.join().unwrap_or_default(),
         stderr: err.join().unwrap_or_default(),
     }))
-}
-
-pub fn processes_inside(_dir: &Path) -> (Vec<Process>, Support) {
-    (
-        Vec::new(),
-        Support::Unsupported("listing processes is not available on Windows yet"),
-    )
 }
 
 /// Device namespace paths (`\\.\`, `\\?\` other than a drive or a volume, pipe and

@@ -22,6 +22,14 @@ pub use macos::*;
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+#[cfg(windows)]
+mod windows_junction;
+#[cfg(windows)]
+pub use windows_junction::*;
+#[cfg(windows)]
+mod windows_processes;
+#[cfg(windows)]
+pub use windows_processes::*;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod fallback;

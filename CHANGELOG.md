@@ -39,6 +39,15 @@
   files with a byte order mark (PowerShell profiles) are searched and edited. Claude Code
   folders whose names differ only in case are found; when there are several, the plan
   lists them for the user to merge.
+- Windows: moves check the processes working in the project (their working folder,
+  program file and open file handles), and a folder Windows refuses to rename because
+  a program has it open gets a clear message.
+- Live agent sessions on macOS and Windows: running Claude Code, Codex and Antigravity
+  processes are found through the system's process interface, with start times against
+  PID reuse. Lock file holders are not visible there, so a Codex session is live when
+  its command line resumes it, and the check reports itself as partial.
+- Self rebuild on Windows: builds are switched with directory junctions (no privilege
+  needed), and copying or starting a new binary waits for an antivirus scan.
 
 ## 1.0.0-rc.2
 

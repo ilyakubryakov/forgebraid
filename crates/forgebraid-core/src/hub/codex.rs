@@ -246,13 +246,16 @@ fn lock_holder(homes: &AgentHomes, procs: &ProcTable, id: &str) -> Option<Live> 
         .codex
         .join("thread-writer-locks")
         .join(format!("{id}.lock"));
-    procs.lock_holder(&lock, Agent::Codex).map(|pid| Live {
-        pid,
-        status: None,
-        tmux: None,
-        attached: None,
-        start_time: procs.agents.get(&pid).map(|process| process.start_time),
-    })
+    procs
+        .lock_holder(&lock, Agent::Codex)
+        .or_else(|| procs.resuming(Agent::Codex, id))
+        .map(|pid| Live {
+            pid,
+            status: None,
+            tmux: None,
+            attached: None,
+            start_time: procs.agents.get(&pid).map(|process| process.start_time),
+        })
 }
 
 fn group_subagents(sessions: Vec<Session>) -> Vec<Session> {
