@@ -1247,18 +1247,31 @@ struct JournalLock {
     _file: std::fs::File,
 }
 
+const JOURNAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl JournalLock {
     fn take(dir: &Path) -> Result<Self, MoveError> {
         use std::os::fd::AsRawFd;
         // The lock is on the journal folder itself, so deleting a lock file cannot let a
         // second process in; one move or rollback runs at a time per journal folder.
+        // A child forked by another thread holds a copy of the descriptor until it
+        // execs, and with it the lock, so a busy lock is retried briefly before it
+        // counts as another move or rollback.
+        let deadline = std::time::Instant::now() + JOURNAL_LOCK_WAIT;
         let file = std::fs::File::open(dir).map_err(io(dir))?;
-        // SAFETY: flock on a file descriptor owned by `file` for its whole lifetime.
-        let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if locked == 0 {
-            Ok(Self { _file: file })
-        } else {
-            Err(MoveError::JournalBusy(dir.to_owned()))
+        loop {
+            // SAFETY: flock on a file descriptor owned by `file` for its whole lifetime.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Self { _file: file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(io(dir)(error));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(MoveError::JournalBusy(dir.to_owned()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
 }
