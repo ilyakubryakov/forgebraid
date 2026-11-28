@@ -11,13 +11,14 @@ pub const OPERATION_SCROLL: &str = "operation";
 
 impl App {
     pub fn blocks_close(&self) -> bool {
-        match self.management.as_ref() {
-            Some(Screen::Move(dialog)) => dialog.applying || dialog.rollback.busy,
-            Some(Screen::Journal(dialog)) => dialog.rollback.busy,
-            Some(Screen::New(dialog)) => dialog.busy,
-            Some(Screen::Builds(dialog)) => dialog.busy.is_some() || dialog.restarting,
-            _ => false,
-        }
+        self.saving_settings()
+            || match self.management.as_ref() {
+                Some(Screen::Move(dialog)) => dialog.applying || dialog.rollback.busy,
+                Some(Screen::Journal(dialog)) => dialog.rollback.busy,
+                Some(Screen::New(dialog)) => dialog.busy,
+                Some(Screen::Builds(dialog)) => dialog.busy.is_some() || dialog.restarting,
+                _ => false,
+            }
     }
 
     pub fn management_operation(&self) -> Option<&'static str> {

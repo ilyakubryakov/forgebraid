@@ -11,14 +11,24 @@ the workspace scrolls.
   and imported palettes.
 - **Type.** Use 12 px for metadata, buttons and technical text, 14 px for body and labels,
   16 px for section headings and 24 px for workspace titles. Use monospace for paths,
-  commands, refs, errors and diffs. Wrap details and clip long sidebar labels.
+  commands, refs, errors and diffs. Wrap detail text. Clip long paths and tree labels to
+  one line in lists and show the full value in a tooltip.
 - **Spacing.** Use a 4 px grid with 8 px between related controls, 12–16 px around content
-  and 24 px for page margins. Tree rows are 28 px tall.
+  and 24 px for page margins. Buttons, text inputs and pickers are 32 px tall.
+  Tree rows and compact filters are 28 px tall.
 - **Components.** Separate sections with hairlines. Use small, labeled status chips and
-  reserve filled buttons for the primary action in each area. Keep keyboard focus visible.
-  A diff has a file list and a scrollable patch. Highlight additions, removals and hunk
-  headers with semantic color and keep the patch markers visible.
-- **Icon.** The two strands cross while retaining their endpoints. Use the supplied tile
+  reserve filled buttons for primary and destructive actions. Give hover and press distinct
+  tones. Use the accent for the focused input border and the tree keyboard cursor, and use
+  the selection surface across the active tree row. Keep scrollbars slim and draw their
+  thumb from the palette. A diff has a file list and a scrollable patch. Highlight
+  additions, removals and hunk headers with semantic color and keep the patch markers visible.
+- **Interface icons.** Use embedded monochrome Lucide SVGs for actions, tabs, tree nodes
+  and indicators. Use 14 px in buttons and tree rows, 16 px in headers and tabs, and 12 px
+  in chips. Align icons to the adjacent text line. Tint each icon at draw time using the
+  foreground of its surface or status role. Give icon-only controls a tooltip and keep
+  visible labels on rare and destructive actions. Vendor only used icons and keep the
+  upstream notices with the assets.
+- **App icon.** The two strands cross while retaining their endpoints. Use the supplied tile
   for the app and desktop entry. The SVG is the source for the 64×64 8-bit RGBA window
   raster. When updating the source, check legibility at 16 px and regenerate the raster
   with `magick -background none packaging/icons/forgebraid.svg -alpha on -depth 8 RGBA:packaging/icons/forgebraid.rgba`.

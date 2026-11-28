@@ -9,10 +9,12 @@ use forgebraid_core::references::{Form, Kind, Report};
 use forgebraid_core::remote::Ownership;
 use forgebraid_core::{Config, Project};
 use iced::alignment::Vertical;
-use iced::widget::{Column, button, column, container, row, rule, scrollable, tooltip};
+use iced::widget::{Column, button, column, container, row, rule, tooltip};
 use iced::{Element, Fill};
 
-use crate::app::{DETAILS_SCROLL, Message, ProjectMessage, ProjectTab, SettingsMessage};
+use crate::app::{
+    DETAILS_SCROLL, Message, ProjectMessage, ProjectTab, SettingsMessage, TREE_ROW_HEIGHT,
+};
 use crate::catalogue::{ProjectKind, group_label, name, remote_address};
 use crate::management::Message as Manage;
 use crate::project_actions::{OpenAction, OpenError, ProjectActivity, display_error};
@@ -31,13 +33,34 @@ pub(super) fn card<'a>(
     let status = project.git.as_ref().and_then(|git| git.status.as_ref());
     let header = column![
         heading(name(project), TITLE),
-        inline_path(
-            project.path.display().to_string(),
-            tooltip::Position::Bottom
-        ),
         row![
-            status.map(|state| mono(state.branch.as_deref().unwrap_or("Detached HEAD"))),
+            inline_path(
+                project.path.display().to_string(),
+                tooltip::Position::Bottom
+            ),
+            icon_action(
+                Icon::Copy,
+                "Copy project path",
+                Message::CopyPath(project.path.clone()),
+                TREE_ROW_HEIGHT,
+                Face::Workspace,
+            ),
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center),
+        row![
+            status.map(|state| status_line(
+                Icon::Git,
+                state.branch.as_deref().unwrap_or("Detached HEAD"),
+                SMALL
+            )),
             badge(
+                match kind {
+                    ProjectKind::Work => Icon::Work,
+                    ProjectKind::Personal => Icon::Personal,
+                    ProjectKind::Local => Icon::Local,
+                    _ => Icon::Project,
+                },
                 kind.to_string(),
                 if kind == ProjectKind::Work {
                     Tone::Warning
@@ -47,22 +70,33 @@ pub(super) fn card<'a>(
             ),
             status
                 .filter(|state| !state.changes.is_clean())
-                .map(|_| badge("Dirty", Tone::Warning)),
+                .map(|_| badge(Icon::Dirty, "Dirty", Tone::Warning)),
             status
                 .and_then(|state| state.ahead)
                 .filter(|&count| count > 0)
-                .map(|count| badge(format!("↑{count}"), Tone::Accent)),
+                .map(|count| badge(Icon::Ahead, format!("Ahead {count}"), Tone::Accent)),
             status
                 .and_then(|state| state.behind)
                 .filter(|&count| count > 0)
-                .map(|count| badge(format!("↓{count}"), Tone::Accent)),
+                .map(|count| badge(Icon::Behind, format!("Behind {count}"), Tone::Accent)),
+            status.filter(|state| state.upstream_gone()).map(|_| badge(
+                Icon::RemoteGone,
+                "Upstream gone",
+                Tone::Warning
+            )),
             status
-                .filter(|state| state.upstream_gone())
-                .map(|_| badge("Upstream gone", Tone::Warning)),
-            row(project
-                .agents
-                .iter()
-                .map(|setup| badge(setup.agent.name(), Tone::Neutral)))
+                .filter(|state| state.changes.conflicted > 0)
+                .map(|state| count(
+                    Icon::Conflict,
+                    "Conflicts",
+                    state.changes.conflicted,
+                    Tone::Danger
+                )),
+            row(project.agents.iter().map(|setup| badge(
+                Icon::Agent,
+                setup.agent.name(),
+                Tone::Neutral
+            )))
             .spacing(4)
             .wrap(),
         ]
@@ -73,12 +107,21 @@ pub(super) fn card<'a>(
     .spacing(4);
     let tabs = row(ProjectTab::ALL.into_iter().map(|item| {
         let active = item == tab;
+        let icon = match item {
+            ProjectTab::Overview => Icon::Overview,
+            ProjectTab::Git => Icon::Git,
+            ProjectTab::Agents => Icon::Agent,
+            ProjectTab::References => Icon::References,
+        };
         column![
-            action(item.label())
-                .padding([8, 12])
-                .width(88)
-                .style(move |theme, status| selectable(theme, status, active))
-                .on_press(Message::Tab(item)),
+            labeled_action(
+                icon,
+                item.label(),
+                SECTION,
+                Face::Workspace.selected(active)
+            )
+            .width(108)
+            .on_press(Message::Tab(item)),
             rule::horizontal(2).style(move |theme| if active {
                 accent_rule(theme)
             } else {
@@ -88,7 +131,7 @@ pub(super) fn card<'a>(
                 }
             }),
         ]
-        .width(88)
+        .width(108)
         .into()
     }))
     .spacing(4);
@@ -96,14 +139,16 @@ pub(super) fn card<'a>(
         ProjectTab::Overview => column![
             row![
                 open_actions(&project.path, activity),
-                action("Move project…")
+                action(Icon::Move, "Move project…")
                     .on_press(Message::Manage(Manage::Move(project.path.clone()))),
-                self_source
-                    .then(|| action("ForgeBraid builds").on_press(Message::Manage(Manage::Builds))),
+                self_source.then(|| action(Icon::Build, "ForgeBraid builds")
+                    .on_press(Message::Manage(Manage::Builds))),
             ]
             .spacing(4)
             .wrap(),
-            activity.opening.then(|| caption("Opening…", SMALL)),
+            activity
+                .opening
+                .then(|| status_line(Icon::Pending, "Opening…", SMALL)),
             section(
                 "Project",
                 column![
@@ -147,7 +192,7 @@ pub(super) fn card<'a>(
         container(header).padding([12, 16]).width(Fill),
         container(tabs).padding([0, 12]).width(Fill),
         separator(),
-        scrollable(
+        scroll_area(
             container(column![activity.open_error.as_ref().map(open_error), body].spacing(8))
                 .padding(16)
                 .width(Fill)
@@ -164,8 +209,8 @@ pub(super) fn card<'a>(
 fn open_error(error: &OpenError) -> Element<'_, Message> {
     match error {
         OpenError::EditorNotConfigured => row![
-            caption("Choose an editor to open this path.", BODY),
-            action("Open Settings")
+            status_line(Icon::Error, "Choose an editor to open this path.", BODY),
+            action(Icon::Settings, "Open Settings")
                 .style(primary)
                 .on_press(Message::Settings(SettingsMessage::OpenEditor)),
         ]
@@ -173,13 +218,13 @@ fn open_error(error: &OpenError) -> Element<'_, Message> {
         .align_y(Vertical::Center)
         .wrap()
         .into(),
-        OpenError::Other(error) => notice("Could not open path", error),
+        OpenError::Other(error) => error_notice("Could not open path", error),
     }
 }
 
 fn git_section(git: Option<&GitState>) -> Element<'_, Message> {
     let Some(git) = git else {
-        return section("Git", caption("No Git information available.", BODY).into());
+        return section("Git", empty("No Git information available.", BODY));
     };
 
     let checkout = match git.checkout {
@@ -189,13 +234,19 @@ fn git_section(git: Option<&GitState>) -> Element<'_, Message> {
         CheckoutKind::Gitfile => "Git directory stored elsewhere",
     };
     let status = git.status.as_ref().map_or_else(
-        || caption("Git status unavailable.", BODY).into(),
+        || status_line(Icon::Error, "Git status unavailable.", BODY),
         git_status,
     );
     let errors = column(git.errors.iter().map(|error| {
-        container(column![badge("Git error", Tone::Danger), mono(display_error(error)),].spacing(4))
-            .padding([4, 0])
-            .into()
+        container(
+            column![
+                badge(Icon::Error, "Git error", Tone::Danger),
+                mono(display_error(error)),
+            ]
+            .spacing(4),
+        )
+        .padding([4, 0])
+        .into()
     }))
     .spacing(4);
 
@@ -219,10 +270,15 @@ fn git_status(status: &Status) -> Element<'_, Message> {
         field("Branch", branch),
         field("Upstream", upstream),
         row![
-            count("Staged", changes.staged),
-            count("Unstaged", changes.unstaged),
-            count("Untracked", changes.untracked),
-            count("Conflicts", changes.conflicted),
+            count(Icon::Stage, "Staged", changes.staged, Tone::Neutral),
+            count(Icon::Unstage, "Unstaged", changes.unstaged, Tone::Neutral),
+            count(Icon::File, "Untracked", changes.untracked, Tone::Neutral),
+            count(
+                Icon::Conflict,
+                "Conflicts",
+                changes.conflicted,
+                Tone::Danger
+            ),
         ]
         .spacing(8)
         .wrap(),
@@ -233,9 +289,9 @@ fn git_status(status: &Status) -> Element<'_, Message> {
 
 fn remotes<'a>(git: &'a GitState, config: &Config) -> Element<'a, Message> {
     let body = if !git.remotes_known {
-        caption("Remote information unavailable.", BODY).into()
+        status_line(Icon::Error, "Remote information unavailable.", BODY)
     } else if git.remotes.is_empty() {
-        caption("No remotes configured.", BODY).into()
+        empty("No remotes configured.", BODY)
     } else {
         column(git.remotes.iter().map(|remote| {
             let distinct_push = !remote.push_urls.is_empty();
@@ -269,34 +325,35 @@ fn remote_route(
     url: &str,
     ownership: Ownership,
 ) -> Element<'static, Message> {
-    let (ownership, tone) = match ownership {
-        Ownership::Local => ("Local", Tone::Neutral),
-        Ownership::Personal => ("Personal", Tone::Accent),
-        Ownership::Work => ("Work", Tone::Warning),
+    let (icon, ownership, tone) = match ownership {
+        Ownership::Local => (Icon::Local, "Local", Tone::Neutral),
+        Ownership::Personal => (Icon::Personal, "Personal", Tone::Accent),
+        Ownership::Work => (Icon::Work, "Work", Tone::Warning),
     };
     row(label
         .map(|label| caption(label, SMALL).into())
         .into_iter()
-        .chain([badge(ownership, tone), mono(remote_address(url)).into()]))
+        .chain([
+            badge(icon, ownership, tone),
+            inline_path(remote_address(url), tooltip::Position::Bottom),
+        ]))
     .align_y(Vertical::Center)
     .spacing(8)
-    .wrap()
+    .width(Fill)
     .into()
 }
 
 fn agents(project: &Project) -> Element<'_, Message> {
     let body = if project.agents.is_empty() {
-        caption("No agent setup detected.", BODY).into()
+        empty("No agent setup detected.", BODY)
     } else {
         column(project.agents.iter().map(|setup| {
             column![
                 heading(setup.agent.name(), BODY),
-                column(
-                    setup
-                        .files
-                        .iter()
-                        .map(|path| mono(path.display().to_string()).into())
-                )
+                column(setup.files.iter().map(|path| inline_path(
+                    path.display().to_string(),
+                    tooltip::Position::Bottom
+                )))
                 .spacing(4),
             ]
             .spacing(4)
@@ -314,12 +371,14 @@ fn open_actions(path: &Path, activity: &ProjectActivity) -> Element<'static, Mes
     row![
         action_button(
             path,
+            Icon::Editor,
             "Open in editor",
             ready.then_some(ProjectMessage::Open(OpenAction::Editor))
         )
         .style(primary),
         action_button(
             path,
+            Icon::FolderOpen,
             "Open folder",
             ready.then_some(ProjectMessage::Open(OpenAction::Folder))
         ),
@@ -331,15 +390,18 @@ fn open_actions(path: &Path, activity: &ProjectActivity) -> Element<'static, Mes
 
 fn action_button(
     path: &Path,
+    icon: Icon,
     label: &'static str,
     message: Option<ProjectMessage>,
 ) -> button::Button<'static, Message> {
-    action(label).on_press_maybe(message.map(|message| Message::Project(path.to_owned(), message)))
+    action(icon, label)
+        .on_press_maybe(message.map(|message| Message::Project(path.to_owned(), message)))
 }
 
 fn incoming_references<'a>(path: &Path, activity: &'a ProjectActivity) -> Element<'a, Message> {
     let button = action_button(
         path,
+        Icon::Search,
         if activity.finding_references {
             "Searching…"
         } else {
@@ -349,7 +411,7 @@ fn incoming_references<'a>(path: &Path, activity: &'a ProjectActivity) -> Elemen
     );
     let report = activity.references.as_ref().map(|result| match result {
         Ok(report) => reference_results(report),
-        Err(error) => super::notice("Reference search failed", error.as_str()),
+        Err(error) => error_notice("Reference search failed", error.as_str()),
     });
     section("Referenced by", column![button, report].spacing(8).into())
 }
@@ -362,13 +424,23 @@ fn reference_results(report: &Report) -> Element<'_, Message> {
     {
         files = files.push(
             column![
-                heading(matches[0].file.display().to_string(), SMALL),
+                inline_path(
+                    matches[0].file.display().to_string(),
+                    tooltip::Position::Bottom
+                ),
                 column(matches.iter().map(|reference| {
                     row![
                         mono(format!("{}:{}", reference.line, reference.column)),
-                        (reference.kind == Kind::History).then(|| badge("History", Tone::Neutral)),
-                        (reference.form == Form::RootRelative)
-                            .then(|| badge("Possible", Tone::Warning)),
+                        (reference.kind == Kind::History).then(|| badge(
+                            Icon::Journal,
+                            "History",
+                            Tone::Neutral
+                        )),
+                        (reference.form == Form::RootRelative).then(|| badge(
+                            Icon::Conflict,
+                            "Possible",
+                            Tone::Warning
+                        )),
                         mono(reference.excerpt.as_str()),
                     ]
                     .spacing(8)
@@ -396,11 +468,10 @@ fn reference_results(report: &Report) -> Element<'_, Message> {
             .map(|(label, paths)| {
                 column![
                     heading(format!("{label} ({})", paths.len()), SMALL),
-                    column(
-                        paths
-                            .iter()
-                            .map(|path| mono(path.display().to_string()).into())
-                    )
+                    column(paths.iter().map(|path| inline_path(
+                        path.display().to_string(),
+                        tooltip::Position::Bottom
+                    )))
                     .spacing(4),
                 ]
                 .spacing(4)
@@ -408,19 +479,24 @@ fn reference_results(report: &Report) -> Element<'_, Message> {
             }),
     )
     .spacing(8);
-    column![caption(summary, SMALL), scan_issues, files]
-        .spacing(8)
-        .into()
+    column![
+        caption(summary, SMALL),
+        report
+            .references
+            .is_empty()
+            .then(|| empty("No references found.", SMALL)),
+        scan_issues,
+        files
+    ]
+    .spacing(8)
+    .into()
 }
 
-fn count(label: &'static str, count: u32) -> Element<'static, Message> {
+fn count(icon: Icon, label: &'static str, count: u32, tone: Tone) -> Element<'static, Message> {
     badge(
+        icon,
         format!("{label} {count}"),
-        if count > 0 && label == "Conflicts" {
-            Tone::Danger
-        } else {
-            Tone::Neutral
-        },
+        if count > 0 { tone } else { Tone::Neutral },
     )
 }
 
@@ -431,14 +507,15 @@ fn section<'a>(label: &'static str, content: Element<'a, Message>) -> Element<'a
         .into()
 }
 
-fn field<'a>(
-    label: &'static str,
-    value: impl iced::widget::text::IntoFragment<'a>,
-) -> Element<'a, Message> {
-    row![caption(label, SMALL).width(104), mono(value).width(Fill)]
-        .spacing(8)
-        .width(Fill)
-        .into()
+fn field<'a>(label: &'static str, value: impl Into<String>) -> Element<'a, Message> {
+    row![
+        caption(label, SMALL).width(104),
+        inline_path(value, tooltip::Position::Bottom),
+    ]
+    .align_y(Vertical::Center)
+    .spacing(8)
+    .width(Fill)
+    .into()
 }
 
 fn marker_label(marker: &Marker) -> &'static str {

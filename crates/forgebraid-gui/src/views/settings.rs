@@ -1,35 +1,83 @@
 use std::path::{Path, PathBuf};
 
 use iced::alignment::Vertical;
-use iced::widget::{checkbox, column, container, pick_list, row, scrollable, space};
+use iced::widget::{checkbox, column, container, pick_list, row, space, tooltip};
 use iced::{Element, Fill, Font};
 
 use crate::app::{
-    App, EDITOR_INPUT, ListField, Message, Settings, SettingsMessage as Edit, TextField,
-    ToggleField,
+    App, DiscardTarget, EDITOR_INPUT, ListField, Message, Pending, Settings,
+    SettingsMessage as Edit, TextField, ToggleField,
 };
 use crate::theme::ThemeChoice;
 
 use super::design::*;
 
 pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
+    if let Some(target) = draft.discard {
+        let close_window = matches!(target, DiscardTarget::Window(_));
+        return container(
+            column![
+                row![
+                    Icon::Conflict.draw(TITLE, |theme| theme.extended_palette().warning.base.color),
+                    heading("Discard unsaved settings?", TITLE)
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+                caption(
+                    if close_window {
+                        "Your settings edits will be lost when the window closes."
+                    } else {
+                        "Your settings edits will be lost when you leave Settings."
+                    },
+                    BODY,
+                ),
+                row![
+                    action(Icon::Back, "Keep editing")
+                        .style(primary)
+                        .on_press(Message::Settings(Edit::KeepEditing)),
+                    action(
+                        Icon::Remove,
+                        if close_window {
+                            "Discard and close"
+                        } else {
+                            "Discard changes"
+                        }
+                    )
+                    .style(destructive)
+                    .on_press(Message::Settings(Edit::Discard)),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12)
+            .padding(24),
+        )
+        .center(Fill)
+        .into();
+    }
+
     let config = &draft.config;
     let path = draft
         .path
         .as_deref()
         .map_or_else(|| "No config path".into(), path_text);
     let edit = draft.editable();
+    let idle = draft.pending == Pending::Idle;
     let reference_roots = config.reference_roots.as_ref();
-    let project_hint = app
-        .root_override()
-        .map(|path| mono(format!("This launch uses --root {}", path.display())));
+    let project_hint = app.root_override().map(|path| {
+        inline_path(
+            format!("This launch uses --root {}", path.display()),
+            tooltip::Position::Bottom,
+        )
+    });
     let theme = pick_list(
         ThemeChoice::options(app.theme_file.is_some()),
         Some(app.theme_choice),
         Message::Theme,
     )
     .text_size(SMALL)
-    .padding([4, 8]);
+    .text_line_height(PICKER_LINE)
+    .style(picker_style)
+    .padding([8, 8]);
     let body = column![
         group("Appearance", row![heading("Theme", BODY), theme]
             .spacing(12).align_y(Vertical::Center).into()),
@@ -71,10 +119,13 @@ pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
             row![
                 heading("Settings", TITLE),
                 space::horizontal(),
-                action("Revert").on_press(Message::Settings(Edit::Revert)),
-                action("Cancel").on_press(Message::Settings(Edit::Cancel)),
-                action("Save")
-                    .style(primary)
+                header_action(Icon::Rollback, "Revert")
+                    .on_press_maybe(idle.then_some(Message::Settings(Edit::Revert))),
+                header_action(Icon::Back, "Cancel").on_press_maybe(
+                    (draft.pending != Pending::Saving).then_some(Message::Settings(Edit::Cancel))
+                ),
+                header_action(Icon::Save, "Save")
+                    .style(primary_header)
                     .on_press_maybe(draft.can_save().then_some(Message::Settings(Edit::Save))),
             ]
             .spacing(8)
@@ -84,19 +135,35 @@ pub(super) fn view<'a>(app: &App, draft: &'a Settings) -> Element<'a, Message> {
         .padding([8, 16])
         .style(surface),
         separator(),
-        scrollable(
+        scroll_area(
             container(
                 column![
-                    mono(path),
+                    inline_path(path, tooltip::Position::Bottom),
+                    match draft.pending {
+                        Pending::Idle => None,
+                        Pending::Loading =>
+                            Some(status_line(Icon::Pending, "Loading settings…", BODY)),
+                        Pending::Saving =>
+                            Some(status_line(Icon::Pending, "Saving settings…", BODY)),
+                    },
                     draft
                         .error
                         .as_ref()
-                        .map(|error| notice("Config file", error)),
-                    (!edit && draft.path.is_some()).then(|| caption(
+                        .map(|error| error_notice("Config file", error)),
+                    draft.changed_on_disk.then(|| action(
+                        Icon::Refresh,
+                        "Reload and keep my edits"
+                    )
+                    .on_press_maybe(idle.then_some(Message::Settings(Edit::ReloadKeepEdits)))),
+                    draft
+                        .validation_error
+                        .as_ref()
+                        .map(|error| error_notice("Settings check failed", error)),
+                    (!edit && idle && draft.path.is_some()).then(|| caption(
                         "Check the config file, then select Revert to reload it.",
                         SMALL
                     )),
-                    body,
+                    (draft.pending != Pending::Loading).then_some(body),
                 ]
                 .spacing(16)
             )
@@ -176,7 +243,7 @@ fn list<'a>(
         }
         row![
             entry,
-            action("Remove")
+            action(Icon::Remove, "Remove")
                 .on_press_maybe(edit.then_some(Message::Settings(Edit::Remove(field, index)))),
         ]
         .spacing(8)
@@ -188,7 +255,8 @@ fn list<'a>(
         row![
             heading(label, BODY),
             space::horizontal(),
-            action("Add").on_press_maybe(edit.then_some(Message::Settings(Edit::Add(field)))),
+            action(Icon::Stage, "Add")
+                .on_press_maybe(edit.then_some(Message::Settings(Edit::Add(field)))),
         ]
         .align_y(Vertical::Center),
         caption(placeholder, SMALL),
@@ -200,29 +268,25 @@ fn list<'a>(
 }
 
 fn issues<'a>(draft: &'a Settings, key: &'static str) -> Element<'a, Message> {
-    column(
-        draft
-            .problems
-            .iter()
-            .filter(|problem| problem.key == key)
-            .map(|problem| {
-                container(
-                    iced::widget::text(&problem.message)
-                        .font(Font::MONOSPACE)
-                        .size(SMALL)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                )
-                .padding([4, 8])
-                .width(Fill)
-                .style(|theme| {
-                    let pair = Tone::Danger.pair(theme);
-                    container::Style::default()
-                        .background(pair.color)
-                        .color(pair.text)
-                })
-                .into()
-            }),
-    )
+    column(draft.problems_for(key).map(|problem| {
+        container(
+            row![
+                Icon::Conflict.draw(BODY, |theme| Tone::Warning.pair(theme).text),
+                mono(problem),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+        )
+        .padding([4, 8])
+        .width(Fill)
+        .style(|theme| {
+            let pair = Tone::Warning.pair(theme);
+            container::Style::default()
+                .background(pair.color)
+                .color(pair.text)
+        })
+        .into()
+    }))
     .spacing(4)
     .into()
 }

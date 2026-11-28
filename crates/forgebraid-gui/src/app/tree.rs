@@ -2,7 +2,7 @@ use super::*;
 
 use forgebraid_core::tree::NodeKind;
 use iced::event::Status;
-use iced::keyboard::{Event as KeyEvent, Key, key::Named};
+use iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
 use iced::widget::{operation, scrollable};
 
 pub const SEARCH: &str = "project-search";
@@ -26,6 +26,7 @@ pub struct TreeState {
     collapsed: HashSet<PathBuf>,
     filter_collapsed: HashSet<PathBuf>,
     pub cursor: Option<PathBuf>,
+    pub keyboard: bool,
     viewport: Option<scrollable::Viewport>,
 }
 
@@ -187,12 +188,14 @@ impl App {
         }
         let (node, _) = rows[index];
         self.tree_state.cursor = Some(node.relative.clone());
+        self.tree_state.keyboard = pressed.is_none();
         let scroll = if pressed.is_none() {
             self.tree_state.reveal_row(index)
         } else {
             Task::none()
         };
         if matches!(action, TreeAction::AcceptSearch) {
+            // The scrollable cannot take focus, so this only unfocuses the search input.
             return Task::batch([scroll, operation::focus(LIST_SCROLL)]);
         }
         if select && let NodeKind::Project(project) = node.kind {
@@ -211,7 +214,7 @@ pub(super) fn keyboard_message(
     let iced::Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) = event else {
         return None;
     };
-    if modifiers.command() && key.as_ref() == Key::Character("f") {
+    if modifiers == Modifiers::COMMAND && key.as_ref() == Key::Character("f") {
         return Some(Message::FocusSearch);
     }
     if status != Status::Ignored || !modifiers.is_empty() {
@@ -226,4 +229,59 @@ pub(super) fn keyboard_message(
         _ => return None,
     };
     Some(Message::Tree(action))
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::keyboard::{Location, key::Code, key::Physical};
+
+    use super::*;
+
+    fn press(key: Key, code: Code, modifiers: Modifiers, status: Status) -> Option<Message> {
+        keyboard_message(
+            iced::Event::Keyboard(KeyEvent::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: Physical::Code(code),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            }),
+            status,
+            window::Id::unique(),
+        )
+    }
+
+    #[test]
+    fn tree_shortcuts_ignore_captured_navigation_and_modified_keys() {
+        let down = |modifiers, status| {
+            press(
+                Key::Named(Named::ArrowDown),
+                Code::ArrowDown,
+                modifiers,
+                status,
+            )
+        };
+        assert!(matches!(
+            down(Modifiers::empty(), Status::Ignored),
+            Some(Message::Tree(TreeAction::Down))
+        ));
+        assert!(down(Modifiers::empty(), Status::Captured).is_none());
+        assert!(down(Modifiers::SHIFT, Status::Ignored).is_none());
+        let find = |modifiers| {
+            press(
+                Key::Character("f".into()),
+                Code::KeyF,
+                modifiers,
+                Status::Captured,
+            )
+        };
+        assert!(matches!(
+            find(Modifiers::COMMAND),
+            Some(Message::FocusSearch)
+        ));
+        assert!(find(Modifiers::COMMAND | Modifiers::ALT).is_none());
+        assert!(find(Modifiers::empty()).is_none());
+    }
 }

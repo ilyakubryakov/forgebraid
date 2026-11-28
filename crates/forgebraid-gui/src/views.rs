@@ -1,4 +1,5 @@
 mod design;
+mod icons;
 mod management;
 mod project;
 mod settings;
@@ -7,9 +8,7 @@ use forgebraid_core::agents::Agent;
 use forgebraid_core::tree::{Node, NodeKind};
 use iced::alignment::Vertical;
 use iced::widget::text::Wrapping;
-use iced::widget::{
-    button, column, container, pick_list, row, rule, scrollable, space, text, tooltip,
-};
+use iced::widget::{button, column, container, pick_list, row, rule, space, text, tooltip};
 use iced::{Element, Fill, Padding, Shrink};
 
 use crate::app::{App, LIST_SCROLL, Message, SEARCH, SettingsMessage, TREE_ROW_HEIGHT, TreeAction};
@@ -25,7 +24,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
         let blocks_close = app.blocks_close();
         return container(
             column![
-                heading(if running.is_empty() { "Operations finished" } else { "Operations are still running" }, TITLE),
+                row![
+                    (if running.is_empty() { Icon::Verify } else { Icon::Pending }).draw(TITLE, foreground),
+                    heading(if running.is_empty() { "Operations finished" } else { "Operations are still running" }, TITLE),
+                ].spacing(8).align_y(Vertical::Center),
                 (!running.is_empty()).then(|| caption(
                     if blocks_close {
                         "Wait for the operation to finish before closing ForgeBraid."
@@ -36,8 +38,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 )),
                 column(running.iter().cloned().map(|operation| mono(operation).into())).spacing(4),
                 row![
-                    action("Keep window open").style(primary).on_press(Message::WaitForOperations),
-                    (!blocks_close).then(|| action(if running.is_empty() { "Close window" } else { "Close anyway" })
+                    action(Icon::Back, "Keep window open").style(primary).on_press(Message::WaitForOperations),
+                    (!blocks_close).then(|| action(Icon::Close, if running.is_empty() { "Close window" } else { "Close anyway" })
                         .on_press(Message::CloseAnyway(id))),
                 ]
                 .spacing(8),
@@ -73,22 +75,26 @@ fn toolbar(app: &App) -> Element<'_, Message> {
         row![
             heading("ForgeBraid", SECTION),
             space::horizontal(),
-            action("New project")
-                .style(primary)
+            header_action(Icon::New, "New project")
+                .style(primary_header)
                 .on_press_maybe(app.snapshot.as_ref().map(|_| Message::Manage(Manage::New))),
-            action("Adopt folder").on_press_maybe(
+            header_action(Icon::Adopt, "Adopt folder").on_press_maybe(
                 app.snapshot
                     .as_ref()
                     .map(|_| Message::Manage(Manage::Adopt))
             ),
-            action("Journal").on_press(Message::Manage(Manage::Journal)),
-            action("Builds").on_press(Message::Manage(Manage::Builds)),
-            action("⚙ Settings").on_press(Message::Settings(SettingsMessage::Open)),
-            action(if app.scanning {
-                "Scanning…"
-            } else {
-                "Refresh"
-            })
+            header_action(Icon::Journal, "Journal").on_press(Message::Manage(Manage::Journal)),
+            header_action(Icon::Build, "Builds").on_press(Message::Manage(Manage::Builds)),
+            header_action(Icon::Settings, "Settings")
+                .on_press(Message::Settings(SettingsMessage::Open)),
+            header_action(
+                Icon::Refresh,
+                if app.scanning {
+                    "Scanning…"
+                } else {
+                    "Refresh"
+                }
+            )
             .on_press_maybe(app.can_refresh().then_some(Message::Refresh)),
         ]
         .align_y(Vertical::Center)
@@ -105,10 +111,12 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         row![
             heading("Projects", BODY),
             space::horizontal(),
-            caption(
-                format!("{} / {}", app.visible_count(), app.projects().len()),
-                SMALL
-            ),
+            text(format!(
+                "{} / {}",
+                app.visible_count(),
+                app.projects().len()
+            ))
+            .size(SMALL),
         ]
         .align_y(Vertical::Center),
         input("Search projects", &app.filters.search)
@@ -117,29 +125,39 @@ fn sidebar(app: &App) -> Element<'_, Message> {
             .on_submit(Message::Tree(TreeAction::AcceptSearch)),
         row![
             chip(
+                Icon::All,
                 "All",
                 app.filters.kind == ProjectKind::All,
                 Message::Kind(ProjectKind::All)
             ),
             chip(
+                Icon::Personal,
                 "Personal",
                 app.filters.kind == ProjectKind::Personal,
                 Message::Kind(ProjectKind::Personal)
             ),
             chip(
+                Icon::Work,
                 "Work",
                 app.filters.kind == ProjectKind::Work,
                 Message::Kind(ProjectKind::Work)
             ),
             space::horizontal(),
-            chip("Filters", app.filter_options, Message::FilterOptions),
+            chip(
+                Icon::Filters,
+                "Filters",
+                app.filter_options,
+                Message::FilterOptions
+            ),
         ]
         .align_y(Vertical::Center)
-        .spacing(4),
+        .spacing(4)
+        .wrap(),
         app.filter_options.then(|| filter_options(app)),
-        app.filters
-            .is_active()
-            .then(|| action("Clear filters").on_press(Message::ClearFilters)),
+        app.filters.is_active().then(|| {
+            labeled_action(Icon::Close, "Clear filters", BODY, Face::Panel)
+                .on_press(Message::ClearFilters)
+        }),
     ]
     .spacing(8);
     let tree: Element<'_, Message> = if app.visible_count() == 0 {
@@ -152,7 +170,20 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         } else {
             "Add a project or choose a different projects folder."
         };
-        container(caption(label, SMALL)).padding(12).into()
+        container(status_line_on(
+            Face::Panel,
+            if app.scanning {
+                Icon::Pending
+            } else if app.scan_error.is_some() {
+                Icon::Error
+            } else {
+                Icon::Empty
+            },
+            label,
+            SMALL,
+        ))
+        .padding(12)
+        .into()
     } else {
         let rows = app.tree_state.rows(&app.tree, app.filters.is_active());
         column(
@@ -171,7 +202,7 @@ fn sidebar(app: &App) -> Element<'_, Message> {
     container(column![
         container(filters).padding(12).width(Fill),
         separator(),
-        scrollable(tree)
+        scroll_area(tree)
             .id(LIST_SCROLL)
             .on_scroll(|viewport| Message::Tree(TreeAction::Scroll(viewport)))
             .height(Fill)
@@ -193,7 +224,9 @@ fn filter_options(app: &App) -> Element<'_, Message> {
     )
     .width(Fill)
     .text_size(SMALL)
-    .padding([4, 8]);
+    .text_line_height(PICKER_LINE)
+    .style(picker_style)
+    .padding([8, 8]);
     let host = pick_list(
         app.hosts.as_slice(),
         Some(&app.filters.hosting),
@@ -201,12 +234,19 @@ fn filter_options(app: &App) -> Element<'_, Message> {
     )
     .width(Fill)
     .text_size(SMALL)
-    .padding([4, 8]);
+    .text_line_height(PICKER_LINE)
+    .style(picker_style)
+    .padding([8, 8]);
     let kinds = row(ProjectKind::ALL
         .into_iter()
         .filter(|kind| matches!(kind, ProjectKind::Local | ProjectKind::NoGit))
         .map(|kind| {
             chip(
+                if kind == ProjectKind::Local {
+                    Icon::Local
+                } else {
+                    Icon::Folder
+                },
                 kind.to_string(),
                 app.filters.kind == kind,
                 Message::Kind(kind),
@@ -215,13 +255,30 @@ fn filter_options(app: &App) -> Element<'_, Message> {
         }));
     let git = row(GitFilter::ALL.into_iter().map(|filter| {
         let active = app.filters.git(filter);
-        chip(filter.label(), active, Message::GitFilter(filter, !active)).into()
+        let icon = match filter {
+            GitFilter::Dirty => Icon::Dirty,
+            GitFilter::AheadOrBehind => Icon::Git,
+            GitFilter::NoUpstream | GitFilter::UpstreamGone => Icon::RemoteGone,
+        };
+        chip(
+            icon,
+            filter.label(),
+            active,
+            Message::GitFilter(filter, !active),
+        )
+        .into()
     }))
     .spacing(4)
     .wrap();
     let agents = row(Agent::ALL.into_iter().map(|agent| {
         let active = app.filters.agents.contains(&agent);
-        chip(agent.name(), active, Message::Agent(agent, !active)).into()
+        chip(
+            Icon::Agent,
+            agent.name(),
+            active,
+            Message::Agent(agent, !active),
+        )
+        .into()
     }))
     .spacing(4)
     .wrap();
@@ -231,13 +288,14 @@ fn filter_options(app: &App) -> Element<'_, Message> {
 }
 
 fn chip<'a>(
+    icon: Icon,
     label: impl iced::widget::text::IntoFragment<'a>,
     active: bool,
     message: Message,
 ) -> button::Button<'a, Message> {
-    action(label)
-        .padding([4, 8])
-        .style(move |theme, status| selectable(theme, status, active))
+    labeled_action(icon, label, BODY, Face::Panel.selected(active))
+        .padding([0, 5])
+        .height(TREE_ROW_HEIGHT)
         .on_press(message)
 }
 
@@ -250,23 +308,36 @@ fn tree_row<'a>(app: &App, node: &'a Node, depth: usize) -> Element<'a, Message>
         app.selected()
             .is_some_and(|current| current.path == project.path)
     });
-    let cursor = app.tree_state.cursor.as_ref() == Some(&node.relative);
+    let cursor = app.tree_state.keyboard && app.tree_state.cursor.as_ref() == Some(&node.relative);
+    let face = Face::Panel.selected(selected);
     let expanded = app.tree_state.is_expanded(node, app.filters.is_active());
     let branch = !node.children.is_empty();
     let indicator: Element<'a, Message> = if branch {
-        action(if expanded { "▾" } else { "▸" })
-            .padding(0)
-            .width(24)
-            .height(Fill)
-            .on_press(Message::Tree(TreeAction::Toggle(node.relative.clone())))
-            .into()
+        icon_action(
+            if expanded {
+                Icon::Expanded
+            } else {
+                Icon::Collapsed
+            },
+            if expanded { "Collapse" } else { "Expand" },
+            Message::Tree(TreeAction::Toggle(node.relative.clone())),
+            TREE_ROW_HEIGHT,
+            face,
+        )
     } else {
-        space::horizontal().width(24).into()
+        space::horizontal().width(TREE_ROW_HEIGHT).into()
     };
-    let glyph = match node.kind {
-        NodeKind::Folder => "□",
-        NodeKind::Group(_) => "▦",
-        NodeKind::Project(_) => "◇",
+    let icon = match node.kind {
+        NodeKind::Folder if expanded => Icon::FolderOpen,
+        NodeKind::Folder => Icon::Folder,
+        NodeKind::Group(_) => Icon::Group,
+        NodeKind::Project(_)
+            if project
+                .is_some_and(|project| project.git.is_some() && project.nested_in.is_some()) =>
+        {
+            Icon::NestedRepo
+        }
+        NodeKind::Project(_) => Icon::Project,
     };
     let label = if matches!(node.kind, NodeKind::Folder) {
         text(&node.name).size(BODY)
@@ -274,25 +345,31 @@ fn tree_row<'a>(app: &App, node: &'a Node, depth: usize) -> Element<'a, Message>
         heading(&node.name, BODY)
     };
     let content = row![
-        caption(glyph, BODY),
+        icon.draw(BODY, move |theme| face.foreground(theme)),
         container(label.wrapping(Wrapping::None))
             .width(Fill)
             .clip(true),
-        (branch && (project.is_none() || !expanded)).then(|| mono(node.projects.to_string())),
+        (branch && (project.is_none() || !expanded)).then(|| mono_text(node.projects.to_string())),
         project
             .filter(|project| ProjectKind::of(project) == ProjectKind::Work)
-            .map(|_| badge("Work", Tone::Warning)),
+            .map(|_| badge(Icon::Work, "Work", Tone::Warning)),
     ]
     .spacing(8)
+    .height(Fill)
     .align_y(Vertical::Center);
     let item = button(content)
         .padding([0, 8])
         .height(Fill)
         .width(Fill)
         .clip(true)
-        .style(move |theme, status| selectable(theme, status, selected))
+        .style(move |theme, status| face.button(theme, status))
         .on_press(Message::Tree(TreeAction::Click(node.relative.clone())));
-    let rail: Element<'a, Message> = if cursor || selected && app.tree_state.cursor.is_none() {
+    let item = with_hint(
+        item,
+        mono_text(node.relative.display().to_string()),
+        tooltip::Position::Right,
+    );
+    let rail: Element<'a, Message> = if selected {
         rule::vertical(2).style(accent_rule).into()
     } else {
         space::horizontal().width(2).into()
@@ -308,6 +385,21 @@ fn tree_row<'a>(app: &App, node: &'a Node, depth: usize) -> Element<'a, Message>
         .width(Fill),
     )
     .padding(Padding::ZERO.right(4))
+    .style(move |theme| {
+        let palette = theme.extended_palette();
+        let mut style = container::Style::default();
+        if selected {
+            style = style.background(palette.background.strong.color);
+        }
+        if cursor && !selected {
+            style = style.border(
+                iced::border::rounded(3)
+                    .width(1)
+                    .color(palette.primary.base.color),
+            );
+        }
+        style
+    })
     .into()
 }
 
@@ -316,7 +408,7 @@ fn workspace(app: &App) -> Element<'_, Message> {
         [
             app.scan_error.as_deref().map(|error| {
                 row![
-                    notice(
+                    error_notice(
                         if app.snapshot.is_some() {
                             "Refresh failed"
                         } else {
@@ -324,7 +416,8 @@ fn workspace(app: &App) -> Element<'_, Message> {
                         },
                         error
                     ),
-                    action("Settings").on_press(Message::Settings(SettingsMessage::Open)),
+                    action(Icon::Settings, "Settings")
+                        .on_press(Message::Settings(SettingsMessage::Open)),
                 ]
                 .spacing(8)
                 .into()
@@ -332,14 +425,14 @@ fn workspace(app: &App) -> Element<'_, Message> {
             app.theme_error
                 .as_deref()
                 .filter(|_| app.theme_choice == ThemeChoice::File || app.theme_file.is_none())
-                .map(|error| notice("Theme file", error)),
+                .map(|error| error_notice("Theme file", error)),
             app.startup_notice
                 .as_ref()
                 .map(|message| notice("Build startup", message)),
             app.create_notice.as_ref().map(|error| {
                 row![
                     notice("Project created. Claude memory setup failed.", error),
-                    action("Dismiss").on_press(Message::DismissCreateNotice),
+                    action(Icon::Close, "Dismiss").on_press(Message::DismissCreateNotice),
                 ]
                 .spacing(8)
                 .into()
@@ -359,7 +452,12 @@ fn workspace(app: &App) -> Element<'_, Message> {
             app.tab,
             app.self_source() == Some(selected.path.as_path()),
         ),
-        _ => container(caption(
+        _ => container(status_line(
+            if app.scanning {
+                Icon::Pending
+            } else {
+                Icon::Empty
+            },
             if app.scanning {
                 "Scanning projects…"
             } else {
@@ -371,7 +469,7 @@ fn workspace(app: &App) -> Element<'_, Message> {
         .into(),
     };
     column![
-        container(scrollable(container(alerts).padding([0, 16])).height(Shrink)).max_height(128),
+        container(scroll_area(container(alerts).padding([0, 16])).height(Shrink)).max_height(128),
         details
     ]
     .width(Fill)

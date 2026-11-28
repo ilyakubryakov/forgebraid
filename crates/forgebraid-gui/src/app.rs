@@ -2,7 +2,10 @@ mod operations;
 mod settings;
 mod tree;
 
-pub use settings::{EDITOR_INPUT, ListField, Settings, SettingsMessage, TextField, ToggleField};
+pub use settings::{
+    DiscardTarget, EDITOR_INPUT, ListField, Pending, Settings, SettingsMessage, TextField,
+    ToggleField,
+};
 pub use tree::{SEARCH, TREE_ROW_HEIGHT, TreeAction};
 
 pub use operations::OPERATION_SCROLL;
@@ -57,6 +60,7 @@ pub enum Message {
     Settings(SettingsMessage),
     ClearFilters,
     Select(PathBuf),
+    CopyPath(PathBuf),
     Theme(ThemeChoice),
     ThemeLoaded(Result<Theme, String>),
     Project(PathBuf, ProjectMessage),
@@ -162,6 +166,8 @@ pub struct App {
     pub tab: ProjectTab,
     pub settings: Option<Settings>,
     config_revision: u64,
+    settings_revision: u64,
+    settings_validation: Option<iced::task::Handle>,
     discard_scan: bool,
     placements: Vec<Placement>,
     pub groups: Vec<GroupFilter>,
@@ -228,6 +234,8 @@ impl App {
             tab: ProjectTab::default(),
             settings: None,
             config_revision: 0,
+            settings_revision: 0,
+            settings_validation: None,
             discard_scan: false,
             placements: Vec::new(),
             groups: vec![GroupFilter::All],
@@ -262,6 +270,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::CopyPath(path) => return iced::clipboard::write(path.display().to_string()),
             Message::Refresh => {
                 self.create_notice = None;
                 return self.refresh();
@@ -366,17 +375,17 @@ impl App {
                 return Task::none();
             }
             Message::CloseRequested(id) => {
-                if self.running_operations().is_empty() {
-                    return window::close(id);
-                }
-                self.close_warning = Some(id);
-                return Task::none();
+                return self.request_close(id);
             }
             Message::WaitForOperations => {
                 self.close_warning = None;
                 return Task::none();
             }
             Message::CloseAnyway(id) if self.close_warning == Some(id) && !self.blocks_close() => {
+                if self.confirm_settings_discard(DiscardTarget::Window(id)) {
+                    self.close_warning = None;
+                    return Task::none();
+                }
                 return window::close(id);
             }
             Message::CloseAnyway(_) => return Task::none(),
@@ -466,6 +475,18 @@ impl App {
             .any(|entry| entry.git_busy.is_some() || entry.opening)
     }
 
+    fn request_close(&mut self, id: window::Id) -> Task<Message> {
+        if self.confirm_settings_discard(DiscardTarget::Window(id)) {
+            self.close_warning = None;
+            return Task::none();
+        }
+        if self.running_operations().is_empty() {
+            return window::close(id);
+        }
+        self.close_warning = Some(id);
+        Task::none()
+    }
+
     pub fn running_operations(&self) -> Vec<String> {
         let mut running = self
             .activity
@@ -479,6 +500,9 @@ impl App {
             .collect::<Vec<_>>();
         if let Some(label) = self.management_operation() {
             running.push(label.into());
+        }
+        if self.saving_settings() {
+            running.push("Saving settings".into());
         }
         running.sort();
         running
@@ -1672,12 +1696,184 @@ mod tests {
         let _ = app.update(Message::ClearFilters);
         let _ = app.update(Message::Tree(TreeAction::Click("tools".into())));
         assert_eq!(row_count(&app), 4);
+        assert!(
+            !app.tree_state.keyboard,
+            "a click leaves no keyboard cursor behind"
+        );
         let _ = app.update(Message::Tree(TreeAction::Right));
+        assert!(app.tree_state.keyboard);
         let _ = app.update(Message::Tree(TreeAction::Enter));
         assert_eq!(app.selected().unwrap().path, editor);
         let _ = app.update(Message::Tree(TreeAction::Left));
         let _ = app.update(Message::Tree(TreeAction::Left));
         assert_eq!(row_count(&app), 2);
+    }
+
+    fn task_output(task: Task<Message>) -> Message {
+        use iced::futures::StreamExt;
+        use iced_runtime::Action;
+        use iced_runtime::task::into_stream;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut task = into_stream(task).expect("worker task");
+            match task.next().await {
+                Some(Action::Output(message)) => message,
+                other => panic!("Expected a worker result, got {other:?}"),
+            }
+        })
+    }
+
+    fn edit_settings(app: &mut App, message: SettingsMessage) -> usize {
+        let result = task_output(app.update(Message::Settings(message)));
+        app.update(result).units()
+    }
+
+    #[test]
+    fn settings_conflict_keeps_the_draft_and_reapplies_only_edited_fields() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args = test_args(dir.path());
+        let path = args.default_config.clone().unwrap();
+        fs::write(
+            &path,
+            "tmux_socket = \"original\"\neditor = [\"original-editor\"]\n",
+        )
+        .unwrap();
+        let (mut app, _) = App::new(args, None);
+        edit_settings(&mut app, Edit::Open);
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::TmuxSocket,
+            "local".into(),
+        )));
+
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::Editor,
+            "'original-editor'".into(),
+        )));
+        let external = "# External change\ntmux_socket = \"external\"\neditor = [\"edit\"]\n";
+        fs::write(&path, external).unwrap();
+        edit_settings(&mut app, Edit::Save);
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        let draft = app.settings.as_ref().unwrap();
+        assert_eq!(draft.config.tmux_socket.as_deref(), Some("local"));
+        assert!(
+            draft
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("changed on disk"))
+        );
+        assert!(draft.changed_on_disk);
+        assert_eq!(draft.pending, Pending::Idle);
+
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::TmuxSocket,
+            "local-edited".into(),
+        )));
+        assert!(app.settings.as_ref().unwrap().error.is_none());
+        edit_settings(&mut app, Edit::ReloadKeepEdits);
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        let draft = app.settings.as_ref().unwrap();
+        assert_eq!(draft.config.tmux_socket.as_deref(), Some("local-edited"));
+        assert_eq!(draft.editor, "edit");
+        assert!(!draft.changed_on_disk);
+        assert!(draft.can_save());
+
+        edit_settings(&mut app, Edit::Save);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# External change"));
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.tmux_socket.as_deref(), Some("local-edited"));
+        assert_eq!(config.editor.as_deref().unwrap(), ["edit"]);
+    }
+
+    #[test]
+    fn settings_cancel_and_window_close_confirm_dirty_edits() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args = test_args(dir.path());
+        let path = args.default_config.clone().unwrap();
+        let (mut app, _) = App::new(args, None);
+        edit_settings(&mut app, Edit::Open);
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::Editor,
+            "'incomplete".into(),
+        )));
+
+        let cancel = app.update(Message::Settings(Edit::Cancel));
+        assert_eq!(cancel.units(), 0);
+        assert!(matches!(
+            app.settings.as_ref().unwrap().discard,
+            Some(DiscardTarget::Settings)
+        ));
+        let _ = app.update(Message::Settings(Edit::KeepEditing));
+        assert_eq!(app.settings.as_ref().unwrap().editor, "'incomplete");
+
+        let id = window::Id::unique();
+        assert_eq!(app.update(Message::CloseRequested(id)).units(), 0);
+        assert!(
+            matches!(app.settings.as_ref().unwrap().discard, Some(DiscardTarget::Window(target)) if id == target)
+        );
+        assert_eq!(app.update(Message::Settings(Edit::Discard)).units(), 1);
+        assert!(app.settings.is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn settings_toggles_keep_implicit_defaults_and_guard_empty_reference_lists() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        edit_settings(&mut app, Edit::Open);
+        for field in [ToggleField::LaunchViaShell, ToggleField::EditorInTerminal] {
+            let _ = app.update(Message::Settings(Edit::Toggle(field, false)));
+            assert!(app.settings.as_ref().unwrap().can_save());
+            let _ = app.update(Message::Settings(Edit::Toggle(field, true)));
+            assert!(!app.settings.as_ref().unwrap().can_save());
+        }
+        let _ = app.update(Message::Settings(Edit::Toggle(
+            ToggleField::DefaultReferenceRoots,
+            false,
+        )));
+        let draft = app.settings.as_ref().unwrap();
+        assert!(draft.problems_for("reference_roots").next().is_some());
+        assert!(!draft.can_save());
+        assert_eq!(app.update(Message::Settings(Edit::Save)).units(), 0);
+        let _ = app.update(Message::Settings(Edit::Toggle(
+            ToggleField::DefaultReferenceRoots,
+            true,
+        )));
+        assert_eq!(app.settings.as_ref().unwrap().config, Config::default());
+    }
+
+    #[test]
+    fn settings_results_for_old_revisions_are_ignored() {
+        use SettingsMessage as Edit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let old_load = task_output(app.update(Message::Settings(Edit::Open)));
+        let _ = app.update(Message::Settings(Edit::Cancel));
+        edit_settings(&mut app, Edit::Open);
+        let validation = task_output(app.update(Message::Settings(Edit::Text(
+            TextField::ProjectsRoot,
+            dir.path().join("missing").display().to_string(),
+        ))));
+        let _ = app.update(Message::Settings(Edit::Text(
+            TextField::ProjectsRoot,
+            dir.path().display().to_string(),
+        )));
+        let _ = app.update(old_load);
+        let _ = app.update(validation);
+        let draft = app.settings.as_ref().unwrap();
+        assert_eq!(draft.config.projects_root.as_deref(), Some(dir.path()));
+        assert!(draft.problems_for("projects_root").next().is_none());
     }
 
     #[test]
@@ -1690,7 +1886,7 @@ mod tests {
         fs::write(&path, original).unwrap();
         let (mut app, _) = App::new(test_args(dir.path()), None);
         test_scan(&mut app);
-        let _ = app.update(Message::Settings(Edit::Open));
+        edit_settings(&mut app, Edit::Open);
         let _ = app.update(Message::Settings(Edit::Text(
             TextField::TmuxSocket,
             "other".into(),
@@ -1704,7 +1900,7 @@ mod tests {
                 "command 'unfinished".into(),
             )));
             let draft = app.settings.as_ref().unwrap();
-            assert!(draft.problems.iter().any(|problem| problem.key == key));
+            assert!(draft.problems_for(key).next().is_some());
             assert!(!draft.can_save());
             assert_eq!(app.update(Message::Settings(Edit::Save)).units(), 0);
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -1715,7 +1911,7 @@ mod tests {
             assert!(app.settings.as_ref().unwrap().can_save());
         }
 
-        let _ = app.update(Message::Settings(Edit::Revert));
+        edit_settings(&mut app, Edit::Revert);
         let draft = app.settings.as_ref().unwrap();
         assert_eq!(draft.config.tmux_socket.as_deref(), Some("coding"));
         assert!(!draft.can_save());
@@ -1750,7 +1946,7 @@ mod tests {
         let prior = app.snapshot.clone().unwrap();
 
         let _ = app.update(Message::Refresh);
-        let _ = app.update(Message::Settings(Edit::Open));
+        edit_settings(&mut app, Edit::Open);
         assert_eq!(app.settings.as_ref().unwrap().path.as_ref(), Some(&path));
         let _ = app.update(Message::Settings(Edit::Text(
             TextField::ProjectsRoot,
@@ -1766,7 +1962,7 @@ mod tests {
             0,
             "github.com/alice".into(),
         )));
-        let _ = app.update(Message::Settings(Edit::Save));
+        edit_settings(&mut app, Edit::Save);
         assert!(app.settings.is_none());
         assert!(app.scanning);
         let written = fs::read_to_string(&path).unwrap();
@@ -1790,14 +1986,22 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_personal_remote_reclassifies_projects_and_invalidates_old_reference_results() {
+    fn saving_during_a_scan_reclassifies_the_unchanged_root_and_discards_stale_results() {
         use SettingsMessage as Edit;
         use forgebraid_core::git::{CheckoutKind, GitState, Remote};
         use forgebraid_core::remote::{Ownership, RemoteLocation};
 
         let dir = tempfile::tempdir().unwrap();
         let project = marked_project(dir.path(), "tool");
-        let (mut app, _) = App::new(test_args(dir.path()), None);
+        let mut args = test_args(dir.path());
+        args.root = None;
+        Config {
+            projects_root: Some(dir.path().to_owned()),
+            ..Config::default()
+        }
+        .save(args.default_config.as_deref().unwrap())
+        .unwrap();
+        let (mut app, _) = App::new(args, None);
         let mut snapshot = load_catalogue(app.args.clone()).unwrap();
         let url = "https://example.org/alice/tool.git";
         snapshot.catalogue.projects[0].git = Some(GitState {
@@ -1814,20 +2018,23 @@ mod tests {
             errors: Vec::new(),
         });
         snapshot.catalogue.projects[0].ownership = Some(Ownership::Work);
-        let _ = app.update(Message::Scanned(Ok(Arc::new(snapshot))));
+        let prior = Arc::new(snapshot);
+        let _ = app.update(Message::Scanned(Ok(prior.clone())));
         let _ = app.update(Message::Kind(ProjectKind::Work));
+        let _ = app.update(Message::Refresh);
+        assert!(app.scanning);
         let _ = app.update(Message::Project(
             project.clone(),
             ProjectMessage::FindReferences,
         ));
-        let _ = app.update(Message::Settings(Edit::Open));
+        edit_settings(&mut app, Edit::Open);
         let _ = app.update(Message::Settings(Edit::Add(ListField::PersonalRemotes)));
         let _ = app.update(Message::Settings(Edit::Item(
             ListField::PersonalRemotes,
             0,
             "example.org/alice".into(),
         )));
-        let _ = app.update(Message::Settings(Edit::Save));
+        edit_settings(&mut app, Edit::Save);
 
         assert_eq!(ProjectKind::of(&app.projects()[0]), ProjectKind::Personal);
         assert_eq!(app.visible_count(), 0);
@@ -1838,6 +2045,17 @@ mod tests {
             Err("Old search".into()),
         ));
         assert!(app.activity(&project).references.is_none());
+
+        let fresh_scan = app.update(Message::Scanned(Ok(prior)));
+        assert!(app.scanning);
+        assert_eq!(ProjectKind::of(&app.projects()[0]), ProjectKind::Personal);
+        let fresh = task_output(fresh_scan);
+        let _ = app.update(fresh);
+        assert!(!app.scanning);
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().config.personal_remotes,
+            ["example.org/alice"]
+        );
     }
 
     #[test]
@@ -1856,7 +2074,7 @@ mod tests {
         .unwrap();
         let (mut app, _) = App::new(args, None);
         test_scan(&mut app);
-        let _ = app.update(Message::Settings(Edit::Open));
+        edit_settings(&mut app, Edit::Open);
         for enabled in [true, false] {
             let _ = app.update(Message::Settings(Edit::Toggle(
                 ToggleField::DefaultReferenceRoots,
@@ -1870,12 +2088,7 @@ mod tests {
         );
         let _ = app.update(Message::Settings(Edit::Add(ListField::ReferenceRoots)));
         let draft = app.settings.as_ref().unwrap();
-        assert!(
-            draft
-                .problems
-                .iter()
-                .any(|problem| problem.key == "reference_roots")
-        );
+        assert!(draft.problems_for("reference_roots").next().is_some());
         assert!(!draft.can_save());
     }
 
@@ -1901,14 +2114,14 @@ mod tests {
             Some(project_actions::OpenError::EditorNotConfigured)
         ));
         assert!(!app.activity(&project).opening);
-        let focus = app.update(Message::Settings(SettingsMessage::OpenEditor));
+        let focus = edit_settings(&mut app, SettingsMessage::OpenEditor);
         assert!(app.settings.as_ref().unwrap().editable());
-        assert!(focus.units() > 0);
+        assert_eq!(focus, 2);
         let _ = app.update(Message::Settings(SettingsMessage::Text(
             TextField::Editor,
             "edit".into(),
         )));
-        let _ = app.update(Message::Settings(SettingsMessage::Save));
+        edit_settings(&mut app, SettingsMessage::Save);
         let _ = app.update(Message::OpenFinished(
             project.clone(),
             0,

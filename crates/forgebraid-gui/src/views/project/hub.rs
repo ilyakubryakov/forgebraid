@@ -7,7 +7,7 @@ use forgebraid_core::hub::Attribution;
 use forgebraid_core::hub::instructions::{Relation, Scope, Via};
 use forgebraid_core::hub::launch::LaunchPlan;
 use forgebraid_core::hub::memory::{Location, MemoryReport, Problem};
-use iced::widget::{button, checkbox, column, container, row, scrollable, tooltip};
+use iced::widget::{button, checkbox, column, row, tooltip};
 use iced::{Element, Fill};
 
 use crate::agent_hub::{HubReport, OpenRequest};
@@ -27,6 +27,13 @@ pub(super) fn panel<'a>(
     let load = action_button(
         path,
         if hub.loading {
+            Icon::Pending
+        } else if hub.report.is_some() {
+            Icon::Refresh
+        } else {
+            Icon::Agent
+        },
+        if hub.loading {
             "Loading agent hub…"
         } else if hub.report.is_some() {
             "Refresh agent hub"
@@ -39,9 +46,19 @@ pub(super) fn panel<'a>(
         column![
             notice("Work project", request.description()),
             row![
-                action_button(path, "Confirm", Some(ProjectMessage::ConfirmOpen(*id)))
-                    .style(primary),
-                action_button(path, "Cancel", Some(ProjectMessage::CancelOpen)),
+                action_button(
+                    path,
+                    Icon::Confirm,
+                    "Confirm",
+                    Some(ProjectMessage::ConfirmOpen(*id))
+                )
+                .style(primary),
+                action_button(
+                    path,
+                    Icon::Close,
+                    "Cancel",
+                    Some(ProjectMessage::CancelOpen)
+                ),
             ]
             .spacing(8),
         ]
@@ -79,7 +96,7 @@ pub(super) fn panel<'a>(
             .spacing(12)
             .into()
         }
-        Err(error) => notice("Could not load agent hub", error),
+        Err(error) => error_notice("Could not load agent hub", error),
     });
     section(
         "Agent hub",
@@ -125,19 +142,20 @@ fn agent_panel<'a>(
             .spacing(4);
             column![
                 row![
-                    badge(scope, Tone::Neutral),
-                    mono(
+                    badge(Icon::File, scope, Tone::Neutral),
+                    inline_path(
                         file.path
                             .strip_prefix(&contained)
                             .unwrap_or(&file.path)
                             .display()
-                            .to_string()
-                    )
-                    .width(Fill),
+                            .to_string(),
+                        tooltip::Position::Bottom,
+                    ),
                     edit_button(&contained, &file.path, enabled),
                 ]
-                .spacing(4)
-                .wrap(),
+                .spacing(8)
+                .align_y(iced::Center)
+                .width(Fill),
                 imports,
             ]
             .spacing(4)
@@ -177,7 +195,7 @@ fn agent_panel<'a>(
             process
                 .cwd
                 .as_ref()
-                .map(|cwd| mono(cwd.display().to_string())),
+                .map(|cwd| inline_path(cwd.display().to_string(), tooltip::Position::Bottom)),
         ]
         .spacing(4)
         .into()
@@ -222,6 +240,11 @@ fn agent_panel<'a>(
                 row![
                     heading(display_error(title), BODY).width(Fill),
                     badge(
+                        if session.live.is_some() {
+                            Icon::Terminal
+                        } else {
+                            Icon::Journal
+                        },
                         status,
                         if session.live.is_some() {
                             Tone::Success
@@ -231,25 +254,31 @@ fn agent_panel<'a>(
                     ),
                 ]
                 .spacing(8)
-                .wrap(),
+                .align_y(iced::Center),
                 caption(display_error(details), SMALL),
                 session
                     .cwd
                     .as_ref()
                     .filter(|cwd| cwd.as_path() != path)
-                    .map(|cwd| mono(cwd.display().to_string())),
+                    .map(|cwd| inline_path(cwd.display().to_string(), tooltip::Position::Bottom)),
             ]
             .spacing(4)
             .width(Fill),
-            launch_button(path, "Resume", report.resume_plan(index), enabled),
+            launch_button(
+                path,
+                Icon::Resume,
+                "Resume",
+                report.resume_plan(index),
+                enabled
+            ),
         ]
         .spacing(8)
-        .wrap()
+        .width(Fill)
         .into()
     }))
     .spacing(8);
     let session_content: Element<'_, Message> = if sessions.len() > 6 {
-        scrollable(session_rows).height(250).width(Fill).into()
+        scroll_area(session_rows).height(250).width(Fill).into()
     } else {
         session_rows.into()
     };
@@ -258,6 +287,7 @@ fn agent_panel<'a>(
             heading(agent.name(), SECTION).width(Fill),
             launch_button(
                 path,
+                Icon::Terminal,
                 "New session",
                 report
                     .new_sessions
@@ -267,7 +297,7 @@ fn agent_panel<'a>(
             ),
         ]
         .spacing(8)
-        .wrap(),
+        .align_y(iced::Center),
         status.and_then(|status| status
             .trust_level
             .as_deref()
@@ -277,9 +307,9 @@ fn agent_panel<'a>(
                 SMALL
             )))),
         if status.is_some_and(|status| status.configured) {
-            badge("Configured", Tone::Success)
+            badge(Icon::Verify, "Configured", Tone::Success)
         } else {
-            caption("No configuration detected", SMALL).into()
+            empty("No configuration detected", SMALL)
         },
         heading("Instruction files", SMALL),
         (!report
@@ -287,12 +317,12 @@ fn agent_panel<'a>(
             .files
             .iter()
             .any(|file| file.agents.contains(&agent)))
-        .then(|| caption("No instruction files found.", SMALL)),
+        .then(|| empty("No instruction files found.", SMALL)),
         files,
         heading("Sessions", SMALL),
         sessions
             .is_empty()
-            .then(|| caption("No matching sessions.", SMALL)),
+            .then(|| empty("No matching sessions.", SMALL)),
         standalone,
         session_content,
     ]
@@ -314,6 +344,7 @@ fn live_status(status: Option<&str>, attached: Option<bool>) -> String {
 
 fn launch_button(
     path: &Path,
+    icon: Icon,
     label: &'static str,
     plan: Option<Result<&Arc<LaunchPlan>, &str>>,
     enabled: bool,
@@ -322,7 +353,7 @@ fn launch_button(
         .and_then(Result::ok)
         .filter(|_| enabled)
         .map(|plan| ProjectMessage::HubOpen(OpenRequest::Launch(Arc::clone(plan))));
-    let button = action_button(path, label, request);
+    let button = action_button(path, icon, label, request);
     let preview = match plan {
         Some(Ok(plan)) => display_error(
             plan.argv
@@ -334,18 +365,13 @@ fn launch_button(
         Some(Err(error)) => display_error(error),
         None => "No launch plan available.".into(),
     };
-    tooltip(
-        button,
-        container(mono(preview)).max_width(560).padding(6),
-        tooltip::Position::Bottom,
-    )
-    .style(surface)
-    .into()
+    with_hint(button, mono_text(preview), tooltip::Position::Bottom)
 }
 
 fn edit_button(path: &Path, file: &Path, enabled: bool) -> button::Button<'static, Message> {
     action_button(
         path,
+        Icon::Editor,
         "Open in editor",
         enabled.then(|| ProjectMessage::HubOpen(OpenRequest::EditFile(file.to_owned()))),
     )
@@ -353,7 +379,7 @@ fn edit_button(path: &Path, file: &Path, enabled: bool) -> button::Button<'stati
 
 fn drift<'a>(path: &Path, report: &'a HubReport, expanded: Option<usize>) -> Element<'a, Message> {
     if report.instructions.drift.is_empty() {
-        return caption("No instruction pairs to compare.", SMALL).into();
+        return empty("No instruction pairs to compare.", SMALL);
     }
     let rows = column(
         report
@@ -368,8 +394,9 @@ fn drift<'a>(path: &Path, report: &'a HubReport, expanded: Option<usize>) -> Ele
                         .display()
                         .to_string()
                 };
-                let (label, tone, diff) = match &drift.relation {
+                let (icon, label, tone, diff) = match &drift.relation {
                     Relation::Same { via } => (
+                        Icon::Verify,
                         match via {
                             Via::Symlink => "Same via symlink",
                             Via::Import => "Same via import",
@@ -378,15 +405,21 @@ fn drift<'a>(path: &Path, report: &'a HubReport, expanded: Option<usize>) -> Ele
                         Tone::Neutral,
                         None,
                     ),
-                    Relation::Differ { diff } => ("Differs", Tone::Warning, diff.as_deref()),
-                    Relation::Unreadable { .. } => ("Unreadable", Tone::Danger, None),
+                    Relation::Differ { diff } => {
+                        (Icon::Diff, "Differs", Tone::Warning, diff.as_deref())
+                    }
+                    Relation::Unreadable { .. } => (Icon::Error, "Unreadable", Tone::Danger, None),
                 };
                 column![
                     row![
-                        mono(format!("{} ↔ {}", name(&drift.left), name(&drift.right))).width(Fill),
-                        badge(label, tone),
+                        inline_path(
+                            format!("{} ↔ {}", name(&drift.left), name(&drift.right)),
+                            tooltip::Position::Bottom
+                        ),
+                        badge(icon, label, tone),
                         matches!(&drift.relation, Relation::Differ { .. }).then(|| action_button(
                             path,
+                            Icon::Diff,
                             if expanded == Some(index) {
                                 "Hide diff"
                             } else {
@@ -396,10 +429,17 @@ fn drift<'a>(path: &Path, report: &'a HubReport, expanded: Option<usize>) -> Ele
                         )),
                     ]
                     .spacing(8)
-                    .wrap(),
+                    .align_y(iced::Center)
+                    .width(Fill),
                     (expanded == Some(index)).then(|| -> Element<'_, Message> {
                         diff.map_or_else(
-                            || caption("A diff is unavailable for these files.", SMALL).into(),
+                            || {
+                                status_line(
+                                    Icon::Error,
+                                    "A diff is unavailable for these files.",
+                                    SMALL,
+                                )
+                            },
                             |diff| super::git_actions::diff_content(diff, 192),
                         )
                     }),
@@ -445,12 +485,13 @@ fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'
     let files = column(report.files.iter().map(|file| {
         row![
             column![
-                mono(
+                inline_path(
                     file.path
                         .strip_prefix(&report.dir)
                         .unwrap_or(&file.path)
                         .display()
-                        .to_string()
+                        .to_string(),
+                    tooltip::Position::Bottom,
                 ),
                 file.name.as_ref().map(|name| heading(name.as_str(), SMALL)),
                 file.description
@@ -465,7 +506,7 @@ fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'
             edit_button(path, &file.path, enabled),
         ]
         .spacing(8)
-        .wrap()
+        .width(Fill)
         .into()
     }))
     .spacing(8);
@@ -489,9 +530,9 @@ fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'
         heading("Claude Code memory", SECTION),
         location,
         if report.exists {
-            mono(report.dir.display().to_string())
+            inline_path(report.dir.display().to_string(), tooltip::Position::Bottom)
         } else {
-            mono("No memory folder found.")
+            empty("No memory folder found.", SMALL)
         },
         (report.exists
             && !report
@@ -504,6 +545,7 @@ fn memory<'a>(path: &Path, report: &'a MemoryReport, enabled: bool) -> Element<'
                 edit_button(path, &report.dir.join("MEMORY.md"), enabled)
             ]
             .spacing(8)
+            .align_y(iced::Center)
         }),
         index,
         problems,

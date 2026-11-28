@@ -2,16 +2,15 @@ use std::path::Path;
 
 use forgebraid_core::git::GitState;
 use forgebraid_core::git_ops::DiffScope;
-use iced::widget::scrollable::{Direction, Scrollbar};
+use iced::widget::scrollable::Direction;
 use iced::widget::text::Wrapping;
-use iced::widget::{
-    button, column, container, pick_list, row, rule, scrollable, text, text_editor,
-};
+use iced::widget::{button, column, container, pick_list, row, rule, text, text_editor, tooltip};
 use iced::{Element, Fill, Font};
 
 use crate::app::{DIFF_SCROLL, Message, ProjectMessage};
 use crate::project_actions::{
-    Confirmation, ConfirmationAction, Diff, GitAction, ProjectActivity, stage_file, unstage_file,
+    Confirmation, ConfirmationAction, Diff, GitAction, ProjectActivity, is_diff_file_header,
+    stage_file, unstage_file,
 };
 
 use super::action_button;
@@ -26,17 +25,24 @@ pub(super) fn panel<'a>(
 ) -> Element<'a, Message> {
     let ready = activity.git_busy.is_none();
     let enabled = ready && activity.confirmation.is_none();
-    let git_button =
-        |label, action| action_button(path, label, enabled.then_some(ProjectMessage::Git(action)));
+    let git_button = |icon, label, action| {
+        action_button(
+            path,
+            icon,
+            label,
+            enabled.then_some(ProjectMessage::Git(action)),
+        )
+    };
     let feedback = activity.git_result.as_ref().map(|result| match result {
         Ok(message) => caption(message.as_str(), SMALL).into(),
-        Err(error) => notice("Git action failed", error.as_str()),
+        Err(error) => error_notice("Git action failed", error.as_str()),
     });
     let mut editor = text_editor(&activity.commit_message)
         .placeholder("Commit message")
         .height(84)
         .size(BODY)
-        .padding(8);
+        .padding(8)
+        .style(editor_style);
     if enabled {
         let path = path.to_owned();
         editor = editor.on_action(move |action| {
@@ -46,16 +52,26 @@ pub(super) fn panel<'a>(
 
     column![
         row![
-            git_button("Unstaged diff", GitAction::Diff(DiffScope::Unstaged)),
-            git_button("Staged diff", GitAction::Diff(DiffScope::Staged)),
-            git_button("Fetch", GitAction::Fetch),
-            git_button("Pull (fast-forward only)", GitAction::Pull),
+            git_button(
+                Icon::Diff,
+                "Unstaged diff",
+                GitAction::Diff(DiffScope::Unstaged)
+            ),
+            git_button(
+                Icon::Diff,
+                "Staged diff",
+                GitAction::Diff(DiffScope::Staged)
+            ),
+            git_button(Icon::Fetch, "Fetch", GitAction::Fetch),
+            git_button(Icon::Pull, "Pull (fast-forward only)", GitAction::Pull),
         ]
         .spacing(8)
         .wrap(),
-        activity
-            .git_busy
-            .map(|action| caption(format!("Still running: {action}…"), SMALL)),
+        activity.git_busy.map(|action| status_line(
+            Icon::Pending,
+            format!("Still running: {action}…"),
+            SMALL
+        )),
         feedback,
         activity.diff.as_ref().map(|(scope, diff)| diff_view(
             path,
@@ -70,6 +86,7 @@ pub(super) fn panel<'a>(
         editor,
         activity.confirmation.is_none().then(|| action_button(
             path,
+            Icon::Commit,
             "Commit",
             (enabled && git.status.is_some() && !activity.commit_message.text().trim().is_empty())
                 .then_some(ProjectMessage::PrepareCommit),
@@ -91,7 +108,7 @@ fn diff_view<'a>(
     selected: Option<usize>,
 ) -> Element<'a, Message> {
     let body: Element<'_, Message> = if diff.text.is_empty() {
-        caption("No changes in this diff.", SMALL).into()
+        empty("No changes in this diff.", SMALL)
     } else {
         let file = selected.and_then(|index| diff.files.get(index));
         let patch = file.map_or(diff.text.as_str(), |file| &diff.text[file.range.clone()]);
@@ -102,30 +119,37 @@ fn diff_view<'a>(
                 .map(|(index, file)| (Some(index), file.name.as_str())),
         );
         let files = column(entries.map(|(index, name)| {
-            let active = selected == index;
-            button(
-                container(
-                    text(name)
-                        .font(Font::MONOSPACE)
-                        .size(SMALL)
-                        .wrapping(Wrapping::None),
-                )
-                .width(Fill)
-                .clip(true),
+            let face = Face::Panel.selected(selected == index);
+            let file = button(
+                row![
+                    (if index.is_some() {
+                        Icon::File
+                    } else {
+                        Icon::All
+                    })
+                    .draw(BODY, move |theme| face.foreground(theme)),
+                    container(mono_text(name).wrapping(Wrapping::None))
+                        .width(Fill)
+                        .clip(true),
+                ]
+                .spacing(6)
+                .height(Fill)
+                .align_y(iced::Center),
             )
             .width(Fill)
-            .padding([4, 8])
+            .height(28)
+            .padding([0, 8])
             .clip(true)
-            .style(move |theme, status| selectable(theme, status, active))
+            .style(move |theme, status| face.button(theme, status))
             .on_press(Message::Project(
                 path.to_owned(),
                 ProjectMessage::SelectDiffFile(index),
-            ))
-            .into()
+            ));
+            with_hint(file, mono_text(name), tooltip::Position::Right)
         }))
         .width(Fill);
         let file_list = (!diff.files.is_empty()).then(|| {
-            container(scrollable(files).height(Fill))
+            container(scroll_area(files).height(Fill))
                 .width(154)
                 .height(256)
                 .style(surface)
@@ -149,7 +173,12 @@ fn diff_view<'a>(
                 SECTION
             )
             .width(Fill),
-            action_button(path, "Close diff", Some(ProjectMessage::CloseDiff)),
+            action_button(
+                path,
+                Icon::Close,
+                "Close diff",
+                Some(ProjectMessage::CloseDiff)
+            ),
         ]
         .spacing(8)
         .align_y(iced::alignment::Vertical::Center),
@@ -169,20 +198,28 @@ pub(super) fn diff_content(diff: &str, height: u32) -> Element<'_, Message> {
     }
 
     let mut runs = Vec::<(Line, &str)>::new();
-    let mut in_hunk = false;
+    let mut hunk_columns = 0;
     let mut start = 0;
     let mut end = 0;
     let mut current = Line::Context;
     for line in diff.split_inclusive('\n') {
         let tone = if line.starts_with("@@") {
-            in_hunk = true;
+            hunk_columns = line.bytes().take_while(|&byte| byte == b'@').count() - 1;
             Line::Hunk
-        } else if line.starts_with("diff --git ") {
-            in_hunk = false;
+        } else if is_diff_file_header(line) {
+            hunk_columns = 0;
             Line::Context
-        } else if in_hunk && line.starts_with('+') {
+        } else if line
+            .as_bytes()
+            .get(..hunk_columns)
+            .is_some_and(|prefix| prefix.contains(&b'+'))
+        {
             Line::Added
-        } else if in_hunk && line.starts_with('-') {
+        } else if line
+            .as_bytes()
+            .get(..hunk_columns)
+            .is_some_and(|prefix| prefix.contains(&b'-'))
+        {
             Line::Removed
         } else {
             Line::Context
@@ -222,11 +259,11 @@ pub(super) fn diff_content(diff: &str, height: u32) -> Element<'_, Message> {
         .into()
     }))
     .width(Fill);
-    scrollable(body)
+    scroll_area(body)
         .id(DIFF_SCROLL)
         .direction(Direction::Both {
-            vertical: Scrollbar::default(),
-            horizontal: Scrollbar::default(),
+            vertical: scrollbar(),
+            horizontal: scrollbar(),
         })
         .width(Fill)
         .height(height)
@@ -239,36 +276,43 @@ fn changed_files<'a>(
     enabled: bool,
 ) -> Element<'a, Message> {
     let list = activity.files.as_ref().map(|result| match result {
-        Ok(files) if files.is_empty() => caption("No changed files.", SMALL).into(),
+        Ok(files) if files.is_empty() => empty("No changed files.", SMALL),
         Ok(files) => column(files.iter().map(|file| {
             let name = file.original_path.as_ref().map_or_else(
                 || file.path.clone(),
                 |original| format!("{original} → {}", file.path),
             );
-            let file_button = |label, action: Option<GitAction>| {
+            let file_button = |icon, label, action: Option<GitAction>| {
                 action_button(
                     path,
+                    icon,
                     label,
                     action.filter(|_| enabled).map(ProjectMessage::Git),
                 )
+                .width(88)
             };
             row![
-                mono(format!("{}{}", file.staged, file.unstaged)),
-                mono(name).width(Fill),
-                file_button("Stage", stage_file(file)),
-                file_button("Unstage", unstage_file(file)),
+                mono(format!("{}{}", file.staged, file.unstaged)).width(28),
+                inline_path(name, tooltip::Position::Bottom),
+                file_button(Icon::Stage, "Stage", stage_file(file)),
+                file_button(Icon::Unstage, "Unstage", unstage_file(file)),
             ]
             .align_y(iced::alignment::Vertical::Center)
             .spacing(8)
-            .wrap()
+            .width(Fill)
             .into()
         }))
         .spacing(4)
         .into(),
-        Err(error) => notice("Could not list changed files", error.as_str()),
+        Err(error) => error_notice("Could not list changed files", error.as_str()),
     });
     let load = action_button(
         path,
+        if activity.files.is_some() {
+            Icon::Refresh
+        } else {
+            Icon::All
+        },
         if activity.files.is_some() {
             "Refresh changed files"
         } else {
@@ -317,6 +361,7 @@ fn push_controls<'a>(
         enabled && status.is_some_and(|status| status.branch.is_some() && status.head.is_some());
     let button = action_button(
         path,
+        Icon::Push,
         "Push…",
         remote
             .filter(|_| can_push)
@@ -328,8 +373,10 @@ fn push_controls<'a>(
             pick_list(options.clone(), remote.cloned(), move |remote| {
                 Message::Project(path.clone(), ProjectMessage::SelectPushRemote(remote))
             })
-            .text_size(13)
-            .padding([5, 8])
+            .text_size(SMALL)
+            .text_line_height(PICKER_LINE)
+            .style(picker_style)
+            .padding([8, 8])
         }),
         button,
     ]
@@ -343,7 +390,7 @@ fn confirmation_view<'a>(
     confirmation: &'a Confirmation,
     ready: bool,
 ) -> Element<'a, Message> {
-    let (summary, body, label): (_, Element<'_, Message>, _) = match &confirmation.action {
+    let (summary, body, icon, label): (_, Element<'_, Message>, _, _) = match &confirmation.action {
         ConfirmationAction::Push(push) => {
             let target = &push.target;
             let branch = target.revision.branch.as_deref().unwrap_or("Detached HEAD");
@@ -365,6 +412,7 @@ fn confirmation_view<'a>(
             (
                 format!("Push {branch} at {head} to {}?", target.remote),
                 destinations.into(),
+                Icon::Push,
                 label,
             )
         }
@@ -374,6 +422,7 @@ fn confirmation_view<'a>(
             (
                 format!("Commit the staged changes on {branch} at {head}?"),
                 mono(target.message.as_str()).into(),
+                Icon::Commit,
                 "Confirm commit",
             )
         }
@@ -384,11 +433,12 @@ fn confirmation_view<'a>(
         row![
             action_button(
                 path,
+                icon,
                 label,
                 ready.then_some(ProjectMessage::ConfirmGit(confirmation.id))
             )
             .style(primary),
-            action_button(path, "Cancel", Some(ProjectMessage::CancelGit)),
+            action_button(path, Icon::Close, "Cancel", Some(ProjectMessage::CancelGit)),
         ]
         .spacing(8),
     ]

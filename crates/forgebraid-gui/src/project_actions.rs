@@ -197,8 +197,11 @@ pub struct DiffFile {
 impl Diff {
     fn new(text: String) -> Self {
         let mut files = Vec::<DiffFile>::new();
-        let starts = text.match_indices("diff --git ").filter_map(|(index, _)| {
-            (index == 0 || text.as_bytes()[index - 1] == b'\n').then_some(index)
+        let mut offset = 0;
+        let starts = text.split_inclusive('\n').filter_map(|line| {
+            let start = offset;
+            offset += line.len();
+            is_diff_file_header(line).then_some(start)
         });
         for start in starts.chain(std::iter::once(text.len())) {
             if let Some(file) = files.last_mut() {
@@ -213,10 +216,7 @@ impl Diff {
         }
         for file in &mut files {
             let mut lines = text[file.range.clone()].lines();
-            let header = lines
-                .next()
-                .unwrap_or_default()
-                .trim_start_matches("diff --git ");
+            let header = lines.next().unwrap_or_default();
             let mut old_path = None;
             let mut new_path = None;
             let mut renamed = None;
@@ -237,14 +237,58 @@ impl Diff {
             let path = new_path
                 .filter(|path| *path != "/dev/null")
                 .or_else(|| old_path.filter(|path| *path != "/dev/null"))
-                .map(|path| {
-                    path.strip_prefix("a/")
-                        .or_else(|| path.strip_prefix("b/"))
-                        .unwrap_or(path)
-                });
-            file.name = renamed.or(path).unwrap_or(header).to_owned();
+                .map(diff_path);
+            file.name = renamed
+                .map(str::to_owned)
+                .or(path)
+                .unwrap_or_else(|| diff_header_path(header));
         }
         Self { text, files }
+    }
+}
+
+const DIFF_HEADERS: [&str; 3] = ["diff --git ", "diff --cc ", "diff --combined "];
+
+pub fn is_diff_file_header(line: &str) -> bool {
+    DIFF_HEADERS.iter().any(|prefix| line.starts_with(prefix))
+}
+
+fn diff_header_path(line: &str) -> String {
+    if let Some(paths) = line.strip_prefix(DIFF_HEADERS[0]) {
+        // Binary and mode-only diffs can omit ---/+++. Both header paths then name
+        // the same file, even when that name contains spaces or another " b/".
+        let same_path = paths.match_indices(' ').find_map(|(i, _)| {
+            let old = &paths[..i];
+            let new = &paths[i + 1..];
+            (has_diff_prefix(old, "a/")
+                && has_diff_prefix(new, "b/")
+                && diff_path(old) == diff_path(new))
+            .then(|| diff_path(new))
+        });
+        return same_path.unwrap_or_else(|| paths.to_owned());
+    }
+    line.strip_prefix(DIFF_HEADERS[1])
+        .or_else(|| line.strip_prefix(DIFF_HEADERS[2]))
+        .unwrap_or(line)
+        .to_owned()
+}
+
+fn has_diff_prefix(path: &str, prefix: &str) -> bool {
+    path.strip_prefix('"').unwrap_or(path).starts_with(prefix)
+}
+
+fn diff_path(path: &str) -> String {
+    let value = path.strip_prefix('"').unwrap_or(path);
+    let Some(name) = value
+        .strip_prefix("a/")
+        .or_else(|| value.strip_prefix("b/"))
+    else {
+        return path.to_owned();
+    };
+    if path.starts_with('"') {
+        format!("\"{name}")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -592,7 +636,16 @@ mod tests {
                     +++ b/two words\t\n\
                     @@ -1 +1 @@\n-old\n+new\n\
                     diff --git a/old b/new\n\
-                    rename from old\nrename to new\n";
+                    rename from old\nrename to new\n\
+                    diff --cc merge conflict.txt\n\
+                    --- a/merge conflict.txt\n+++ b/merge conflict.txt\n\
+                    @@@ -1,1 -1,1 +1,1 @@@\n--old\n++merged\n\
+                    diff --combined a/another conflict.txt\n\
+                    @@@ -1,1 -1,1 +1,1 @@@\n++other\n\
+                    diff --git a/image b/preview.bin b/image b/preview.bin\n\
+                    Binary files a/image b/preview.bin and b/image b/preview.bin differ\n\
+                    diff --git \"a/with\\t tab.bin\" \"b/with\\t tab.bin\"\n\
+                    Binary files differ\n";
         let diff = Diff::new(text.into());
         assert_eq!(diff.text, text);
         assert_eq!(
@@ -600,10 +653,19 @@ mod tests {
                 .iter()
                 .map(|file| file.name.as_str())
                 .collect::<Vec<_>>(),
-            ["two words", "new"]
+            [
+                "two words",
+                "new",
+                "merge conflict.txt",
+                "a/another conflict.txt",
+                "image b/preview.bin",
+                "\"with\\t tab.bin\""
+            ]
         );
         assert!(diff.text[diff.files[0].range.clone()].ends_with("+new\n"));
-        assert!(diff.text[diff.files[1].range.clone()].starts_with("diff --git a/old b/new"));
+        assert!(diff.text[diff.files[1].range.clone()].ends_with("rename to new\n"));
+        assert!(diff.text[diff.files[2].range.clone()].ends_with("++merged\n"));
+        assert!(diff.text[diff.files[3].range.clone()].ends_with("++other\n"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::*;
 
 use forgebraid_core::args;
-use forgebraid_core::config::Problem;
+use forgebraid_core::config::{ConfigError, Problem};
 
 pub const EDITOR_INPUT: &str = "settings-editor";
 
@@ -34,7 +34,13 @@ pub enum SettingsMessage {
     OpenEditor,
     Cancel,
     Revert,
+    ReloadKeepEdits,
+    KeepEditing,
+    Discard,
     Save,
+    Loaded(u64, bool, Result<Box<Settings>, String>),
+    Validated(u64, Result<Vec<Problem>, String>),
+    Saved(u64, Result<Arc<Config>, SaveError>),
     Text(TextField, String),
     Toggle(ToggleField, bool),
     Add(ListField),
@@ -42,12 +48,37 @@ pub enum SettingsMessage {
     Item(ListField, usize, String),
 }
 
+#[derive(Debug, Clone)]
+pub enum SaveError {
+    Changed,
+    Other(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pending {
+    Idle,
+    Loading,
+    Saving,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DiscardTarget {
+    Settings,
+    Window(window::Id),
+}
+
+#[derive(Debug, Clone)]
 pub struct Settings {
     pub path: Option<PathBuf>,
     pub config: Config,
     pub editor: String,
     pub terminal: String,
-    pub problems: Vec<Problem>,
+    problems: Vec<Problem>,
+    pub validation_error: Option<String>,
+    pub changed_on_disk: bool,
+    pub pending: Pending,
+    pub discard: Option<DiscardTarget>,
+    focus_editor: bool,
     pub error: Option<String>,
     original: Option<Config>,
     editor_error: Option<String>,
@@ -56,40 +87,63 @@ pub struct Settings {
 }
 
 impl Settings {
-    fn load(args: &Args) -> Self {
-        let path = args.config.clone().or_else(|| args.default_config.clone());
-        let result = load_config(args).map_err(display_error);
-        let (original, error) = match result {
-            Ok(config) if path.is_some() => (Some(config), None),
-            Ok(_) => (
-                None,
-                Some("Restart with --config to choose a settings file.".into()),
-            ),
-            Err(error) => (None, Some(error)),
-        };
+    fn draft(path: Option<PathBuf>, original: Option<Config>, error: Option<String>) -> Self {
         let config = original.clone().unwrap_or_default();
         Self {
             path,
-            editor: args::join(config.editor.as_deref().unwrap_or_default()),
-            terminal: args::join(config.terminal.as_deref().unwrap_or_default()),
-            problems: config.problems(),
+            editor: command_text(&config.editor),
+            terminal: command_text(&config.terminal),
+            problems: Vec::new(),
             config,
             error,
             original,
             editor_error: None,
             terminal_error: None,
             custom_reference_roots: Vec::new(),
+            validation_error: None,
+            changed_on_disk: false,
+            pending: Pending::Idle,
+            discard: None,
+            focus_editor: false,
         }
     }
 
+    fn load(args: &Args) -> Self {
+        let path = config_path(args);
+        let (original, error) = match load_config(args) {
+            Ok(config) if path.is_some() => (Some(config), None),
+            Ok(_) => (
+                None,
+                Some("Restart with --config to choose a settings file.".into()),
+            ),
+            Err(error) => (None, Some(display_error(error))),
+        };
+        Self::draft(path, original, error)
+    }
+
     pub fn editable(&self) -> bool {
-        self.original.is_some()
+        self.original.is_some() && self.pending == Pending::Idle && self.discard.is_none()
+    }
+
+    fn dirty(&self) -> bool {
+        self.original.as_ref().is_some_and(|original| {
+            original != &self.config
+                || self.editor != command_text(&original.editor)
+                || self.terminal != command_text(&original.terminal)
+        })
     }
 
     pub fn can_save(&self) -> bool {
-        self.original
-            .as_ref()
-            .is_some_and(|original| original != &self.config)
+        self.editable()
+            && self.original.as_ref().is_some_and(|original| {
+                original != &self.config
+                    && (!self
+                        .config
+                        .reference_roots
+                        .as_ref()
+                        .is_some_and(Vec::is_empty)
+                        || self.config.reference_roots == original.reference_roots)
+            })
             && self.editor_error.is_none()
             && self.terminal_error.is_none()
             && !self
@@ -98,6 +152,73 @@ impl Settings {
                 .iter()
                 .flatten()
                 .any(|path| path.as_os_str().is_empty())
+    }
+
+    pub fn problems_for(&self, key: &'static str) -> impl Iterator<Item = &str> {
+        let local = match key {
+            "editor" => self.editor_error.as_deref(),
+            "terminal" => self.terminal_error.as_deref(),
+            "reference_roots" => match self.config.reference_roots.as_deref() {
+                Some([])
+                    if self.original.as_ref().is_some_and(|original| {
+                        original.reference_roots.as_ref().is_some_and(Vec::is_empty)
+                    }) =>
+                {
+                    Some(
+                        "Only the projects folder is searched. Add a location or use the defaults to search elsewhere.",
+                    )
+                }
+                Some([]) => Some("Add a reference location or use the defaults before saving."),
+                Some(roots) if roots.iter().any(|root| root.as_os_str().is_empty()) => {
+                    Some("Enter a path for each reference location.")
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        local.into_iter().chain(
+            self.problems
+                .iter()
+                .filter(move |problem| local.is_none() && problem.key == key)
+                .map(|problem| problem.message.as_str()),
+        )
+    }
+
+    fn reapply(&mut self, previous: &Self) {
+        let Some(original) = &previous.original else {
+            return;
+        };
+        macro_rules! retain_edits {
+            ($($field:ident),+ $(,)?) => {
+                $(if previous.config.$field != original.$field {
+                    self.config.$field.clone_from(&previous.config.$field);
+                })+
+            };
+        }
+        retain_edits!(
+            projects_root,
+            personal_remotes,
+            reference_roots,
+            source_dir,
+            upstream_remote,
+            tmux_socket,
+            launch_via_shell,
+            editor_in_terminal,
+        );
+        if previous.config.editor != original.editor || previous.editor_error.is_some() {
+            self.edit(SettingsMessage::Text(
+                TextField::Editor,
+                previous.editor.clone(),
+            ));
+        }
+        if previous.config.terminal != original.terminal || previous.terminal_error.is_some() {
+            self.edit(SettingsMessage::Text(
+                TextField::Terminal,
+                previous.terminal.clone(),
+            ));
+        }
+        self.custom_reference_roots
+            .clone_from(&previous.custom_reference_roots);
     }
 
     fn edit(&mut self, message: SettingsMessage) {
@@ -124,8 +245,21 @@ impl Settings {
                 }
             }
             SettingsMessage::Toggle(field, enabled) => match field {
-                ToggleField::EditorInTerminal => self.config.editor_in_terminal = Some(enabled),
-                ToggleField::LaunchViaShell => self.config.launch_via_shell = Some(enabled),
+                ToggleField::EditorInTerminal => {
+                    let explicit = self
+                        .original
+                        .as_ref()
+                        .and_then(|original| original.editor_in_terminal);
+                    self.config.editor_in_terminal =
+                        toggle_value(explicit, self.config.editor.is_none(), enabled);
+                }
+                ToggleField::LaunchViaShell => {
+                    let explicit = self
+                        .original
+                        .as_ref()
+                        .and_then(|original| original.launch_via_shell);
+                    self.config.launch_via_shell = toggle_value(explicit, true, enabled);
+                }
                 ToggleField::DefaultReferenceRoots if enabled => {
                     if let Some(roots) = self.config.reference_roots.take() {
                         self.custom_reference_roots = roots;
@@ -173,22 +307,21 @@ impl Settings {
                     };
                 }
             }
-            _ => return,
-        }
-        self.problems = self.config.problems();
-        for (key, error) in [
-            ("editor", &self.editor_error),
-            ("terminal", &self.terminal_error),
-        ] {
-            if let Some(message) = error {
-                self.problems.retain(|problem| problem.key != key);
-                self.problems.push(Problem {
-                    key,
-                    message: message.clone(),
-                });
-            }
+            _ => {}
         }
     }
+}
+
+fn config_path(args: &Args) -> Option<PathBuf> {
+    args.config.clone().or_else(|| args.default_config.clone())
+}
+
+fn command_text(argv: &Option<Vec<String>>) -> String {
+    args::join(argv.as_deref().unwrap_or_default())
+}
+
+fn toggle_value(original: Option<bool>, default: bool, enabled: bool) -> Option<bool> {
+    (original.is_some() || enabled != default).then_some(enabled)
 }
 
 fn remove<T>(items: &mut Vec<T>, index: usize) {
@@ -224,30 +357,189 @@ impl App {
                 if self.close_warning.is_some() || self.management.is_some() {
                     return Task::none();
                 }
+                let focus = matches!(message, SettingsMessage::OpenEditor);
                 if self.settings.is_none() {
                     self.selection_changed();
-                    self.settings = Some(Settings::load(&self.args));
+                    let mut draft = Settings::draft(config_path(&self.args), None, None);
+                    draft.focus_editor = focus;
+                    self.settings = Some(draft);
+                    return self.load_settings(false);
                 }
-                if matches!(message, SettingsMessage::OpenEditor)
-                    && self.settings.as_ref().is_some_and(Settings::editable)
+                if focus && let Some(draft) = &mut self.settings {
+                    if draft.pending == Pending::Loading {
+                        draft.focus_editor = true;
+                    } else if draft.editable() {
+                        return iced::widget::operation::focus(EDITOR_INPUT);
+                    }
+                }
+            }
+            SettingsMessage::Cancel => {
+                if !self.saving_settings()
+                    && !self.confirm_settings_discard(DiscardTarget::Settings)
                 {
-                    return iced::widget::operation::focus(EDITOR_INPUT);
+                    self.leave_settings();
                 }
             }
-            SettingsMessage::Cancel => self.settings = None,
-            SettingsMessage::Revert if self.settings.is_some() => {
-                self.settings = Some(Settings::load(&self.args));
+            SettingsMessage::KeepEditing => {
+                if let Some(draft) = &mut self.settings {
+                    draft.discard = None;
+                }
             }
+            SettingsMessage::Discard => {
+                let Some(target) = self.settings.as_ref().and_then(|draft| draft.discard) else {
+                    return Task::none();
+                };
+                self.leave_settings();
+                if let DiscardTarget::Window(id) = target {
+                    return self.request_close(id);
+                }
+            }
+            SettingsMessage::Revert => return self.load_settings(false),
+            SettingsMessage::ReloadKeepEdits => return self.load_settings(true),
             SettingsMessage::Save => return self.save_settings(),
-            message => {
-                if let Some(settings) = &mut self.settings
-                    && settings.editable()
-                {
-                    settings.edit(message);
+            SettingsMessage::Loaded(revision, keep_edits, result)
+                if revision == self.settings_revision =>
+            {
+                return self.finish_settings_load(keep_edits, result);
+            }
+            SettingsMessage::Validated(revision, result) if revision == self.settings_revision => {
+                if let Some(draft) = &mut self.settings {
+                    match result {
+                        Ok(problems) => draft.problems = problems,
+                        Err(error) => draft.validation_error = Some(error),
+                    }
                 }
             }
+            SettingsMessage::Saved(revision, result) if revision == self.settings_revision => {
+                return self.finish_settings_save(result);
+            }
+            message @ (SettingsMessage::Text(..)
+            | SettingsMessage::Toggle(..)
+            | SettingsMessage::Add(..)
+            | SettingsMessage::Remove(..)
+            | SettingsMessage::Item(..)) => {
+                if let Some(draft) = &mut self.settings
+                    && draft.editable()
+                {
+                    draft.edit(message);
+                    draft.error = None;
+                    return self.validate_settings();
+                }
+            }
+            _ => {}
         }
         Task::none()
+    }
+
+    pub(super) fn saving_settings(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|draft| draft.pending == Pending::Saving)
+    }
+
+    pub(super) fn confirm_settings_discard(&mut self, target: DiscardTarget) -> bool {
+        let Some(draft) = &mut self.settings else {
+            return false;
+        };
+        if draft.pending != Pending::Saving && draft.dirty() {
+            if draft.discard.is_none() || matches!(target, DiscardTarget::Window(_)) {
+                draft.discard = Some(target);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn leave_settings(&mut self) {
+        self.settings = None;
+        self.next_settings_revision();
+    }
+
+    fn next_settings_revision(&mut self) -> u64 {
+        if let Some(validation) = self.settings_validation.take() {
+            validation.abort();
+        }
+        self.settings_revision += 1;
+        self.settings_revision
+    }
+
+    fn load_settings(&mut self, keep_edits: bool) -> Task<Message> {
+        let Some(draft) = &mut self.settings else {
+            return Task::none();
+        };
+        if draft.discard.is_some()
+            || draft.pending != Pending::Idle
+            || keep_edits && !draft.changed_on_disk
+        {
+            return Task::none();
+        }
+        draft.pending = Pending::Loading;
+        let revision = self.next_settings_revision();
+        let args = self.args.clone();
+        Task::perform(
+            worker::run("load settings", move || Box::new(Settings::load(&args))),
+            move |result| Message::Settings(SettingsMessage::Loaded(revision, keep_edits, result)),
+        )
+    }
+
+    fn finish_settings_load(
+        &mut self,
+        keep_edits: bool,
+        result: Result<Box<Settings>, String>,
+    ) -> Task<Message> {
+        let Some(previous) = &mut self.settings else {
+            return Task::none();
+        };
+        previous.pending = Pending::Idle;
+        let mut loaded = match result {
+            Ok(loaded) if loaded.original.is_some() || previous.original.is_none() => loaded,
+            result => {
+                previous.error = match result {
+                    Ok(loaded) => loaded.error,
+                    Err(error) => Some(error),
+                };
+                return Task::none();
+            }
+        };
+        if keep_edits {
+            loaded.reapply(previous);
+        }
+        loaded.discard = previous.discard;
+        let validate = loaded.original.is_some();
+        let focus = previous.focus_editor && loaded.editable();
+        self.settings = Some(*loaded);
+        Task::batch([
+            if validate {
+                self.validate_settings()
+            } else {
+                Task::none()
+            },
+            if focus {
+                iced::widget::operation::focus(EDITOR_INPUT)
+            } else {
+                Task::none()
+            },
+        ])
+    }
+
+    fn validate_settings(&mut self) -> Task<Message> {
+        let Some(draft) = &mut self.settings else {
+            return Task::none();
+        };
+        draft.problems.clear();
+        draft.validation_error = None;
+        let config = draft.config.clone();
+        let revision = self.next_settings_revision();
+        let (task, handle) = Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                worker::run("validate settings", move || config.problems()).await
+            },
+            move |result| Message::Settings(SettingsMessage::Validated(revision, result)),
+        )
+        .abortable();
+        self.settings_validation = Some(handle);
+        task
     }
 
     fn save_settings(&mut self) -> Task<Message> {
@@ -257,28 +549,51 @@ impl App {
         if !settings.can_save() {
             return Task::none();
         }
-        let Some((path, original)) = settings.path.as_ref().zip(settings.original.as_ref()) else {
+        let Some((path, original)) = settings.path.clone().zip(settings.original.clone()) else {
             return Task::none();
         };
-        let saved = settings
-            .config
-            .save_over(path, original)
-            .and_then(|()| Config::load(path));
-        let config = match saved {
-            Ok(config) => config,
+        let config = settings.config.clone();
+        settings.pending = Pending::Saving;
+        settings.error = None;
+        let revision = self.next_settings_revision();
+        Task::perform(
+            worker::run("save settings", move || {
+                config
+                    .save_over(&path, &original)
+                    .and_then(|()| Config::load(&path))
+            }),
+            move |result| {
+                let result = match result {
+                    Ok(Ok(config)) => Ok(Arc::new(config)),
+                    Ok(Err(ConfigError::Changed(_))) => Err(SaveError::Changed),
+                    Ok(Err(error)) => Err(SaveError::Other(display_error(error))),
+                    Err(error) => Err(SaveError::Other(error)),
+                };
+                Message::Settings(SettingsMessage::Saved(revision, result))
+            },
+        )
+    }
+
+    fn finish_settings_save(&mut self, result: Result<Arc<Config>, SaveError>) -> Task<Message> {
+        let Some(settings) = &mut self.settings else {
+            return Task::none();
+        };
+        settings.pending = Pending::Idle;
+        let config = match result {
+            Ok(config) => Arc::unwrap_or_clone(config),
             Err(error) => {
                 settings.error = Some(match error {
-                    forgebraid_core::config::ConfigError::Changed(_) => {
-                        "Settings changed on disk. Revert to reload the file before editing again."
-                            .into()
+                    SaveError::Changed => {
+                        settings.changed_on_disk = true;
+                        "Settings changed on disk. Reload and keep your edits, or revert to the file on disk.".into()
                     }
-                    error => display_error(error),
+                    SaveError::Other(error) => error,
                 });
-                return Task::none();
+                return self.validate_settings();
             }
         };
 
-        self.settings = None;
+        self.leave_settings();
         self.selection_changed();
         self.config_revision += 1;
         for activity in self.activity.values_mut() {
