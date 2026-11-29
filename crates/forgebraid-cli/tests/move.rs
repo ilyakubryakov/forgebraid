@@ -330,18 +330,12 @@ fn journal_dirs(journal: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-// The file goes in on standard input: given a name with a backslash, sha256sum escapes
-// the line it prints.
 fn sha256(path: &Path) -> String {
-    let output = Command::new("sha256sum")
-        .stdin(std::fs::File::open(path).unwrap())
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_owned()
+    use sha2::{Digest, Sha256};
+    Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// A path as git writes it into its files and listings: with `/` on every system.

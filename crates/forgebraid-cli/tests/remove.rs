@@ -484,6 +484,11 @@ fn a_removed_checkout_without_lookup_permission_is_treated_as_work() {
     std::fs::create_dir_all(&locked).unwrap();
     git(&locked, &["init", "-q"]);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if locked.join(".git").symlink_metadata().is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: permissions are not enforced for this user (root)");
+        return;
+    }
 
     let plan = plan_json(&home, &locked, &root);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
