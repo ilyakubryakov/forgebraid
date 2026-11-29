@@ -87,10 +87,11 @@ jobs:
       image: docker.io/nixos/nix:latest
     steps:
       - name: Tools
-        # Only what the image lacks: installing a second sed or bash conflicts with it.
+        # nix-env would replace the image's own profile, which has no manifest, and drop
+        # its tools; the store paths go on PATH instead.
         run: |
-          for pair in git:git curl:curl sed:gnused; do
-            command -v "${pair%%:*}" >/dev/null || nix-env -iA "nixpkgs.${pair#*:}"
+          for path in $(nix --extra-experimental-features "nix-command flakes" build --no-link --print-out-paths nixpkgs#git nixpkgs#curl nixpkgs#gnused); do
+            echo "$path/bin" >> "$GITHUB_PATH"
           done
       - name: Checkout
         run: |
@@ -230,8 +231,8 @@ jobs:
     steps:
       - name: Tools
         run: |
-          for pair in git:git curl:curl jq:jq awk:gawk bash:bash base64:coreutils; do
-            command -v "${pair%%:*}" >/dev/null || nix-env -iA "nixpkgs.${pair#*:}"
+          for path in $(nix --extra-experimental-features "nix-command flakes" build --no-link --print-out-paths nixpkgs#git nixpkgs#curl nixpkgs#jq nixpkgs#gawk nixpkgs#coreutils); do
+            echo "$path/bin" >> "$GITHUB_PATH"
           done
       - name: Check
         shell: bash
