@@ -87,14 +87,23 @@ jobs:
       image: docker.io/nixos/nix:latest
     steps:
       - name: Tools
-        run: nix-env -iA nixpkgs.git nixpkgs.curl
+        run: nix-env -iA nixpkgs.git nixpkgs.curl nixpkgs.gnused
       - name: Checkout
         run: |
           git init -q .
           git fetch -q --depth 1 "https://token:${{ github.token }}@${GITHUB_SERVER_URL#https://}/${{ github.repository }}.git" "${{ github.sha }}"
           git checkout -q FETCH_HEAD
       - name: Build
-        run: nix --extra-experimental-features "nix-command flakes" develop -c cargo xtask release --only linux --url "${GITHUB_SERVER_URL}/${{ github.repository }}"
+        env:
+          GH_REPO: ${{ vars.GH_REPO }}
+        run: |
+          # Stable tags are published on GitHub, so the AUR files point there.
+          url="${GITHUB_SERVER_URL}/${{ github.repository }}"
+          case "${GITHUB_REF#refs/tags/}" in
+            *-*) ;;
+            *) [ -z "$GH_REPO" ] || url="https://github.com/$GH_REPO" ;;
+          esac
+          nix --extra-experimental-features "nix-command flakes" develop -c cargo xtask release --only linux --url "$url"
       - name: Attach to the release
         env:
           TOKEN: ${{ github.token }}
@@ -107,7 +116,11 @@ jobs:
               -d "{\"tag_name\":\"$tag\",\"name\":\"$tag\",\"draft\":true,\"prerelease\":$(case $tag in *-*) echo true;; *) echo false;; esac)}" \
               "$api/releases" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
           fi
+          # Another release job may have created it in the meantime.
+          [ -n "$id" ] || id=$(curl -sf -H "Authorization: token $TOKEN" "$api/releases/tags/$tag" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+          [ -n "$id" ] || { echo "no release for $tag" >&2; exit 1; }
           for file in dist/*; do
+            [ -f "$file" ] || continue
             curl -sf -X POST -H "Authorization: token $TOKEN" -F "attachment=@$file" "$api/releases/$id/assets?name=$(basename "$file")" > /dev/null
           done
 
@@ -141,6 +154,9 @@ jobs:
               -d "{\"tag_name\":\"$tag\",\"name\":\"$tag\",\"draft\":true,\"prerelease\":$(case $tag in *-*) echo true;; *) echo false;; esac)}" \
               "$api/releases" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
           fi
+          # Another release job may have created it in the meantime.
+          [ -n "$id" ] || id=$(curl -sf -H "Authorization: token $TOKEN" "$api/releases/tags/$tag" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+          [ -n "$id" ] || { echo "no release for $tag" >&2; exit 1; }
           for file in dist/*.dmg; do
             curl -sf -X POST -H "Authorization: token $TOKEN" -F "attachment=@$file" "$api/releases/$id/assets?name=$(basename "$file")" > /dev/null
           done
@@ -182,9 +198,103 @@ jobs:
           try { $release = Invoke-RestMethod -Headers $headers "$api/releases/tags/$tag" }
           catch {
             $body = @{ tag_name = $tag; name = $tag; draft = $true; prerelease = $tag.Contains('-') } | ConvertTo-Json
-            $release = Invoke-RestMethod -Method Post -Headers $headers -ContentType 'application/json' -Body $body "$api/releases"
+            try { $release = Invoke-RestMethod -Method Post -Headers $headers -ContentType 'application/json' -Body $body "$api/releases" }
+            catch { $release = Invoke-RestMethod -Headers $headers "$api/releases/tags/$tag" }
           }
           foreach ($file in Get-ChildItem dist\*.zip) {
             curl.exe -sf -X POST -H "Authorization: token $env:TOKEN" -F "attachment=@$($file.FullName)" "$api/releases/$($release.id)/assets?name=$($file.Name)" | Out-Null
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+
+  # A stable tag (vX.Y.Z) is published on GitHub: the tagged commit becomes GitHub's
+  # main (fast-forward only, together with the tag), the release gets the notes from
+  # CHANGELOG.md and every artifact of the Forgejo release, which is then published too.
+  # Safe to re-run: an existing GitHub release is reused and its assets replaced.
+  # Needs the secret GH_RELEASE_TOKEN (fine-grained, Contents: read and write on that
+  # repository) and the variable GH_REPO (owner/name). Tokens never go on a command line.
+  publish-github:
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
+    needs: [release-linux, release-macos, release-windows]
+    runs-on: forgebraid-linux
+    container:
+      image: docker.io/nixos/nix:latest
+    env:
+      GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+      GH_REPO: ${{ vars.GH_REPO }}
+      TOKEN: ${{ github.token }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: Tools
+        run: nix-env -iA nixpkgs.git nixpkgs.curl nixpkgs.jq nixpkgs.gawk nixpkgs.bash
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$tag is not a stable vX.Y.Z tag" >&2; exit 1; }
+          [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] || { echo "set the GH_RELEASE_TOKEN secret and the GH_REPO variable" >&2; exit 1; }
+          # Headers in files keep the tokens out of the process list.
+          umask 077
+          printf 'Authorization: token %s\n' "$TOKEN" > "${RUNNER_TEMP:-/tmp}/forgejo.h"
+          printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\n' "$GH_TOKEN" > "${RUNNER_TEMP:-/tmp}/github.h"
+          # Everything that can stop the release is checked before anything reaches GitHub.
+          version="${tag#v}"
+          raw="${GITHUB_SERVER_URL}/api/v1/repos/${{ github.repository }}/raw"
+          curl -sSf -H "@${RUNNER_TEMP:-/tmp}/forgejo.h" -o Cargo.toml "$raw/crates/forgebraid-cli/Cargo.toml?ref=$SHA"
+          built=$(awk -F'"' '/^version *=/ {print $2; exit}' Cargo.toml)
+          [ "$built" = "$version" ] || { echo "the packages are version $built, the tag is $tag" >&2; exit 1; }
+          curl -sSf -H "@${RUNNER_TEMP:-/tmp}/forgejo.h" -o CHANGELOG.md "$raw/CHANGELOG.md?ref=$SHA"
+          awk -v head="## ${version}" '$0 == head {on = 1; next} on && /^## / {on = 0} on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no \"## ${version}\" section" >&2; exit 1; }
+      - name: Push to GitHub
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q --bare mirror.git
+          cd mirror.git
+          git config credential.helper '!f() { echo username=token; echo "password=$FORGE_PASSWORD"; }; f'
+          FORGE_PASSWORD="$TOKEN" git fetch -q "${GITHUB_SERVER_URL}/${{ github.repository }}.git" "+${GITHUB_REF}:${GITHUB_REF}"
+          [ "$(git rev-parse "${GITHUB_REF}^{commit}")" = "$SHA" ] || { echo "the tag moved since this run started" >&2; exit 1; }
+          FORGE_PASSWORD="$GH_TOKEN" git push --atomic \
+            "https://github.com/${GH_REPO}.git" "$SHA:refs/heads/main" "${GITHUB_REF}:${GITHUB_REF}"
+      - name: Release on GitHub
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          version="${tag#v}"
+          forgejo="${GITHUB_SERVER_URL}/api/v1/repos/${{ github.repository }}"
+          github="https://api.github.com/repos/${GH_REPO}"
+          fj() { curl -sSf -H "@${RUNNER_TEMP:-/tmp}/forgejo.h" "$@"; }
+          gh() { curl -sSf -H "@${RUNNER_TEMP:-/tmp}/github.h" "$@"; }
+
+          id=$(gh "$github/releases?per_page=100" | jq -r --arg tag "$tag" '[.[] | select(.tag_name == $tag)][0].id // empty')
+          if [ -z "$id" ]; then
+            body=$(jq -n --arg tag "$tag" --rawfile notes notes.md \
+              '{tag_name: $tag, name: ("ForgeBraid " + ($tag | ltrimstr("v"))), body: $notes, draft: true}')
+            id=$(gh -X POST "$github/releases" -d "$body" | jq -er .id)
+          fi
+
+          forgejo_release=$(fj "$forgejo/releases/tags/$tag")
+          forgejo_id=$(echo "$forgejo_release" | jq -er .id)
+          existing=$(gh "$github/releases/$id/assets?per_page=100")
+          mkdir -p assets
+          echo "$forgejo_release" | jq -er '.assets | length > 0' > /dev/null
+          # A re-run release job adds a second asset with the same name: take the newest.
+          echo "$forgejo_release" |
+            jq -r '.assets | group_by(.name) | map(max_by(.id))[] | [.name, .browser_download_url] | @tsv' > assets.tsv
+          while IFS=$'\t' read -r name url; do
+            case "$url" in
+              "${GITHUB_SERVER_URL}"/*) ;;
+              *) echo "$name is stored outside Forgejo ($url); not copied with the token" >&2; exit 1 ;;
+            esac
+            fj -L -o "assets/$name" "$url"
+            old=$(echo "$existing" | jq -r --arg name "$name" '.[] | select(.name == $name) | .id')
+            [ -z "$old" ] || gh -X DELETE "$github/releases/assets/$old"
+            encoded=$(jq -rn --arg name "$name" '$name | @uri')
+            gh -X POST -H "Content-Type: application/octet-stream" --data-binary "@assets/$name" \
+              "https://uploads.github.com/repos/${GH_REPO}/releases/$id/assets?name=$encoded" > /dev/null
+          done < assets.tsv
+
+          gh -X PATCH "$github/releases/$id" -d '{"draft": false, "make_latest": "true"}' > /dev/null
+          fj -X PATCH -H "Content-Type: application/json" -d '{"draft": false}' "$forgejo/releases/$forgejo_id" > /dev/null

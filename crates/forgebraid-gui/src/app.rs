@@ -137,7 +137,7 @@ pub enum ProjectMessage {
     CancelOpen,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProjectTab {
     #[default]
     Overview,
@@ -299,6 +299,10 @@ impl App {
                 Some(format!("Could not read window preferences: {error}")),
             ),
         };
+        let (last_project, last_tab) = {
+            let preferences = &layout.preferences;
+            (preferences.last_project.clone(), preferences.last_tab)
+        };
         let theme_choice = if args.theme_file.is_some() && theme_file.is_some() {
             ThemeChoice::File
         } else {
@@ -330,7 +334,7 @@ impl App {
             tree_state: tree::TreeState::default(),
             filter_options: false,
             context_menu: None,
-            tab: ProjectTab::default(),
+            tab: last_tab,
             settings: None,
             file_editor: None,
             file_revision: 0,
@@ -353,7 +357,7 @@ impl App {
             visible: Vec::new(),
             selected: None,
             selection_cleared: false,
-            preferred_path: None,
+            preferred_path: last_project,
             pinned_path: None,
             selection_epoch: 0,
             next_confirmation: 0,
@@ -467,7 +471,11 @@ impl App {
             }
             Message::Tab(tab) => {
                 self.tab = tab;
-                return Task::batch([reset_details_scroll(), self.load_visible_hub()]);
+                return Task::batch([
+                    reset_details_scroll(),
+                    self.load_visible_hub(),
+                    self.save_last_view(),
+                ]);
             }
             Message::Settings(message) => return self.update_settings(message),
             Message::OpenRecent(path) => return self.open_recent(path),
@@ -492,11 +500,15 @@ impl App {
                         self.selection_changed();
                         self.selected = next;
                         self.remember_selection(path);
-                        return Task::batch([reset_details_scroll(), self.load_visible_hub()]);
+                        return Task::batch([
+                            reset_details_scroll(),
+                            self.load_visible_hub(),
+                            self.save_last_view(),
+                        ]);
                     }
                     self.remember_selection(path);
                     if leaving_settings {
-                        return self.load_visible_hub();
+                        return Task::batch([self.load_visible_hub(), self.save_last_view()]);
                     }
                 }
                 return Task::none();
@@ -688,6 +700,22 @@ impl App {
 
     pub fn prefers_builtin_editor(&self) -> bool {
         self.layout.preferences.built_in_editor
+    }
+
+    /// The project and tab on screen, so the next start opens them again.
+    fn save_last_view(&mut self) -> Task<Message> {
+        // gui.json is JSON: a path that is not UTF-8 is not kept rather than failing the save.
+        let project = self
+            .selected()
+            .map(|project| project.path.clone())
+            .filter(|path| path.to_str().is_some());
+        let preferences = &mut self.layout.preferences;
+        if preferences.last_project == project && preferences.last_tab == self.tab {
+            return Task::none();
+        }
+        preferences.last_project = project;
+        preferences.last_tab = self.tab;
+        self.save_layout()
     }
 
     fn save_layout(&mut self) -> Task<Message> {
@@ -899,10 +927,11 @@ impl App {
         } else {
             self.tree.clear();
         }
-        if self
-            .preferred_path
-            .as_ref()
-            .is_some_and(|path| !self.projects().iter().any(|project| &project.path == path))
+        if self.snapshot.is_some()
+            && self
+                .preferred_path
+                .as_ref()
+                .is_some_and(|path| !self.projects().iter().any(|project| &project.path == path))
         {
             self.preferred_path = None;
         }
@@ -963,6 +992,7 @@ impl App {
         let preserve = std::mem::take(&mut self.scan_preserve_git);
         let queued = std::mem::take(&mut self.rescan);
         let mut scroll = Task::none();
+        let mut focused = false;
         if std::mem::take(&mut self.discard_scan) {
             return self.refresh();
         }
@@ -1014,6 +1044,7 @@ impl App {
                     self.selection_cleared = false;
                     self.preferred_path = Some(path.clone());
                     self.pinned_path = Some(path);
+                    focused = true;
                 }
                 self.snapshot = Some(snapshot);
                 self.prune_recent();
@@ -1029,7 +1060,17 @@ impl App {
         if queued {
             Task::batch([scroll, self.refresh()])
         } else {
-            Task::batch([scroll, self.load_visible_hub(), self.reload_tags()])
+            let remember = if focused {
+                self.save_last_view()
+            } else {
+                Task::none()
+            };
+            Task::batch([
+                scroll,
+                self.load_visible_hub(),
+                self.reload_tags(),
+                remember,
+            ])
         }
     }
 

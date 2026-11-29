@@ -26,6 +26,8 @@ pub(super) struct Preferences {
     pub built_in_editor: bool,
     pub theme: Option<String>,
     pub close_to_tray: bool,
+    pub last_project: Option<PathBuf>,
+    pub last_tab: super::ProjectTab,
 }
 
 impl Default for Preferences {
@@ -35,6 +37,8 @@ impl Default for Preferences {
             built_in_editor: false,
             theme: None,
             close_to_tray: false,
+            last_project: None,
+            last_tab: super::ProjectTab::default(),
         }
     }
 }
@@ -148,6 +152,27 @@ fn save(path: &Path, preferences: &Preferences) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_project_and_tab_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui.json");
+        let mut layout = Layout::load(Some(path.clone())).unwrap();
+        assert_eq!(layout.preferences.last_project, None);
+        layout.preferences.last_project = Some(PathBuf::from("/projects/work/api"));
+        layout.preferences.last_tab = super::super::ProjectTab::Agents;
+        save(&path, &layout.preferences).unwrap();
+
+        let layout = Layout::load(Some(path)).unwrap();
+        assert_eq!(
+            layout.preferences.last_project,
+            Some(PathBuf::from("/projects/work/api"))
+        );
+        assert_eq!(
+            layout.preferences.last_tab,
+            super::super::ProjectTab::Agents
+        );
+    }
 
     #[test]
     fn dragged_width_and_editor_choice_survive_restart() {

@@ -1,4 +1,5 @@
 //! Release tasks: `cargo xtask release [--out DIR] [--url URL] [--only linux]`.
+//! Screenshot world: `cargo xtask demo DIR` (see `demo.rs`).
 //!
 //! Linux artifacts are built here; the tools come from `nix develop` (cargo-zigbuild,
 //! zig, nfpm, cargo-about) or the PATH. Binaries target glibc 2.28 through zig, so the .deb, .rpm and
@@ -7,6 +8,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod demo;
 
 const GLIBC: &str = "2.28";
 const LINUX_TARGETS: &[(&str, &str, &str)] = &[("x86_64-unknown-linux-gnu", "x86_64", "amd64")];
@@ -36,6 +39,9 @@ fn run(args: Vec<String>) -> Result<()> {
     };
     let mut args = args.into_iter();
     let task = args.next().ok_or_else(usage)?;
+    if task == "demo" {
+        return demo::run(args);
+    }
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -52,7 +58,10 @@ fn run(args: Vec<String>) -> Result<()> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask release [--out DIR] [--url REPO_URL] [--only linux,macos,windows]\n(macOS: set FORGEBRAID_MAC_HOST to an ssh host, or `local` on a Mac; Windows: run on Windows)".into()
+    format!(
+        "usage: cargo xtask release [--out DIR] [--url REPO_URL] [--only linux,macos,windows]\n(macOS: set FORGEBRAID_MAC_HOST to an ssh host, or `local` on a Mac; Windows: run on Windows)\n   or: {}",
+        demo::usage()
+    )
 }
 
 fn workspace_root() -> Result<PathBuf> {

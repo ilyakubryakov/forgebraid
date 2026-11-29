@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- The desktop app opens the project and tab it showed last.
+- Releases: a stable tag (`vX.Y.Z`) is published on GitHub by CI, with the notes from
+  this file and every package; release candidates stay on the maintainer's server. The
+  Linux release job no longer fails on the notices folder, and the three release jobs
+  no longer race to create the release.
+- `cargo xtask demo DIR [--home-name NAME]`: a made-up world of projects, agent sessions
+  and memory for screenshots and trying the app without touching your own data.
+- README with screenshots on Linux, macOS and Windows.
+
 ## 1.0.0-rc.3
 
 - `fbraid remove` and Remove in the app: a symbolic link is refused instead of trashing

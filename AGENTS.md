@@ -94,6 +94,7 @@ cargo run -p forgebraid-cli -- init [DIR] --agents claude,codex --dry-run
 cargo run -p forgebraid-cli -- remove DIR            # plan only; --yes [--confirm PLAN_ID] moves it to the trash
 cargo run -p forgebraid-cli -- self status|rebuild|rollback|update
 cargo run -p forgebraid-gui                    # binary `forgebraid`; checked by a human
+cargo xtask demo <empty-dir> [--now TIME]      # made-up world for screenshots (docs/SCREENSHOTS.md)
 ```
 
 Config: `$XDG_CONFIG_HOME/forgebraid/config.toml` (`projects_root`, `personal_remotes`,

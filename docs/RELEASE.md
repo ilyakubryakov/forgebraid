@@ -51,5 +51,26 @@ push, and for a `v*` tag attaches the Linux, macOS and Windows artifacts to a dr
 
 ## Publishing
 
-Publishing is a separate, manual step: create the GitHub release for the tag and upload
-`dist/`, push the PKGBUILDs to the AUR, open a nixpkgs pull request. Builds are unsigned.
+Release candidates (`v1.0.0-rc.3`) stay a draft on Forgejo. A stable tag (`vX.Y.Z`) is
+published by the `publish-github` job once the three release jobs have attached their
+artifacts:
+
+1. the tagged commit is pushed as GitHub's `main` (fast-forward only) together with the
+   tag, in one atomic push;
+2. a GitHub release is created with the `## X.Y.Z` section of `CHANGELOG.md` as its notes
+   and every artifact of the Forgejo release; the job fails if that section is missing;
+3. the Forgejo draft is published.
+
+The job can be re-run after a failure: it reuses the GitHub release of the tag and
+replaces assets with the same name. The AUR `PKGBUILD-bin` of a stable release points at
+the GitHub release.
+
+One-time setup:
+
+- an empty GitHub repository;
+- a fine-grained GitHub token limited to that repository with Contents: read and write,
+  stored as the Forgejo secret `GH_RELEASE_TOKEN`;
+- the Forgejo variable `GH_REPO` set to `owner/name` of the GitHub repository.
+
+Pushing the PKGBUILDs to the AUR and a nixpkgs pull request stay manual. Builds are
+unsigned.
