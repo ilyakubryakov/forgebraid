@@ -87,7 +87,11 @@ jobs:
       image: docker.io/nixos/nix:latest
     steps:
       - name: Tools
-        run: nix-env -iA nixpkgs.git nixpkgs.curl nixpkgs.gnused
+        # Only what the image lacks: installing a second sed or bash conflicts with it.
+        run: |
+          for pair in git:git curl:curl sed:gnused; do
+            command -v "${pair%%:*}" >/dev/null || nix-env -iA "nixpkgs.${pair#*:}"
+          done
       - name: Checkout
         run: |
           git init -q .
@@ -225,7 +229,10 @@ jobs:
       SHA: ${{ github.sha }}
     steps:
       - name: Tools
-        run: nix-env -iA nixpkgs.git nixpkgs.curl nixpkgs.jq nixpkgs.gawk nixpkgs.bash
+        run: |
+          for pair in git:git curl:curl jq:jq awk:gawk bash:bash base64:coreutils; do
+            command -v "${pair%%:*}" >/dev/null || nix-env -iA "nixpkgs.${pair#*:}"
+          done
       - name: Check
         shell: bash
         run: |

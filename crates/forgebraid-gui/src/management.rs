@@ -1537,7 +1537,12 @@ mod tests {
         let target = RollbackTarget::review(journal.dir.clone(), &config(), &[]).unwrap();
         let journal_root = journal.dir.parent().unwrap().to_owned();
         let lock = fs::File::open(&journal_root).unwrap();
-        lock.try_lock().unwrap();
+        // A child process started during the move can hold the inherited lock for a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while let Err(error) = lock.try_lock() {
+            assert!(std::time::Instant::now() < deadline, "{error:?}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
 
         let Err(MoveOperationError::Other(error)) = target.clone().run(&config(), &[], false)
         else {
