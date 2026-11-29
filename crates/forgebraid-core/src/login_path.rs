@@ -174,10 +174,16 @@ mod tests {
                 args.display()
             ),
         );
-        assert_eq!(
-            read_path(&shell, Duration::from_secs(10)),
-            Some(OsString::from("/opt/tools/bin:/with space/bin"))
-        );
+        // Another test thread forking while the script was being written keeps its write
+        // handle open for a moment, and starting it then fails with "text file busy".
+        let path = (0..40).find_map(|_| {
+            let path = read_path(&shell, Duration::from_secs(10));
+            if path.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            path
+        });
+        assert_eq!(path, Some(OsString::from("/opt/tools/bin:/with space/bin")));
         let seen = std::fs::read_to_string(&args).unwrap();
         assert!(seen.starts_with("-l\n-c\n"), "{seen}");
     }
