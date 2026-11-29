@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0-rc.3
 
 - `fbraid remove` and Remove in the app: a symbolic link is refused instead of trashing
   the folder it points at; a folder outside the projects root is refused; the plan names
