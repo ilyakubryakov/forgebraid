@@ -129,7 +129,7 @@ fbraid open claude|codex|antigravity [DIR] [--resume ID | --continue] [--dry-run
 fbraid review [DIR] --reviewer codex [--commit SHA | --uncommitted]   # cross-review
 fbraid new group/name --init --agents claude,codex [--remote URL]
 fbraid init [DIR] --agents claude,codex [--dry-run]   # set up agents in an existing project
-fbraid remove DIR [--yes]                 # move a project to the trash after showing what would be lost
+fbraid remove DIR [--yes [--confirm ID]]   # move a project to the trash after showing what would be lost
 fbraid self status|rebuild|rollback|update
 ```
 

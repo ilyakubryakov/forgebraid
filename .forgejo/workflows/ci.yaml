@@ -53,8 +53,6 @@ jobs:
 
   windows:
     runs-on: windows-x64
-    # The Windows port is in progress; failures are reported but do not fail the run.
-    continue-on-error: true
     steps:
       # Windows PowerShell 5.1 (no pwsh on the runner): a failing native command does
       # not stop the script, so every step checks the exit code itself.

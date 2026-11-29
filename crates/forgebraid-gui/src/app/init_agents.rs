@@ -5,7 +5,6 @@ use std::io::ErrorKind;
 
 use forgebraid_core::create::{self, InitAgents, Plan};
 use forgebraid_core::git;
-use forgebraid_core::remote::Ownership;
 
 #[derive(Debug, Clone)]
 pub enum InitMessage {
@@ -280,16 +279,9 @@ fn in_work_checkout(dir: &Path, snapshot: &Snapshot) -> bool {
     dir.ancestors()
         .take_while(|path| path.starts_with(&snapshot.catalogue.root))
         .find(|path| git::checkout_kind(path).is_some())
-        .is_some_and(|checkout| checkout_has_work_remotes(checkout, &snapshot.config))
-}
-
-pub(super) fn checkout_has_work_remotes(checkout: &Path, config: &Config) -> bool {
-    git::remotes(checkout).map_or(true, |remotes| {
-        remotes
-            .iter()
-            .flat_map(git::Remote::locations)
-            .any(|location| config.ownership(location) == Ownership::Work)
-    })
+        .is_some_and(|checkout| {
+            forgebraid_core::remove::has_work_remotes(checkout, &snapshot.config)
+        })
 }
 
 #[cfg(test)]

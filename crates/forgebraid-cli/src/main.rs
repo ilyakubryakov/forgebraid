@@ -78,6 +78,9 @@ enum Command {
         /// Remove it; without this only the plan is printed
         #[arg(long)]
         yes: bool,
+        /// The id of the plan you reviewed; needed with --yes when the plan has warnings
+        #[arg(long, value_name = "PLAN_ID", requires = "yes")]
+        confirm: Option<String>,
         /// Go on when the system hides some of your processes from the process check
         #[arg(long)]
         accept_partial_process_check: bool,
@@ -299,19 +302,27 @@ fn main() -> Result<()> {
             dir,
             root,
             yes,
+            confirm,
             accept_partial_process_check,
             json,
         } => {
-            let request = forgebraid_core::remove::RemoveRequest {
+            let mut request = forgebraid_core::remove::RemoveRequest {
                 path: dir,
                 projects_root: root.or_else(|| config.resolved_projects_root()),
                 accept_partial_process_check,
                 confirmed: None,
             };
-            let plan = if yes {
+            let reviewed = forgebraid_core::remove::plan(&request, &config);
+            let confirmed = match &confirm {
+                Some(id) => id == &reviewed.id,
+                None => reviewed.warnings.is_empty(),
+            };
+            let removing = yes && reviewed.blockers.is_empty() && confirmed;
+            let plan = if removing {
+                request.confirmed = Some(reviewed);
                 forgebraid_core::remove::remove(&request, &config)?
             } else {
-                forgebraid_core::remove::plan(&request, &config)
+                reviewed
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -325,16 +336,29 @@ fn main() -> Result<()> {
                 if let Some(reason) = plan.partial_process_check {
                     println!("process check incomplete: {reason}");
                 }
-                if yes {
+                if removing {
                     println!("moved {} to the trash", plan.path.display());
-                } else if plan.blockers.is_empty() {
+                } else if plan.blockers.is_empty() && plan.warnings.is_empty() && confirm.is_none()
+                {
                     println!(
                         "{} can be moved to the trash: run again with --yes",
                         plan.path.display()
                     );
+                } else if plan.blockers.is_empty() {
+                    if confirm.is_some() {
+                        println!(
+                            "the plan changed since plan {}: review it again",
+                            confirm.as_deref().unwrap_or_default()
+                        );
+                    }
+                    println!(
+                        "{} can be moved to the trash after reviewing the warnings: run again with --yes --confirm {}",
+                        plan.path.display(),
+                        plan.id
+                    );
                 }
             }
-            if !yes && !plan.blockers.is_empty() {
+            if !plan.blockers.is_empty() || (yes && !removing) {
                 std::process::exit(1);
             }
         }

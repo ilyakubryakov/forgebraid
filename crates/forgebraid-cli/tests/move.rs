@@ -511,6 +511,20 @@ fn apply_twice_is_refused_and_changes_nothing() {
 }
 
 #[test]
+fn apply_twice_names_the_moved_folder_not_another_filesystem() {
+    let world = World::new();
+    let (from, to) = simple_project(&world);
+    let (plan_path, _) = world.plan(&from, &to);
+    ok(&world.apply(&plan_path));
+    let message = fails(&world.apply(&plan_path));
+    assert!(
+        !message.contains("another filesystem"),
+        "a plan that was already applied is reported as a cross-filesystem move: {message}"
+    );
+    assert!(message.contains("no longer exists"), "{message}");
+}
+
+#[test]
 fn apply_after_the_destination_appeared_is_refused() {
     let world = World::new();
     let (from, to) = simple_project(&world);

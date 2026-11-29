@@ -1175,7 +1175,7 @@ pub fn apply(
     {
         blockers.push("the journal folder must be outside the moved folder".into());
     }
-    if !plan.adopt && !platform::same_filesystem(&plan.from, &plan.to) {
+    if !plan.adopt && plan.from.is_dir() && !platform::same_filesystem(&plan.from, &plan.to) {
         blockers.push("destination is on another filesystem".into());
     }
     if !blockers.is_empty() {

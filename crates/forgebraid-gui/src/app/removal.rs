@@ -1,7 +1,7 @@
 use super::*;
 
 use forgebraid_core::remove::{self, RemoveError, RemoveRequest};
-use forgebraid_core::{canonicalize, file_identity, git};
+use forgebraid_core::{canonicalize, file_identity};
 
 use crate::management::Screen;
 use crate::removal::{Dialog, Message as Remove, Outcome, Review};
@@ -155,62 +155,6 @@ fn review(request: &RemoveRequest, snapshot: &Snapshot) -> Review {
         Report::default()
     };
     let config = &snapshot.config;
-    let mut warnings = Vec::new();
-    let mut work = request
-        .path
-        .ancestors()
-        .skip(1)
-        .take_while(|path| path.starts_with(&snapshot.catalogue.root))
-        .any(|path| {
-            git::checkout_kind(path).is_some()
-                && init_agents::checkout_has_work_remotes(path, config)
-        });
-    if work {
-        warnings.push("This folder is inside a work checkout.".into());
-    }
-    if canonical_path
-        .as_ref()
-        .is_ok_and(|path| path == &request.path)
-    {
-        let options = ScanOptions {
-            inspect_git: false,
-            ..ScanOptions::default()
-        };
-        match scan(&request.path, config, &options) {
-            Ok(catalogue) if catalogue.root == request.path => {
-                for project in catalogue.projects.iter().filter(|project| {
-                    project
-                        .markers
-                        .contains(&forgebraid_core::discovery::Marker::Git)
-                }) {
-                    let nested = remove::plan(
-                        &RemoveRequest {
-                            path: project.path.clone(),
-                            ..request.clone()
-                        },
-                        config,
-                    );
-                    work |= nested.work;
-                    warnings.extend(
-                        nested
-                            .warnings
-                            .iter()
-                            .map(|warning| format!("{}: {warning}", project.relative.display())),
-                    );
-                }
-                if !catalogue.unreadable.is_empty() {
-                    warnings.push(format!(
-                        "Could not check {} folder(s) for nested Git checkouts.",
-                        catalogue.unreadable.len()
-                    ));
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                warnings.push(format!("Could not check for nested Git checkouts: {error}"))
-            }
-        }
-    }
     let mut plan = remove::plan(request, config);
     if plan.path != request.path {
         plan.blockers
@@ -221,8 +165,6 @@ fn review(request: &RemoveRequest, snapshot: &Snapshot) -> Review {
                 .into(),
         );
     }
-    plan.work |= work;
-    plan.warnings.extend(warnings);
     Review {
         plan,
         references,
@@ -245,7 +187,9 @@ fn trash(
     };
     match remove::remove(&confirmed, &snapshot.config) {
         Ok(_) => Ok(Outcome::Removed),
-        Err(RemoveError::Changed(_)) => Ok(Outcome::ReviewAgain(Arc::new(current))),
+        Err(RemoveError::Changed(_)) => {
+            Ok(Outcome::ReviewAgain(Arc::new(review(request, snapshot))))
+        }
         Err(RemoveError::Blocked { blockers, .. }) => {
             let mut current = current;
             current.plan.blockers = blockers;

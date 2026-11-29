@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `fbraid remove` and Remove in the app: a symbolic link is refused instead of trashing
+  the folder it points at; a folder outside the projects root is refused; the plan names
+  every git checkout inside the folder with its own warnings, and counts commits on any
+  local branch that are on no remote branch, not only the current one. Nested
+  checkouts are found at any depth, hidden and dependency folders included.
+- `fbraid remove --yes` on a plan with warnings needs `--confirm PLAN_ID`, the id the plan
+  printed: warnings that appear after the review are never accepted silently.
+- Moves: applying a plan a second time names the folder that is gone instead of
+  reporting another filesystem.
+- CI: the Windows job fails the run like the Linux and macOS jobs.
 - Settings has a Back button. Escape and selecting a project also leave Settings, with
   a confirmation for unsaved config edits. Window, theme and built-in editor preferences
   apply immediately.
@@ -143,6 +153,10 @@ release; the desktop app is waiting for a hands-on check.
   protects (hardened services on Linux; on macOS everything an app without Full Disk
   Access may not inspect). The plan lists that, and applying or rolling back asks for an
   explicit confirmation (`--accept-partial-process-check` in the CLI); a check that cannot
-  run at all blocks the move. Live agent sessions are not detected on macOS
-  yet.
-- Windows support is in progress.
+  run at all blocks the move.
+- Windows and macOS builds are unsigned: the system warns on first launch.
+- Removing a project reads git state the way `fbraid list` does: with git older than
+  2.45 a partial clone may fetch a missing object, and `git status` may run a clean
+  filter (Git LFS) that writes to the repository's own store. A repository whose git
+  folder lives elsewhere (`--separate-git-dir`) is not checked for linked worktrees that
+  would lose it.
