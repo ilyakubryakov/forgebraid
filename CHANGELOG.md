@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+First public release.
+
+What is in it:
+
+- one tree of every project under your projects root, with git state and where each
+  one pushes; personal, work and local remotes, and work projects marked;
+- the agent hub for Claude Code, Codex and Antigravity: instruction files and their
+  drift, past and running sessions, memory, Start, Continue and Resume in your terminal,
+  cross-review by a second agent;
+- moving and renaming a project with a plan of every edit, a journal, verify and
+  rollback, including agent data folders, worktrees and references from other projects;
+- git actions, new projects, setting up agents in existing ones, your own tags;
+- removal to the system trash after a plan of what would be lost;
+- the app rebuilding itself from its own source with tests and a rollback;
+- Linux, macOS and Windows, a tray icon, built-in and system themes.
+
+Packages: `.deb`, `.rpm`, an AUR `PKGBUILD-bin` and a tarball for x86_64 Linux, a `.dmg`
+for Apple silicon, a `.zip` for Windows, and the Nix flake. The macOS and Windows builds
+are not signed. Known limitations are listed in
+[CHANGELOG.md](https://github.com/ilyakubryakov/forgebraid/blob/main/CHANGELOG.md#known-limitations).
+
+Since 1.0.0-rc.3:
 
 - The desktop app opens the project and tab it showed last.
 - Releases: a stable tag (`vX.Y.Z`) is published on GitHub by CI, with the notes from

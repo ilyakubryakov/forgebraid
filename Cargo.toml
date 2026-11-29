@@ -5,4 +5,5 @@ members = ["crates/forgebraid-core", "crates/forgebraid-cli", "crates/forgebraid
 [workspace.package]
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/ilyakubryakov/forgebraid"
 authors = ["Ilya Kubryakov (k3lmiir_0x) <ilya.kubryakov@gmail.com>"]

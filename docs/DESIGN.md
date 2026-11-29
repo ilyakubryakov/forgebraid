@@ -1,6 +1,6 @@
 # ForgeBraid design
 
-Status: in development toward 1.0 (see `ROADMAP.md`). Section "Decisions" records what is
+Status: 1.0 released (see `ROADMAP.md`). Section "Decisions" records what is
 settled and outranks the rest; "Provisional choices" are the team's, awaiting the owner.
 
 ## Goals
@@ -60,7 +60,7 @@ settled and outranks the rest; "Provisional choices" are the team's, awaiting th
 
 Copy-verified moves across volumes, creating remotes, CI and PR/MR status, token usage per
 project, "agent is waiting" notifications, MCP servers and permissions per project,
-extensions without rebuilding, Windows and macOS.
+extensions without rebuilding.
 
 ### Not doing
 
@@ -107,7 +107,8 @@ for window manager rules.
 1. GUI toolkit: **Iced** (MIT, pure Rust). Slint was considered: strong visuals, but its
    licence options complicate an open source app that users rebuild.
 2. Agent terminals are **external**: kitty with tmux on Linux first, later Windows Terminal
-   and iTerm2. No embedded terminal.
+   and iTerm2. No embedded terminal. (1.0: Windows Terminal on Windows, kitty.app on
+   macOS; iTerm2 not yet.)
 3. **Open source**, published on GitHub under the **MIT** licence (chosen by the owner,
    2026-11-28). Release builds are unsigned for now; signing is a later decision.
 4. **Moves across machines** are in the first release.

@@ -7,14 +7,14 @@ second agent has reviewed it, and the CLI exposes it. GUI parts are checked by a
 | # | Milestone | State |
 |---|---|---|
 | 1 | Discovery and `fbraid list` | done |
-| 2 | GUI: catalogue, filters, project card, theming, hub, move, new, builds | done in four rounds with reviews; waiting for the owner's hands-on check |
+| 2 | GUI: catalogue, filters, project card, theming, hub, move, new, builds | done; checked by the owner on Linux, tested on macOS and Windows |
 | 3 | Agent hub: instruction files and drift, sessions, memory, terminals, cross-review | done; three review cycles |
 | 4 | Git actions: diff, commit, fetch, `pull --ff-only`, explicit push | done |
 | 5 | Reference index: who points at a project | done |
 | 6 | Safe move: plan, apply, verify, rollback, adopt a manual move | done; three review cycles |
 | 7 | New project | done |
 | 8 | The app as its own project: rebuild, restart, rollback | done |
-| 9 | Release: docs, packaging, licence | MIT licence; README, CHANGELOG, desktop entry; release pipeline and final tag next |
+| 9 | Release: docs, packaging, licence | done: MIT licence, README with screenshots, CHANGELOG, notices; deb, rpm, AUR, tarball, Nix flake, dmg and Windows zip built by CI; stable tags published on GitHub |
 
 ## 1. Discovery
 
@@ -63,3 +63,9 @@ second agent has reviewed it, and the CLI exposes it. GUI parts are checked by a
 
 - The app finds its own source as a project; "Rebuild and restart" builds into a separate
   directory, runs tests, swaps the binary, keeps the previous build for rollback.
+
+## 9. Release
+
+- MIT licence, third-party notices in every package, README, CHANGELOG.
+- CI builds Linux (deb, rpm, tarball, AUR PKGBUILDs), macOS (dmg) and Windows (zip) for a
+  `v*` tag; a stable tag is published on GitHub with its CHANGELOG section.

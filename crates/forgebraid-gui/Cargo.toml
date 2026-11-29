@@ -1,9 +1,10 @@
 [package]
 name = "forgebraid-gui"
-version = "1.0.0-rc.3"
+version = "1.0.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "forgebraid"
@@ -12,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-forgebraid-core = { version = "1.0.0-rc.3", path = "../forgebraid-core" }
+forgebraid-core = { version = "1.0.0", path = "../forgebraid-core" }
 iced = { version = "0.14.0", features = ["advanced", "highlighter", "svg", "tokio"] }
 notify = "8.2.2"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }

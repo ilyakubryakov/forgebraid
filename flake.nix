@@ -73,6 +73,7 @@
           '';
           meta = {
             description = "Desktop project manager for git repositories and coding agents";
+            homepage = "https://github.com/ilyakubryakov/forgebraid";
             license = pkgs.lib.licenses.mit;
             mainProgram = "forgebraid";
             platforms = pkgs.lib.platforms.linux;

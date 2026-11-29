@@ -14,11 +14,11 @@ them is updated, verified and can be rolled back.
 The app ships with its own source as the user's first project: users extend it with their
 own coding agent, and the app rebuilds and restarts itself.
 
-Linux first; Windows and macOS later. Design: [docs/DESIGN.md](docs/DESIGN.md).
+Linux, macOS and Windows. Design: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Status
 
-Early development toward 1.0; progress in `docs/ROADMAP.md`. Decisions are in
+1.0 released; progress and later work in `docs/ROADMAP.md`. Decisions are in
 `docs/DESIGN.md`, section "Decisions"; they outrank the rest of that document.
 
 ## Personal layer
@@ -53,7 +53,7 @@ The app works on people's real projects, including their employers' code.
 - Git through the git CLI with machine formats (`--porcelain`, `-z`), not a git library.
 - No comments except for non-obvious behaviour; names and structure carry the intent.
 - UI text, messages and docs in English.
-- Agent terminals open in the user's terminal (kitty with tmux on Linux first); the app does
+- Agent terminals open in the user's terminal (kitty with tmux on Linux and macOS, Windows Terminal on Windows); the app does
   not embed a terminal.
 
 ## Workflow

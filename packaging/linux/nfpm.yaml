@@ -8,6 +8,7 @@ version: ${VERSION}
 version_schema: semver
 section: devel
 priority: optional
+homepage: https://github.com/ilyakubryakov/forgebraid
 maintainer: Ilya Kubryakov (k3lmiir_0x) <ilya.kubryakov@gmail.com>
 description: |
   Desktop project manager for git repositories and coding agents.
