@@ -1,5 +1,9 @@
 # Changelog
 
+[ForgeBraid](README.md) / [Documentation](docs/README.md) / Releases
+
+[Current release](#110) · [1.0.0](#100) · [Release procedure](docs/RELEASE.md)
+
 ## 1.1.0
 
 - Follow the OniNix Control Center palette as it changes. Use a transparent braid

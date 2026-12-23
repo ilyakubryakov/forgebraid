@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="312" viewBox="0 0 960 312" role="img" aria-labelledby="title description">
+<title id="title">Move a project</title>
+<desc id="description">Plan Choose a location. Inspect every edit. Confirm Apply the edits. Keep a journal. Verify Check Git and project references. Verified Continue in the new location. Rollback Check for later edits first.</desc>
+<rect width="960" height="312" rx="14" fill="#171719"/>
+<g stroke-linejoin="round" stroke-linecap="round">
+<circle cx="46" cy="45" r="6" fill="#ff9953"/>
+<path d="M60 45h268" fill="none" stroke="#ff9953" stroke-width="2"/>
+<path d="M321 39l7 6 -7 6" fill="none" stroke="#ff9953" stroke-width="2"/>
+<text x="36" y="98" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="28" font-weight="700" fill="#f5efe1">Plan</text>
+<text x="36" y="138" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="400" fill="#d6cec1">Choose a location.</text>
+<text x="36" y="166" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="400" fill="#d6cec1">Inspect every edit.</text>
+<circle cx="356" cy="45" r="6" fill="#ff9953"/>
+<path d="M370 45h268" fill="none" stroke="#ff9953" stroke-width="2"/>
+<path d="M631 39l7 6 -7 6" fill="none" stroke="#ff9953" stroke-width="2"/>
+<text x="346" y="98" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="28" font-weight="700" fill="#f5efe1">Confirm</text>
+<text x="346" y="138" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="400" fill="#d6cec1">Apply the edits.</text>
+<text x="346" y="166" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="400" fill="#d6cec1">Keep a journal.</text>
+<circle cx="666" cy="45" r="6" fill="#ff9953"/>
+<text x="656" y="98" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="28" font-weight="700" fill="#f5efe1">Verify</text>
+<text x="656" y="138" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="400" fill="#d6cec1">Check Git and</text>
+<text x="656" y="166" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="400" fill="#d6cec1">project references.</text>
+<path d="M36 197H924" fill="none" stroke="#756b62" stroke-width="1"/>
+<text x="36" y="237" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" fill="#ff9953">Verified</text>
+<text x="36" y="274" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="400" fill="#f5efe1">Continue in the new location.</text>
+<text x="491" y="237" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" fill="#ff9953">Rollback</text>
+<text x="491" y="274" text-anchor="start" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="400" fill="#f5efe1">Check for later edits first.</text>
+</g>
+</svg>

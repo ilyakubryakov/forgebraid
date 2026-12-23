@@ -1,5 +1,7 @@
 # ForgeBraid roadmap
 
+[ForgeBraid](../README.md) / [Documentation](README.md) / Delivery
+
 ## 1.1 and beyond
 
 - Released in 1.1: faster project navigation and session summaries, Git tools and reviews,
@@ -18,15 +20,15 @@ second agent has reviewed it, and the CLI exposes it. GUI parts are checked by a
 
 | # | Milestone | State |
 |---|---|---|
-| 1 | Discovery and `fbraid list` | done |
-| 2 | GUI: catalogue, filters, project card, theming, hub, move, new, builds | done; checked by the owner on Linux, tested on macOS and Windows |
-| 3 | Agent hub: instruction files and drift, sessions, memory, terminals, cross-review | done; three review cycles |
-| 4 | Git actions: diff, commit, fetch, `pull --ff-only`, explicit push | done |
-| 5 | Reference index: who points at a project | done |
-| 6 | Safe move: plan, apply, verify, rollback, adopt a manual move | done; three review cycles |
-| 7 | New project | done |
-| 8 | The app as its own project: rebuild, restart, rollback | done |
-| 9 | Release: docs, packaging, licence | done: MIT licence, README with screenshots, CHANGELOG, notices; deb, rpm, AUR, tarball, Nix flake, dmg and Windows zip built by CI; stable tags published on GitHub |
+| 1 | [Discovery and `fbraid list`](#1-discovery) | done |
+| 2 | [GUI: catalogue, filters, project card, theming, hub, move, new, builds](#2-gui) | done; checked by the owner on Linux, tested on macOS and Windows |
+| 3 | [Agent hub: instruction files and drift, sessions, memory, terminals, cross-review](#3-agent-hub) | done; three review cycles |
+| 4 | [Git actions: diff, commit, fetch, `pull --ff-only`, explicit push](#4-git-actions) | done |
+| 5 | [Reference index: who points at a project](#5-reference-index) | done |
+| 6 | [Safe move: plan, apply, verify, rollback, adopt a manual move](#6-safe-move) | done; three review cycles |
+| 7 | [New project](#7-new-project) | done |
+| 8 | [The app as its own project: rebuild, restart, rollback](#8-self-project) | done |
+| 9 | [Release: docs, packaging, licence](#9-release) | done: MIT licence, README with screenshots, CHANGELOG, notices; deb, rpm, AUR, tarball, Nix flake, dmg and Windows zip built by CI; stable tags published on GitHub |
 
 ## 1. Discovery
 
@@ -81,3 +83,7 @@ second agent has reviewed it, and the CLI exposes it. GUI parts are checked by a
 - MIT licence, third-party notices in every package, README, CHANGELOG.
 - CI builds Linux (deb, rpm, tarball, AUR PKGBUILDs), macOS (dmg) and Windows (zip) for a
   `v*` tag; a stable tag is published on GitHub with its CHANGELOG section.
+
+---
+
+[Previous: Screenshots](SCREENSHOTS.md) · [All guides](README.md) · [Next: Release procedure](RELEASE.md)

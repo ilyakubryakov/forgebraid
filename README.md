@@ -1,26 +1,25 @@
-<p align="center">
-  <img src="packaging/icons/png/forgebraid-128.png" width="96" alt="ForgeBraid logo">
-</p>
+<a id="top"></a>
 
-<h1 align="center">ForgeBraid</h1>
+<h1 align="center"><img src="docs/assets/masthead.svg" width="1080" alt="ForgeBraid"></h1>
 
-<p align="center">
-  Find a project, inspect its changes and pick up the last coding session.<br>
-  Linux, macOS, Windows. Desktop app <code>forgebraid</code> and CLI <code>fbraid</code>.
-</p>
+<p align="center">Find a repository, inspect its changes and resume a coding session.<br>Desktop app and CLI for Linux, macOS and Windows.</p>
 
 <p align="center">
   <a href="https://github.com/ilyakubryakov/forgebraid/releases/latest">Download</a> ·
-  <a href="#what-it-does">What it does</a> ·
   <a href="#install">Install</a> ·
-  <a href="#oninix">OniNix</a> ·
+  <a href="#coding-agents-per-project">Agents</a> ·
   <a href="#command-line">CLI</a> ·
-  <a href="#safety">Safety</a>
+  <a href="#safety">Safety</a> ·
+  <a href="docs/README.md">Guides</a>
 </p>
 
 <p align="center">
   <img src="docs/screenshots/linux-agents-dark.png" alt="ForgeBraid on Linux: the project tree and the agents of a work project">
 </p>
+
+[OniNix](#oninix) can supply the desktop palette. Connect
+[Fleetwright](#optional-fleetwright-integration) on Linux or macOS to search
+project decisions and open a terminal session from the same project.
 
 ## What it does
 
@@ -71,15 +70,20 @@ Claude Code, Codex and Antigravity are first-class:
 
 ### Optional Fleetwright integration
 
-On Linux and macOS, connect [Fleetwright](https://github.com/ilyakubryakov/fleetwright)
+In ForgeBraid 1.1 on Linux and macOS, connect [Fleetwright](https://github.com/ilyakubryakov/fleetwright)
 with **Install Fleetwright** in **Settings > Fleetwright** or in
 **Agents**. Git and Python 3.11+ with SQLite FTS5 and curses are required. Interactive
 agent sessions also need tmux and the agent's CLI. On Windows the panel says **Coming soon**.
 
-ForgeBraid uses an existing installation from `FLEETWRIGHT_DIR` or `agent-console` on
-`PATH` when available. Otherwise it downloads a pinned revision from the upstream GitHub
-repository, verifies its contents and installs it under the ForgeBraid data folder.
+ForgeBraid checks for a compatible checkout at the absolute path in
+`FLEETWRIGHT_DIR`, then looks for one via `agent-console` on `PATH`. It can
+also use its own copy. **Install Fleetwright** downloads a pinned revision
+from GitHub, verifies its contents and stores it in the ForgeBraid data folder.
 Installation needs no administrator privileges and leaves your shell and scheduled jobs alone.
+
+[OniNix 0.5.1](https://github.com/ilyakubryakov/omnissiah-desktop/releases/tag/v0.5.1)
+packages an older Fleetwright without `agent-console`. If you only have that
+version, choose **Install Fleetwright** here. Your terminal commands stay in place.
 
 In **Agents**, open the lead or choose a new session, inspect worktree tasks and diffs,
 request a review, delegate a task, search indexed decisions and check usage. Changing the
@@ -88,6 +92,8 @@ before sending work. After you open the integration, pending questions appear in
 header and can be handled in the Fleetwright console.
 
 ### Preview a move or rename
+
+![A project move starts with a plan. Confirm the selected edits, verify paths and use the journal for rollback if needed.](docs/diagrams/move.svg)
 
 Choose a destination and click **Generate plan**. Read **Impact** for blockers and
 manual checks, inspect **Full edits**, then review and confirm. **Archive** suggests
@@ -134,7 +140,7 @@ previous binary for rollback. For package installations, use your package manage
 
 | Linux · 1.1 | macOS · 1.0 | Windows · 1.0 |
 |---|---|---|
-| ![Linux](docs/screenshots/linux-agents-dark.png) | ![macOS](docs/screenshots/macos.png) | ![Windows](docs/screenshots/windows.png) |
+| [![Linux capture](docs/screenshots/linux-agents-dark.png)](docs/screenshots/linux-agents-dark.png) | [![macOS capture](docs/screenshots/macos.png)](docs/screenshots/macos.png) | [![Windows capture](docs/screenshots/windows.png)](docs/screenshots/windows.png) |
 
 Light and dark follow the system, with built-in themes on top. A tray icon keeps it one
 click away, and closing the window can keep it in the tray (on Linux this needs a
@@ -142,7 +148,7 @@ StatusNotifierItem host, such as KDE Plasma or Waybar).
 
 ## OniNix
 
-ForgeBraid follows the active Control Center palette on first launch. Switch palettes
+On [OniNix](https://oninix.k3lmiir.eu/), ForgeBraid follows the active Control Center palette on first launch. Switch palettes
 in Control Center and the open window updates automatically. If you already picked
 a theme, select **Settings > General > Appearance > Follow OniNix Control Center**
 to restore this behavior. Passing `--theme-file` overrides the selection for that launch.
@@ -151,7 +157,6 @@ Linux packages include a transparent application icon and a symbolic tray icon.
 The OniNix dock can tint the same silhouette to match your desktop.
 
 ## Install
-
 
 Packages for every release are on the
 [releases page](https://github.com/ilyakubryakov/forgebraid/releases/latest):
@@ -238,6 +243,8 @@ fbraid self status|rebuild|rollback|update
 
 ## Configure
 
+[OniNix appearance](#oninix) · [Fleetwright setup](#optional-fleetwright-integration) · [Safety](#safety)
+
 <p align="center">
   <img src="docs/screenshots/linux-settings.png" alt="General settings with the active Control Center palette">
 </p>
@@ -319,3 +326,7 @@ cargo fmt --check
 ## Licence
 
 MIT, see [LICENSE](LICENSE). Third-party assets: [THIRD_PARTY.md](THIRD_PARTY.md).
+
+---
+
+[Back to top](#top) · [Documentation](docs/README.md) · [OniNix](https://github.com/ilyakubryakov/omnissiah-desktop) · [Fleetwright](https://github.com/ilyakubryakov/fleetwright)

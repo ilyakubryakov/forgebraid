@@ -1,9 +1,20 @@
 # Screenshots
 
+[ForgeBraid](../README.md) / [Documentation](README.md) / Design
+
 The pictures in `docs/screenshots/` are taken on a made-up demo world, never on a real
 projects folder. `cargo xtask demo` builds that world: a fake home with Claude Code,
 Codex and Antigravity data, about fifteen git projects in varied states, and a ForgeBraid
 config and tags file. Every name, host and person in it is invented.
+
+## Keep a consistent frame
+
+Use the same demo repository and scale for related captures. Show the real
+window on each platform. For a Linux example on [OniNix](../README.md#oninix),
+keep the panel or window frame visible in a wide shot and crop a second
+capture to the task. Use a neutral background you can redistribute.
+Label the platform and app version. Show [Fleetwright](../README.md#optional-fleetwright-integration)
+only when configured, and check the full frame for personal data.
 
 ## Build the world
 
@@ -126,3 +137,7 @@ and shadow. The desktop in use stays out of the picture.
 
 On macOS use `screencapture -l <window id>`. On Windows capture the window frame
 bounds in the logged-in session. Delete the demo home after the capture session.
+
+---
+
+[Previous: Interface style](STYLE.md) · [All guides](README.md) · [Next: Roadmap](ROADMAP.md)

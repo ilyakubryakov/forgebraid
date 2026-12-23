@@ -1,8 +1,12 @@
 # ForgeBraid style
 
+[ForgeBraid](../README.md) / [Documentation](README.md) / Design
+
 Keep the project tree in a quiet sidebar and use one workspace for the active project or tool.
 Use compact tabs for project views. Keep the title, current branch and status visible when
 the workspace scrolls.
+
+## Color, type and spacing
 
 - **Color.** Use the active theme's background and foreground for the workspace, its surface
   for the sidebar and toolbar, and its selection for the active row. Blend secondary text
@@ -24,6 +28,9 @@ the workspace scrolls.
   the selection surface across the active tree row. Keep scrollbars slim and draw their
   thumb from the palette. A diff has a file list and a scrollable patch. Highlight
   additions, removals and hunk headers with semantic color and keep the patch markers visible.
+
+## Project views
+
 - **Project navigation.** Keep status and work ownership visible in the tree. Put filters
   behind a toggle. Offer Ctrl+K or Cmd+K for project search and commands. Distinguish
   reattaching a terminal, resuming a conversation and starting a new session.
@@ -39,6 +46,9 @@ the workspace scrolls.
   a tag with the number of affected projects.
 - **Editor.** Recheck the Modified badge after a pause in typing. Use Ctrl+W on Linux and
   Windows and Cmd+W on macOS to close the editor.
+
+## Icons
+
 - **Interface icons.** Use embedded monochrome Lucide SVGs for actions, tabs, tree nodes
   and indicators. Use 14 px in buttons and tree rows, 16 px in headers and tabs, and 12 px
   in chips. Align icons to the adjacent text line. Tint each icon at draw time using the
@@ -62,6 +72,8 @@ the workspace scrolls.
       -background black -alpha background -depth 8 RGBA:packaging/icons/forgebraid-symbolic.rgba
   ```
 
+## Menus and tray
+
 - **Project context menu.** Anchor to the pointer on right-click and to the selected row
   with Menu or Shift+F10. Keep disabled items visible with a reason on hover. Put removal
   in the danger zone and label the final action **Move to system trash**.
@@ -80,3 +92,7 @@ Under the same data root, install `packaging/icons/forgebraid-linux.svg` as
 `icons/hicolor/scalable/apps/forgebraid.svg` for `Icon=forgebraid`. Install
 `packaging/icons/forgebraid-symbolic.svg` as
 `icons/hicolor/symbolic/apps/forgebraid-symbolic.svg`.
+
+---
+
+[Previous: Design](DESIGN.md) · [All guides](README.md) · [Next: Screenshots](SCREENSHOTS.md)

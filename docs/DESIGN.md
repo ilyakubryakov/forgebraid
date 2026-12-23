@@ -1,7 +1,10 @@
 # ForgeBraid design
 
-Status: 1.1 released (see `ROADMAP.md`). Section "Decisions" records what is
-settled and outranks the rest; "Provisional choices" are the team's, awaiting the owner.
+[ForgeBraid](../README.md) / [Documentation](README.md) / Design
+
+[Release status](ROADMAP.md) · [Architecture](#architecture) · [Safe move](#safe-move) · [Decisions](#decisions)
+
+The decisions below take precedence over provisional choices.
 
 ## Goals
 
@@ -74,6 +77,8 @@ remote repository together with the folder; automatic cleanup of old sessions or
 transcripts; rewriting history (git, transcripts, logs).
 
 ## Safe move
+
+![A move proceeds from planning to confirmation and verification. The journal and backups support rollback.](diagrams/move.svg)
 
 The plan lists every edit with a diff, and every dependency it cannot handle.
 
@@ -170,3 +175,7 @@ Made by the team while building; the owner confirms or changes them.
   receives the folder through file sync runs `fbraid move adopt` with the same paths for its
   own references, links and agent data. Pausing the sync tool and reporting back are left
   to the user (the plan says so); automating them comes later.
+
+---
+
+[All guides](README.md) · [Next: Interface style](STYLE.md)

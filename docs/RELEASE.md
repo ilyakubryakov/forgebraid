@@ -1,5 +1,7 @@
 # Releasing
 
+[ForgeBraid](../README.md) / [Documentation](README.md) / Delivery
+
 Release artifacts are built on machines the maintainer controls, not on a hosted CI.
 
 ## Linux
@@ -87,3 +89,7 @@ One-time setup:
 
 Pushing the PKGBUILDs to the AUR and a nixpkgs pull request stay manual. Builds are
 unsigned.
+
+---
+
+[Previous: Roadmap](ROADMAP.md) · [All guides](README.md)
