@@ -190,6 +190,9 @@ fn assemble_notices(root: &Path, notices: &Path) -> Result<()> {
         .args(["metadata", "--locked", "--format-version", "1"])
         .output()
         .map_err(|error| format!("cargo metadata: {error}"))?;
+    if !metadata.status.success() {
+        return Err(format!("cargo metadata failed with {}", metadata.status));
+    }
     let text = String::from_utf8_lossy(&metadata.stdout);
     for manifest in text.split("\"manifest_path\":\"").skip(1) {
         let Some(path) = manifest.split('"').next() else {
@@ -253,6 +256,8 @@ fn linux(
                 .current_dir(root)
                 .env("CARGO_TARGET_DIR", &target_dir)
                 .env("FORGEBRAID_PACKAGED", "1")
+                .env_remove("LIBSQLITE3_SYS_USE_PKG_CONFIG")
+                .env_remove("ZSTD_SYS_USE_PKG_CONFIG")
                 .args(["zigbuild", "--locked", "--release", "--target"])
                 .arg(format!("{triple}.{GLIBC}"))
                 .args(["-p", "forgebraid-cli", "-p", "forgebraid-gui"]),
@@ -270,8 +275,12 @@ fn linux(
             &stage.join("forgebraid.desktop"),
         )?;
         copy(
-            &root.join("packaging/icons/forgebraid.svg"),
+            &root.join("packaging/icons/forgebraid-linux.svg"),
             &stage.join("forgebraid.svg"),
+        )?;
+        copy(
+            &root.join("packaging/icons/forgebraid-symbolic.svg"),
+            &stage.join("forgebraid-symbolic.svg"),
         )?;
         copy(&root.join("LICENSE"), &stage.join("LICENSE"))?;
         copy_tree(notices, &stage.join("notices"))?;

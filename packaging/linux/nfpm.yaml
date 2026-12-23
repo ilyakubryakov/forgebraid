@@ -9,7 +9,7 @@ version_schema: semver
 section: devel
 priority: optional
 homepage: https://github.com/ilyakubryakov/forgebraid
-maintainer: Ilya Kubryakov (k3lmiir_0x) <ilya.kubryakov@gmail.com>
+maintainer: Ilya Kubryakov <ilyakubryakov@users.noreply.github.com>
 description: |
   Desktop project manager for git repositories and coding agents.
   Finds every project under a projects root, shows git state, agent setup,
@@ -53,8 +53,10 @@ contents:
       mode: 0755
   - src: ./packaging/linux/forgebraid.desktop
     dst: /usr/share/applications/forgebraid.desktop
-  - src: ./packaging/icons/forgebraid.svg
+  - src: ./packaging/icons/forgebraid-linux.svg
     dst: /usr/share/icons/hicolor/scalable/apps/forgebraid.svg
+  - src: ./packaging/icons/forgebraid-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/forgebraid-symbolic.svg
   - src: ./LICENSE
     dst: /usr/share/licenses/forgebraid/LICENSE
   - src: ${NOTICES}

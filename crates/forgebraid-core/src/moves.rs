@@ -347,6 +347,17 @@ fn plan_paths(request: &PlanRequest, from: PathBuf, to: PathBuf) -> Result<Plan,
         include_inside: true,
     });
     let mut manual = Vec::new();
+    if let Some(home) = &request.home {
+        for reason in crate::fleetwright::path_warnings(home, &from) {
+            manual.push(Manual {
+                file: from.clone(),
+                line: 0,
+                column: 0,
+                reason,
+                excerpt: String::new(),
+            });
+        }
+    }
     if let Some(reason) = partial_process_check {
         manual.push(Manual {
             file: here.clone(),
@@ -1001,6 +1012,8 @@ pub struct JournalSummary {
     pub total_steps: usize,
     pub applied_steps: usize,
     pub rolled_back_steps: usize,
+    pub pending_rollback_steps: usize,
+    pub has_recorded_steps: bool,
     pub repaired_after_rollback: bool,
 }
 
@@ -1037,6 +1050,8 @@ impl Journal {
             total_steps: plan.steps.len(),
             applied_steps: count(Status::Applied),
             rolled_back_steps: count(Status::RolledBack),
+            pending_rollback_steps: pending_rollback(&entries, plan.steps.len()).len(),
+            has_recorded_steps: has_recorded_steps(&entries, plan.steps.len()),
             repaired_after_rollback: entries.iter().any(|entry| entry.status == Status::Repaired),
         })
     }
@@ -1095,6 +1110,15 @@ pub fn check_against_fresh_plan(plan: &Plan, request: &PlanRequest) -> Result<()
     let fresh = self::plan(request)?;
     if !fresh.blockers.is_empty() {
         return Err(MoveError::Blocked(fresh.blockers));
+    }
+    if fresh
+        .manual
+        .iter()
+        .any(|item| item.reason.starts_with("Fleetwright ") && !plan.manual.contains(item))
+    {
+        return Err(MoveError::Untrusted(
+            "Fleetwright tasks changed. Generate a new plan.".into(),
+        ));
     }
     if fresh.adopt != plan.adopt {
         return Err(MoveError::Untrusted(
@@ -1440,8 +1464,83 @@ impl JournalLock {
     }
 }
 
+fn has_recorded_steps(entries: &[LogEntry], total: usize) -> bool {
+    entries
+        .iter()
+        .any(|e| e.step < total && matches!(e.status, Status::Started | Status::Applied))
+}
+
+fn pending_rollback(entries: &[LogEntry], total: usize) -> Vec<usize> {
+    let mut touched: Vec<usize> = entries
+        .iter()
+        .filter(|entry| matches!(entry.status, Status::Started | Status::Applied))
+        .map(|entry| entry.step)
+        .filter(|step| *step < total)
+        .collect();
+    // The record of the step that was running when a crash cut the journal can be lost, so
+    // the step after the last recorded one is checked as well.
+    let Some(last) = touched.iter().max() else {
+        return Vec::new();
+    };
+    let next = last + 1;
+    if next < total {
+        touched.push(next);
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    let reverted: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|e| e.status == Status::RolledBack)
+        .map(|e| e.step)
+        .collect();
+    touched.retain(|step| !reverted.contains(step));
+    touched
+}
+
+fn check_rollback_location(journal: &Journal, plan: &Plan) -> Result<(), MoveError> {
+    let directory = |path: &Path| -> Result<bool, MoveError> {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(_) => Err(MoveError::Changed(path.to_owned())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io(path)(error)),
+        }
+    };
+    let location = match (directory(&plan.from)?, directory(&plan.to)?) {
+        (false, true) => &plan.to,
+        (true, false) if !plan.adopt => &plan.from,
+        _ => {
+            return Err(MoveError::Journal(
+                journal.dir.clone(),
+                format!(
+                    "Cannot locate the moved folder unambiguously. Check {} and {} before rollback.",
+                    plan.from.display(),
+                    plan.to.display()
+                ),
+            ));
+        }
+    };
+    if plan.from_identity.is_some() && identity(location) != plan.from_identity {
+        return Err(MoveError::Journal(
+            journal.dir.clone(),
+            format!(
+                "{} is not the folder that was moved; resolve by hand",
+                location.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn rollback_locked(journal: &Journal, accept_partial: bool) -> Result<(), MoveError> {
     let plan = journal.plan()?;
+    let entries = journal.entries()?;
+    if !has_recorded_steps(&entries, plan.steps.len()) {
+        return Err(MoveError::Journal(
+            journal.dir.clone(),
+            "No recorded move steps. Check the folder locations manually.".into(),
+        ));
+    }
     // The moved folder sits at the destination until its move step is reversed; a
     // program working in it would see files change under it, as with a move.
     let moved = if plan.to.exists() {
@@ -1471,41 +1570,23 @@ fn rollback_locked(journal: &Journal, accept_partial: bool) -> Result<(), MoveEr
     {
         return Err(MoveError::PartialProcessCheck(reason));
     }
-    let entries = journal.entries()?;
     let mut created: std::collections::HashMap<usize, Vec<PathBuf>> = Default::default();
     for entry in &entries {
         if !entry.created_dirs.is_empty() {
             created.insert(entry.step, entry.created_dirs.clone());
         }
     }
-    let mut touched: Vec<usize> = entries
-        .iter()
-        .filter(|entry| matches!(entry.status, Status::Started | Status::Applied))
-        .map(|entry| entry.step)
-        .filter(|step| *step < plan.steps.len())
-        .collect();
-    // The record of the step that was running when a crash cut the journal can be lost, so
-    // the step after the last recorded one is checked as well.
-    let next = touched.iter().max().map_or(0, |last| last + 1);
-    if next < plan.steps.len() {
-        touched.push(next);
-    }
-    touched.sort_unstable();
-    touched.dedup();
-    let moved_back_target = &plan.to;
-    if plan.from_identity.is_some()
-        && moved_back_target.symlink_metadata().is_ok()
-        && (plan.adopt || plan.from.symlink_metadata().is_err())
-        && identity(moved_back_target) != plan.from_identity
+    let touched = pending_rollback(&entries, plan.steps.len());
+    if touched.is_empty()
+        && (entries.iter().any(|e| e.status == Status::Repaired)
+            || !plan
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::RepairWorktrees { .. })))
     {
-        return Err(MoveError::Journal(
-            journal.dir.clone(),
-            format!(
-                "{} is not the folder that was moved; resolve by hand",
-                moved_back_target.display()
-            ),
-        ));
+        return Ok(());
     }
+    check_rollback_location(journal, &plan)?;
     for &index in touched.iter().rev() {
         let Some(step) = plan.steps.get(index) else {
             return Err(MoveError::Journal(
@@ -1555,6 +1636,7 @@ fn rollback_locked(journal: &Journal, accept_partial: bool) -> Result<(), MoveEr
                 }
             }
             Step::MoveDirectory { from, to } => {
+                check_rollback_location(journal, &plan)?;
                 let moved = to.symlink_metadata().is_ok() && from.symlink_metadata().is_err();
                 if moved && plan.from_identity.is_some() && identity(to) != plan.from_identity {
                     return Err(MoveError::Journal(

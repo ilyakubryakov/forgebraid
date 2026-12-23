@@ -1,3 +1,4 @@
+pub mod git_tools;
 mod terminal;
 
 use std::ops::Range;
@@ -23,6 +24,9 @@ pub fn display_error(error: impl std::fmt::Display) -> String {
 #[derive(Debug, Clone)]
 pub enum GitAction {
     ChangedFiles,
+    FileDiff(DiffScope, ChangedFile),
+    Tool(git_tools::Query),
+    ConfirmedTool(Box<git_tools::Confirmation>),
     Diff(DiffScope),
     Stage(ChangedFile),
     Unstage(ChangedFile),
@@ -36,6 +40,12 @@ pub enum GitAction {
 impl GitAction {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::FileDiff(..) => "File diff",
+            Self::Tool(_) => "Reading Git details",
+            Self::ConfirmedTool(action) => match action.request {
+                git_tools::Request::Review(..) => "Reviewing in a disposable copy",
+                git_tools::Request::Change(..) => "Applying Git operation",
+            },
             Self::ChangedFiles => "List changed files",
             Self::Diff(DiffScope::Unstaged) => "Unstaged diff",
             Self::Diff(DiffScope::Staged) => "Staged diff",
@@ -119,6 +129,7 @@ impl PushConfirmation {
 
 #[derive(Debug, Clone)]
 pub enum ConfirmationAction {
+    Tool(Box<git_tools::Confirmation>),
     WorkNetwork(NetworkAction),
     Commit(CommitTarget),
     Push(PushConfirmation),
@@ -146,12 +157,16 @@ impl Confirmation {
 
     pub fn accepts(&self, id: u64, now: Instant) -> bool {
         let work = matches!(&self.action, ConfirmationAction::Push(push) if push.is_work())
-            || matches!(self.action, ConfirmationAction::WorkNetwork(_));
+            || matches!(
+                self.action,
+                ConfirmationAction::WorkNetwork(_) | ConfirmationAction::Tool(_)
+            );
         self.id == id && (!work || prompt_ready(self.shown_at, now))
     }
 
     pub fn into_git_action(self) -> GitAction {
         match self.action {
+            ConfirmationAction::Tool(action) => GitAction::ConfirmedTool(action),
             ConfirmationAction::WorkNetwork(action) => GitAction::ConfirmedNetwork(action),
             ConfirmationAction::Commit(target) => GitAction::Commit(target),
             ConfirmationAction::Push(target) => GitAction::Push(target),
@@ -187,6 +202,7 @@ fn file_paths(file: &ChangedFile, status: char) -> Option<Vec<PathBuf>> {
 
 #[derive(Debug, Clone)]
 pub enum GitOutcome {
+    Tool(Arc<git_tools::View>),
     Files,
     Diff(DiffScope, Arc<Diff>),
     Done(String),
@@ -378,6 +394,7 @@ pub fn display_diff_header(line: &str) -> Option<String> {
 
 #[derive(Default)]
 pub struct ProjectActivity {
+    pub tools: git_tools::State,
     pub git_busy: Option<&'static str>,
     pub git_needs_close_warning: bool,
     pub git_confirmation_epoch: u64,
@@ -426,6 +443,13 @@ pub fn git_action(
 
 fn run_git_action(path: &Path, config: &Config, action: GitAction) -> Result<GitOutcome, String> {
     let result = match action {
+        GitAction::ConfirmedTool(action) => return git_tools::execute(path, config, *action),
+        GitAction::Tool(query) => return git_tools::read(path, query),
+        GitAction::FileDiff(scope, file) => {
+            return forgebraid_core::git_tools::file_diff(path, &file, scope)
+                .map(|diff| GitOutcome::Diff(scope, Arc::new(Diff::new(diff))))
+                .map_err(display_error);
+        }
         GitAction::ChangedFiles => return Ok(GitOutcome::Files),
         GitAction::Diff(scope) => {
             return git_ops::diff(path, scope)

@@ -321,7 +321,7 @@ fn plan_apply_verify_and_rollback() {
         verification.remaining_references
     );
 
-    moves::rollback(&journal).unwrap();
+    moves::rollback_accepting(&journal, true).unwrap();
     assert!(world.from.exists());
     assert!(!world.to.exists());
     assert!(
@@ -358,7 +358,7 @@ fn rollback_stops_at_a_newer_edit_and_resumes() {
     let after = std::fs::read_to_string(&notes).unwrap();
     std::fs::write(&notes, format!("{after}newer\n")).unwrap();
 
-    let error = moves::rollback(&journal).unwrap_err();
+    let error = moves::rollback_accepting(&journal, true).unwrap_err();
     assert!(matches!(error, MoveError::NewerEdit(..)), "{error}");
     assert!(
         world.to.exists(),
@@ -366,9 +366,12 @@ fn rollback_stops_at_a_newer_edit_and_resumes() {
     );
 
     std::fs::write(&notes, after).unwrap();
-    moves::rollback(&Journal {
-        dir: journal.dir.clone(),
-    })
+    moves::rollback_accepting(
+        &Journal {
+            dir: journal.dir.clone(),
+        },
+        true,
+    )
     .unwrap();
     assert_same(&before, &snapshot(&world.base));
 }
@@ -472,7 +475,7 @@ fn adopt_a_folder_that_was_moved_by_hand() {
         verification.remaining_references
     );
 
-    moves::rollback(&journal).unwrap();
+    moves::rollback_accepting(&journal, true).unwrap();
     assert!(
         world.to.exists(),
         "adopt never moves the project folder back"
@@ -497,6 +500,82 @@ fn journal_reached_through_a_symlink_inside_the_folder_is_refused() {
 }
 
 #[test]
+fn abandoned_plan_cannot_roll_back_a_later_move() {
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    let abandoned = Journal::for_plan(&world.journal, &plan);
+    std::fs::create_dir_all(&abandoned.dir).unwrap();
+    moves::write_plan(&plan, &abandoned.dir.join("plan.json")).unwrap();
+    let next = moves::plan(&request).unwrap();
+    moves::apply(&next, &request, &world.journal).unwrap();
+    for log in ["", "{", "{\"step\":0,\"status\":\"rolled_back\"}\n"] {
+        std::fs::write(abandoned.dir.join("log.jsonl"), log).unwrap();
+        let before = snapshot(&world.base);
+        let summary = abandoned.summary().unwrap();
+        assert!(!summary.has_recorded_steps);
+        assert_eq!(summary.pending_rollback_steps, 0);
+        assert!(matches!(
+            moves::rollback_accepting(&abandoned, true),
+            Err(MoveError::Journal(..))
+        ));
+        assert_same(&before, &snapshot(&world.base));
+    }
+}
+
+#[test]
+fn rollback_checks_both_endpoints_before_touching_references() {
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    let journal = moves::apply(&plan, &request, &world.journal).unwrap();
+    let third = world.base.join("moved-again");
+    std::fs::rename(&world.to, &third).unwrap();
+    let before = snapshot(&world.base);
+    assert!(matches!(
+        moves::rollback_accepting(&journal, true),
+        Err(MoveError::Journal(..))
+    ));
+    assert_same(&before, &snapshot(&world.base));
+    std::fs::rename(third, &world.to).unwrap();
+    std::fs::create_dir_all(&world.from).unwrap();
+    let before = snapshot(&world.base);
+    assert!(matches!(
+        moves::rollback_accepting(&journal, true),
+        Err(MoveError::Journal(..))
+    ));
+    assert_same(&before, &snapshot(&world.base));
+    assert!(journal.summary().unwrap().fully_applied());
+}
+
+#[test]
+fn completed_partial_rollback_cannot_undo_a_later_move() {
+    let world = world();
+    let request = world.request();
+    let plan = moves::plan(&request).unwrap();
+    assert!(plan.steps.len() > 2);
+    let first = moves::apply(&plan, &request, &world.journal).unwrap();
+    moves::rollback_accepting(&first, true).unwrap();
+    let log = first.dir.join("log.jsonl");
+    // Simulate a failure on the first step, with the extra crash-recovery step checked.
+    std::fs::write(
+        &log,
+        concat!(
+            "{\"step\":0,\"status\":\"started\"}\n",
+            "{\"step\":1,\"status\":\"rolled_back\"}\n",
+            "{\"step\":0,\"status\":\"rolled_back\"}\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(first.summary().unwrap().pending_rollback_steps, 0);
+    let next = moves::plan(&request).unwrap();
+    moves::apply(&next, &request, &world.journal).unwrap();
+    moves::rollback_accepting(&first, true).unwrap();
+    assert!(world.to.is_dir());
+    assert!(!world.from.exists());
+}
+
+#[test]
 fn rollback_survives_a_cut_off_journal_line() {
     let world = world();
     let before = snapshot(&world.base);
@@ -508,8 +587,8 @@ fn rollback_survives_a_cut_off_journal_line() {
     bytes.truncate(bytes.len() - 7);
     bytes.extend_from_slice(&[0xD0]);
     std::fs::write(&log, bytes).unwrap();
-    moves::rollback(&journal).unwrap();
-    moves::rollback(&journal).unwrap();
+    moves::rollback_accepting(&journal, true).unwrap();
+    moves::rollback_accepting(&journal, true).unwrap();
     assert_same(&before, &snapshot(&world.base));
 }
 
@@ -708,7 +787,7 @@ fn journals_are_listed_with_their_state() {
     let listed = moves::journals(&world.journal);
     assert_eq!(listed.len(), 1);
     assert!(listed[0].fully_applied());
-    moves::rollback(&journal).unwrap();
+    moves::rollback_accepting(&journal, true).unwrap();
     let listed = moves::journals(&world.journal);
     assert!(listed[0].rolled_back());
     assert!(listed[0].repaired_after_rollback);
@@ -738,11 +817,11 @@ fn a_journal_in_use_cannot_be_rolled_back_twice_at_once() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let error = moves::rollback(&journal).unwrap_err();
+    let error = moves::rollback_accepting(&journal, true).unwrap_err();
     assert!(matches!(error, MoveError::JournalBusy(_)), "{error}");
     assert!(world.to.exists(), "nothing was rolled back");
     drop(holder);
-    moves::rollback(&journal).unwrap();
+    moves::rollback_accepting(&journal, true).unwrap();
     assert!(world.from.exists());
 }
 

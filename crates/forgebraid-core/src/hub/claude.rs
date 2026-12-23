@@ -10,7 +10,7 @@ use crate::agents::Agent;
 
 pub const HEAD_CAP: u64 = 1024 * 1024;
 pub const TAIL_CAP: u64 = 64 * 1024;
-const SLUG_LIMIT: usize = 200;
+pub(super) const SLUG_LIMIT: usize = 200;
 const CLAUDE_JSON_CAP: u64 = 64 * 1024 * 1024;
 const REGISTRY_CAP: u64 = 64 * 1024;
 const PROMPT_CHARS: usize = 200;
@@ -86,13 +86,13 @@ pub fn project_folder(homes: &AgentHomes, project: &Path) -> PathBuf {
 /// Whether Claude Code may have named the folder of `project` after another spelling
 /// of its path: on Windows the drive letter is written as the session's working folder
 /// had it (`C--x` or `c--x`), and on a case-insensitive volume so is every letter.
-fn spelled_variously(project: &Path) -> bool {
+pub(super) fn spelled_variously(project: &Path) -> bool {
     cfg!(windows) || crate::pathforms::case_insensitive(project)
 }
 
 /// Whether `name` is the folder name `exact` spelled with other letter case where the
 /// path of `project` allows it.
-fn same_slug(name: &str, exact: &str, fold: bool) -> bool {
+pub(super) fn same_slug(name: &str, exact: &str, fold: bool) -> bool {
     let (name, exact) = (name.as_bytes(), exact.as_bytes());
     if fold {
         name.eq_ignore_ascii_case(exact)
@@ -353,7 +353,7 @@ pub fn sessions(homes: &AgentHomes, project: &Path) -> ClaudeSessions {
     found
 }
 
-fn project_folders(homes: &AgentHomes) -> Vec<(String, PathBuf)> {
+pub(super) fn project_folders(homes: &AgentHomes) -> Vec<(String, PathBuf)> {
     std::fs::read_dir(homes.claude.join("projects"))
         .into_iter()
         .flatten()
@@ -362,7 +362,7 @@ fn project_folders(homes: &AgentHomes) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-fn old_subdir(cwd: &Path, project: &Path, folder: &str, exact: &str) -> bool {
+pub(super) fn old_subdir(cwd: &Path, project: &Path, folder: &str, exact: &str) -> bool {
     let parts: Vec<&std::ffi::OsStr> = cwd
         .components()
         .filter_map(|component| match component {
@@ -380,18 +380,22 @@ fn old_subdir(cwd: &Path, project: &Path, folder: &str, exact: &str) -> bool {
 }
 
 fn known_heads(homes: &AgentHomes, project: &Path) -> Vec<String> {
-    known_projects(homes)
-        .into_iter()
+    heads_excluding(&known_projects(homes), project)
+}
+
+pub(super) fn heads_excluding(known: &[PathBuf], project: &Path) -> Vec<String> {
+    known
+        .iter()
         .filter(|known| !known.starts_with(project))
         .map(|known| {
-            let mut head = slug(&known);
+            let mut head = slug(known);
             head.truncate(SLUG_LIMIT);
             head
         })
         .collect()
 }
 
-fn hashed_head_is_shared(folder: &str, other_heads: &[String]) -> bool {
+pub(super) fn hashed_head_is_shared(folder: &str, other_heads: &[String]) -> bool {
     if folder.len() <= SLUG_LIMIT {
         return false;
     }
@@ -441,7 +445,7 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn session_files(folder: &Path) -> Vec<PathBuf> {
+pub(super) fn session_files(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -456,6 +460,14 @@ fn session_files(folder: &Path) -> Vec<PathBuf> {
 }
 
 fn session(file: PathBuf, transcript: Transcript, attribution: Attribution) -> Session {
+    build_session(file, &transcript, attribution)
+}
+
+pub(super) fn build_session(
+    file: PathBuf,
+    transcript: &Transcript,
+    attribution: Attribution,
+) -> Session {
     let id = transcript.session_id.clone().unwrap_or_else(|| {
         file.file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
@@ -465,10 +477,10 @@ fn session(file: PathBuf, transcript: Transcript, attribution: Attribution) -> S
     session.title = transcript.title().map(str::to_owned);
     session.interactive = transcript.interactive();
     session.cwd = transcript.cwd().map(Path::to_owned);
-    session.started = transcript.first_timestamp;
-    session.updated = transcript.last_timestamp;
-    session.first_prompt = transcript.first_prompt;
-    session.branch = transcript.branch;
+    session.started = transcript.first_timestamp.clone();
+    session.updated = transcript.last_timestamp.clone();
+    session.first_prompt = transcript.first_prompt.clone();
+    session.branch = transcript.branch.clone();
     session.file = Some(file);
     session
 }
@@ -701,5 +713,18 @@ mod tests {
         assert_eq!(java_hash("polygenelubricants"), i32::MIN);
         assert_eq!(base36(i32::MIN.unsigned_abs()), "zik0zk");
         assert_eq!(base36(0), "0");
+    }
+
+    #[test]
+    fn heads_excluding_detects_shared_long_slug_prefixes() {
+        let project = PathBuf::from(format!("/{}/a", "p".repeat(180)));
+        let sibling = PathBuf::from(format!("/{}/b", "p".repeat(180)));
+        let nested = project.join("sub");
+        let heads = heads_excluding(&[project.clone(), nested, sibling.clone()], &project);
+        assert_eq!(heads.len(), 1);
+        let long_folder = slug(&sibling.join("deep/folder/name/past/limit"));
+        assert!(long_folder.len() > SLUG_LIMIT);
+        assert!(hashed_head_is_shared(&long_folder, &heads));
+        assert!(!hashed_head_is_shared("-short-folder", &heads));
     }
 }

@@ -130,17 +130,17 @@ fn tray_quit_restores_a_hidden_window_for_running_operations() {
 
     let dir = tempfile::tempdir().unwrap();
     for screen in [
-        Screen::Move(MoveDialog {
+        Screen::Move(Box::new(MoveDialog {
             applying: true,
             ..MoveDialog::default()
-        }),
-        Screen::Move(MoveDialog {
+        })),
+        Screen::Move(Box::new(MoveDialog {
             rollback: Rollback {
                 busy: true,
                 ..Rollback::default()
             },
             ..MoveDialog::default()
-        }),
+        })),
         Screen::Builds(BuildDialog {
             busy: Some(BuildAction::Rebuild),
             ..BuildDialog::default()

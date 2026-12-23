@@ -216,7 +216,7 @@ jobs:
   # CHANGELOG.md and every artifact of the Forgejo release, which is then published too.
   # Safe to re-run: an existing GitHub release is reused and its assets replaced.
   # Needs the secret GH_RELEASE_TOKEN (fine-grained, Contents: read and write on that
-  # repository) and the variable GH_REPO (owner/name). Tokens never go on a command line.
+  # repository) and the variable GH_REPO (owner/forgebraid). Tokens never go on a command line.
   publish-github:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
     needs: [release-linux, release-macos, release-windows]
@@ -231,7 +231,8 @@ jobs:
     steps:
       - name: Tools
         run: |
-          for path in $(nix --extra-experimental-features "nix-command flakes" build --no-link --print-out-paths nixpkgs#git nixpkgs#curl nixpkgs#jq nixpkgs#gawk nixpkgs#coreutils); do
+          for path in $(nix --extra-experimental-features "nix-command flakes" build --no-link --print-out-paths \
+            nixpkgs#git nixpkgs#curl nixpkgs#jq nixpkgs#gawk nixpkgs#coreutils nixpkgs#gnutar nixpkgs#gzip nixpkgs#gnugrep); do
             echo "$path/bin" >> "$GITHUB_PATH"
           done
       - name: Check
@@ -241,11 +242,14 @@ jobs:
           tag="${GITHUB_REF#refs/tags/}"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$tag is not a stable vX.Y.Z tag" >&2; exit 1; }
           [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] || { echo "set the GH_RELEASE_TOKEN secret and the GH_REPO variable" >&2; exit 1; }
+          [[ "$GH_REPO" =~ ^[A-Za-z0-9_-]+/forgebraid$ ]] || { echo "GH_REPO must be owner/forgebraid" >&2; exit 1; }
           # Headers in files keep the tokens out of the process list.
           umask 077
           printf 'Authorization: token %s\n' "$TOKEN" > "${RUNNER_TEMP:-/tmp}/forgejo.h"
           printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\n' "$GH_TOKEN" > "${RUNNER_TEMP:-/tmp}/github.h"
-          # Everything that can stop the release is checked before anything reaches GitHub.
+          # Attachment downloads are web routes: they take basic authentication, not a token header.
+          printf 'machine %s login token password %s\n' "${GITHUB_SERVER_URL#https://}" "$TOKEN" > "${RUNNER_TEMP:-/tmp}/forgejo.netrc"
+          # Check the package version and release notes before pushing the tag.
           version="${tag#v}"
           raw="${GITHUB_SERVER_URL}/api/v1/repos/${{ github.repository }}/raw"
           curl -sSf -H "@${RUNNER_TEMP:-/tmp}/forgejo.h" -o Cargo.toml "$raw/crates/forgebraid-cli/Cargo.toml?ref=$SHA"
@@ -254,6 +258,59 @@ jobs:
           curl -sSf -H "@${RUNNER_TEMP:-/tmp}/forgejo.h" -o CHANGELOG.md "$raw/CHANGELOG.md?ref=$SHA"
           awk -v head="## ${version}" '$0 == head {on = 1; next} on && /^## / {on = 0} on' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no \"## ${version}\" section" >&2; exit 1; }
+      - name: Check release attachments
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset TOKEN GH_TOKEN
+          export LC_ALL=C
+          tag="${GITHUB_REF#refs/tags/}"
+          version="${tag#v}"
+          forgejo="${GITHUB_SERVER_URL}/api/v1/repos/${{ github.repository }}"
+          fj() { curl -q -sSf -H "@${RUNNER_TEMP:-/tmp}/forgejo.h" "$@"; }
+          work=$(mktemp -d)
+          mkdir "$work/assets"
+
+          forgejo_release=$(fj "$forgejo/releases/tags/$tag")
+          echo "$forgejo_release" | jq -er '.id | numbers' > "$work/forgejo.id"
+          echo "$forgejo_release" | jq -er '.assets | length > 0' > /dev/null
+          # A re-run release job adds a second asset with the same name: take the newest.
+          echo "$forgejo_release" |
+            jq -r '.assets | group_by(.name) | map(max_by(.id))[] | [.name, .browser_download_url] | @tsv' > "$work/assets.tsv"
+          while IFS=$'\t' read -r name url; do
+            [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*$ ]] || { echo "Invalid asset name $name" >&2; exit 1; }
+            case "$url" in
+              "${GITHUB_SERVER_URL}"/*) ;;
+              *) echo "$name is stored outside Forgejo ($url); not copied with the token" >&2; exit 1 ;;
+            esac
+            curl -q -sSfL --proto '=https' --netrc-file "${RUNNER_TEMP:-/tmp}/forgejo.netrc" -o "$work/assets/$name" "$url"
+            [ -s "$work/assets/$name" ] || { echo "Empty asset $name" >&2; exit 1; }
+          done < "$work/assets.tsv"
+
+          source_url="https://github.com/${GH_REPO}/archive/refs/tags/${tag}.tar.gz"
+          digest() { sha256sum "$1" | awk '{print $1}'; }
+          (
+            cd "$work/assets"
+            linux="forgebraid-$version-x86_64-linux.tar.gz"
+            linux_files=("$linux" "forgebraid_${version}_amd64.deb" "forgebraid-$version-1.x86_64.rpm" PKGBUILD-bin)
+            for name in "${linux_files[@]}" PKGBUILD SHA256SUMS \
+                "ForgeBraid-$version-aarch64-macos.dmg" "ForgeBraid-$version-x86_64-windows.zip"; do
+              [ -s "$name" ] || { echo "Missing asset $name" >&2; exit 1; }
+            done
+            # Only allow local filenames in the incoming Linux manifest.
+            awk '!/^[[:xdigit:]]{64}  [A-Za-z0-9][A-Za-z0-9_.+-]*$/ {exit 1} {print $2}' SHA256SUMS > ../checked-files
+            for name in "${linux_files[@]}"; do
+              grep -Fxq "$name" ../checked-files || { echo "Missing Linux checksum for $name" >&2; exit 1; }
+            done
+            sha256sum --check --strict SHA256SUMS
+            mv SHA256SUMS ../linux-sums
+            grep -Fxq "sha256sums=('$(digest "$linux")')" PKGBUILD-bin || { echo "Wrong tarball checksum in PKGBUILD-bin" >&2; exit 1; }
+            grep -Fxq "source=(\"\$pkgname-$version.tar.gz::$source_url\")" PKGBUILD || { echo "Wrong source URL in PKGBUILD" >&2; exit 1; }
+            checksums=$(grep '^sha256sums=' PKGBUILD)
+            [[ "$checksums" = "sha256sums=('FILL-IN-AFTER-THE-TAG-IS-PUBLISHED')" || "$checksums" =~ ^sha256sums=\(\'[a-f0-9]{64}\'\)$ ]] ||
+              { echo "Invalid source checksum field in PKGBUILD" >&2; exit 1; }
+          )
+          printf 'RELEASE_WORK=%s\nSOURCE_URL=%s\n' "$work" "$source_url" >> "$GITHUB_ENV"
       - name: Push to GitHub
         shell: bash
         run: |
@@ -269,12 +326,39 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          unset TOKEN GH_TOKEN
+          export LC_ALL=C
           tag="${GITHUB_REF#refs/tags/}"
           version="${tag#v}"
           forgejo="${GITHUB_SERVER_URL}/api/v1/repos/${{ github.repository }}"
           github="https://api.github.com/repos/${GH_REPO}"
-          fj() { curl -sSf -H "@${RUNNER_TEMP:-/tmp}/forgejo.h" "$@"; }
-          gh() { curl -sSf -H "@${RUNNER_TEMP:-/tmp}/github.h" "$@"; }
+          fj() { curl -q -sSf -H "@${RUNNER_TEMP:-/tmp}/forgejo.h" "$@"; }
+          gh() { curl -q -sSf -H "@${RUNNER_TEMP:-/tmp}/github.h" "$@"; }
+          work="${RELEASE_WORK:?}"
+          trap 'rm -rf -- "$work"' EXIT
+          forgejo_id=$(<"$work/forgejo.id")
+          # Fetch the exact public URL used by makepkg without credentials, including on redirects.
+          curl -q -sSfL --proto '=https' --retry 5 --retry-all-errors --max-time 120 \
+            -o "$work/source.tar.gz" "$SOURCE_URL"
+          tar -xOzf "$work/source.tar.gz" "forgebraid-$version/crates/forgebraid-cli/Cargo.toml" > "$work/tag.toml"
+          digest() { sha256sum "$1" | awk '{print $1}'; }
+          [ "$(digest "$work/tag.toml")" = "$(digest Cargo.toml)" ] || { echo "Unexpected tag archive" >&2; exit 1; }
+          source_sha=$(digest "$work/source.tar.gz")
+          (
+            cd "$work/assets"
+            awk -v expected="sha256sums=('$source_sha')" -v placeholder="sha256sums=('FILL-IN-AFTER-THE-TAG-IS-PUBLISHED')" '
+              /^sha256sums=/ {
+                if ($0 != expected && $0 != placeholder) exit 1
+                count++
+                $0 = expected
+              }
+              {print}
+              END {if (count != 1) exit 1}
+            ' PKGBUILD > ../PKGBUILD || { echo "Unexpected source checksum in PKGBUILD" >&2; exit 1; }
+            mv ../PKGBUILD PKGBUILD
+            sha256sum -- * > ../SHA256SUMS
+            sha256sum --check --strict ../SHA256SUMS
+          )
 
           id=$(gh "$github/releases?per_page=100" | jq -r --arg tag "$tag" '[.[] | select(.tag_name == $tag)][0].id // empty')
           if [ -z "$id" ]; then
@@ -282,27 +366,16 @@ jobs:
               '{tag_name: $tag, name: ("ForgeBraid " + ($tag | ltrimstr("v"))), body: $notes, draft: true}')
             id=$(gh -X POST "$github/releases" -d "$body" | jq -er .id)
           fi
-
-          forgejo_release=$(fj "$forgejo/releases/tags/$tag")
-          forgejo_id=$(echo "$forgejo_release" | jq -er .id)
           existing=$(gh "$github/releases/$id/assets?per_page=100")
-          mkdir -p assets
-          echo "$forgejo_release" | jq -er '.assets | length > 0' > /dev/null
-          # A re-run release job adds a second asset with the same name: take the newest.
-          echo "$forgejo_release" |
-            jq -r '.assets | group_by(.name) | map(max_by(.id))[] | [.name, .browser_download_url] | @tsv' > assets.tsv
-          while IFS=$'\t' read -r name url; do
-            case "$url" in
-              "${GITHUB_SERVER_URL}"/*) ;;
-              *) echo "$name is stored outside Forgejo ($url); not copied with the token" >&2; exit 1 ;;
-            esac
-            fj -L -o "assets/$name" "$url"
+          # Upload the new manifest last so it only advertises files already on GitHub.
+          for file in "$work/assets"/* "$work/SHA256SUMS"; do
+            name=${file##*/}
             old=$(echo "$existing" | jq -r --arg name "$name" '.[] | select(.name == $name) | .id')
             [ -z "$old" ] || gh -X DELETE "$github/releases/assets/$old"
             encoded=$(jq -rn --arg name "$name" '$name | @uri')
-            gh -X POST -H "Content-Type: application/octet-stream" --data-binary "@assets/$name" \
+            gh -X POST -H "Content-Type: application/octet-stream" --data-binary "@$file" \
               "https://uploads.github.com/repos/${GH_REPO}/releases/$id/assets?name=$encoded" > /dev/null
-          done < assets.tsv
+          done
 
           gh -X PATCH "$github/releases/$id" -d '{"draft": false, "make_latest": "true"}' > /dev/null
           fj -X PATCH -H "Content-Type: application/json" -d '{"draft": false}' "$forgejo/releases/$forgejo_id" > /dev/null

@@ -1,3 +1,5 @@
+mod fleetwright;
+mod git_tools;
 mod hub;
 mod moving;
 mod selfcmd;
@@ -30,8 +32,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Install or inspect the optional Fleetwright integration
+    Fleetwright {
+        #[command(subcommand)]
+        action: fleetwright::Command,
+    },
     /// List every project under the projects root
     List {
+        /// Scan the active and saved roots separately
+        #[arg(long, conflicts_with = "root")]
+        all_roots: bool,
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
         #[arg(long, default_value_t = ScanOptions::default().max_depth)]
@@ -112,7 +122,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Create a project in a group: folder, git, agent instruction files
+    /// Create a project in a group: folder, template, git, agent instruction files
     New {
         /// Path under the projects root, e.g. `group/name`
         path: PathBuf,
@@ -124,10 +134,13 @@ enum Command {
         /// Clone this URL instead of starting empty
         #[arg(long, value_name = "URL")]
         clone: Option<String>,
+        /// Starter template: none, rust, python, node, go, c
+        #[arg(long, value_name = "TEMPLATE", conflicts_with = "clone")]
+        template: Option<String>,
         /// Agents to prepare instruction files for: claude, codex, antigravity
         #[arg(long, value_delimiter = ',', default_value = "claude,codex")]
         agents: Vec<String>,
-        /// Add this URL as `origin`
+        /// Add this URL as `origin`, or as `publish` when cloning
         #[arg(long, value_name = "URL")]
         remote: Option<String>,
         /// Print the folders and files that would be created, without creating anything
@@ -244,6 +257,8 @@ enum ConfigAction {
 
 #[derive(Subcommand)]
 enum GitAction {
+    #[command(flatten)]
+    Tools(git_tools::Action),
     /// Show unstaged changes, or staged ones with --staged
     Diff {
         #[arg(long)]
@@ -297,6 +312,7 @@ fn main() -> Result<()> {
     };
     let config = load_config(cli.config.as_deref())?;
     match command {
+        Command::Fleetwright { action } => fleetwright::run(action)?,
         Command::Tag { action } => tag_command(action)?,
         Command::Remove {
             dir,
@@ -406,6 +422,7 @@ fn main() -> Result<()> {
             }
         }
         Command::List {
+            all_roots,
             root,
             max_depth,
             tree,
@@ -419,37 +436,55 @@ fn main() -> Result<()> {
                 max_depth,
                 ..ScanOptions::default()
             };
-            let mut catalogue = scan(&root, &config, &options)?;
-            if !tags.is_empty() {
-                let known = match forgebraid_core::tags::default_path() {
+            let mut roots = vec![root];
+            if all_roots {
+                for other in config.resolved_additional_roots() {
+                    if !roots.contains(&other) {
+                        roots.push(other)
+                    }
+                }
+            }
+            let known = if !tags.is_empty() {
+                Some(match forgebraid_core::tags::default_path() {
                     Some(path) => forgebraid_core::tags::Tags::load(&path)?,
                     None => forgebraid_core::tags::Tags::default(),
-                };
-                catalogue
-                    .projects
-                    .retain(|project| tags.iter().all(|tag| known.has(&project.path, tag)));
-            }
-            match (json, tree) {
-                (true, false) => println!("{}", serde_json::to_string_pretty(&catalogue)?),
-                (true, true) => {
-                    #[derive(serde::Serialize)]
-                    struct WithTree<'a> {
-                        #[serde(flatten)]
-                        catalogue: &'a Catalogue,
-                        tree: Vec<forgebraid_core::tree::Node>,
+                })
+            } else {
+                None
+            };
+            let mut results = Vec::new();
+            for root in roots {
+                let mut catalogue = scan(&root, &config, &options)?;
+                if let Some(known) = &known {
+                    catalogue
+                        .projects
+                        .retain(|p| tags.iter().all(|t| known.has(&p.path, t)));
+                }
+                if json {
+                    let mut item = serde_json::to_value(&catalogue)?;
+                    if tree {
+                        item["tree"] =
+                            serde_json::to_value(forgebraid_core::tree::tree(&catalogue))?
                     }
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&WithTree {
-                            tree: forgebraid_core::tree::tree(&catalogue),
-                            catalogue: &catalogue,
-                        })?
-                    );
+                    results.push(item);
+                } else {
+                    if all_roots {
+                        println!("{}", catalogue.root.display())
+                    }
+                    let rows = if tree {
+                        tree_rows(&catalogue)
+                    } else {
+                        catalogue.projects.iter().map(row).collect()
+                    };
+                    print_table(&catalogue, rows);
                 }
-                (false, false) => {
-                    print_table(&catalogue, catalogue.projects.iter().map(row).collect())
+            }
+            if json {
+                if all_roots {
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&results[0])?);
                 }
-                (false, true) => print_table(&catalogue, tree_rows(&catalogue)),
             }
         }
         Command::Edit {
@@ -626,6 +661,7 @@ fn main() -> Result<()> {
             root,
             init,
             clone,
+            template,
             agents,
             remote,
             dry_run,
@@ -635,6 +671,7 @@ fn main() -> Result<()> {
                 .or_else(|| config.resolved_projects_root())
                 .context("no projects root: pass --root or set projects_root in the config")?;
             let agents = parse_agents(&agents)?;
+            let template = parse_template(template.as_deref())?;
             let source = match (clone, init) {
                 (Some(url), _) => create::Source::Clone(url),
                 (None, true) => create::Source::Init,
@@ -649,7 +686,7 @@ fn main() -> Result<()> {
                 claude_home: forgebraid_core::hub::AgentHomes::from_env().map(|homes| homes.claude),
             };
             if dry_run {
-                let plan = create::plan(&request)?;
+                let plan = create::plan_with_template(&request, template)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                 } else {
@@ -669,7 +706,7 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let created = create::create(&request)?;
+            let created = create::create_with_template(&request, template)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&created)?);
             } else {
@@ -704,6 +741,19 @@ fn parse_agents(names: &[String]) -> Result<Vec<Agent>> {
             other => anyhow::bail!("unknown agent {other}"),
         })
         .collect()
+}
+
+fn parse_template(name: Option<&str>) -> Result<create::Template> {
+    match name {
+        None => Ok(create::Template::None),
+        Some(name) => create::Template::parse(name).with_context(|| {
+            let names: Vec<&str> = create::Template::ALL
+                .iter()
+                .map(|template| template.id())
+                .collect();
+            format!("unknown template {name}; use one of {}", names.join(", "))
+        }),
+    }
 }
 
 fn tag_command(action: TagAction) -> Result<()> {
@@ -836,6 +886,7 @@ fn config_command(
 
 fn run_git(project: &std::path::Path, config: &Config, action: GitAction) -> Result<()> {
     match action {
+        GitAction::Tools(action) => git_tools::run(project, config, action)?,
         GitAction::Diff { staged } => {
             let scope = if staged {
                 DiffScope::Staged
@@ -1027,4 +1078,67 @@ fn agents(project: &Project) -> String {
         })
         .collect();
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_new_parses_template_with_init_and_rejects_clone_conflict() {
+        let cli = Cli::try_parse_from([
+            "fbraid",
+            "new",
+            "group/demo",
+            "--init",
+            "--template",
+            "rust",
+        ])
+        .unwrap();
+        let Command::New {
+            path,
+            init,
+            clone,
+            template,
+            ..
+        } = cli.command
+        else {
+            panic!("expected new subcommand");
+        };
+        assert_eq!(path, PathBuf::from("group/demo"));
+        assert!(init);
+        assert!(clone.is_none());
+        assert_eq!(
+            parse_template(template.as_deref()).unwrap(),
+            create::Template::Rust
+        );
+
+        let empty_cli = Cli::try_parse_from(["fbraid", "new", "demo", "--template", "py"]).unwrap();
+        let Command::New { init, template, .. } = empty_cli.command else {
+            panic!("expected new subcommand");
+        };
+        assert!(!init);
+        assert_eq!(
+            parse_template(template.as_deref()).unwrap(),
+            create::Template::Python
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "fbraid",
+                "new",
+                "demo",
+                "--clone",
+                "https://example.invalid/team/repo.git",
+                "--template",
+                "rust",
+            ])
+            .is_err()
+        );
+
+        assert_eq!(parse_template(None).unwrap(), create::Template::None);
+        let error = parse_template(Some("unknown")).unwrap_err().to_string();
+        assert!(error.contains("rust"));
+        assert!(error.contains("python"));
+    }
 }

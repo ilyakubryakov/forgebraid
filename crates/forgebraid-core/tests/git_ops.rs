@@ -265,3 +265,155 @@ fn push_confirmed_pushes_exactly_the_confirmed_commit() {
     ));
     assert_eq!(git_out(&fixture.bare, &["rev-parse", "main"]).trim(), head);
 }
+
+#[test]
+fn branches_require_a_clean_checkout_and_a_current_target() {
+    use forgebraid_core::git_tools::{self, Change, Error};
+    let repo = tempfile::tempdir().unwrap();
+    let path = repo.path();
+    init(path);
+    assert!(git_tools::history(path).unwrap().is_empty());
+    commit_file(path, "file", "first\n");
+    let history = git_tools::history(path).unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(
+        git_tools::patch(path, &history[0].id)
+            .unwrap()
+            .contains("+first")
+    );
+    assert!(git_tools::patch(path, "--help").is_err());
+    let config = Config::default();
+    let apply = |change| git_tools::apply(path, &config, &change, false);
+    for invalid in ["--force", "@{-1}", "HEAD", "invalid branch"] {
+        assert!(apply(Change::NewBranch(invalid.into())).is_err());
+    }
+    let initial = git_tools::branches(path).unwrap().remove(0);
+    assert!(initial.current);
+    std::fs::write(path.join("file"), "dirty").unwrap();
+    assert!(matches!(
+        apply(Change::NewBranch("feature".into())),
+        Err(Error::Dirty)
+    ));
+    assert_eq!(std::fs::read_to_string(path.join("file")).unwrap(), "dirty");
+    std::fs::write(path.join("file"), "first\n").unwrap();
+    apply(Change::NewBranch("feature".into())).unwrap();
+    assert_eq!(
+        git::status(path).unwrap().branch.as_deref(),
+        Some("feature")
+    );
+    assert!(matches!(
+        apply(Change::Switch {
+            name: initial.name.clone(),
+            head: "gone".into()
+        }),
+        Err(Error::Stale)
+    ));
+    apply(Change::Switch {
+        name: initial.name.clone(),
+        head: initial.head,
+    })
+    .unwrap();
+    assert_eq!(git::status(path).unwrap().branch, Some(initial.name));
+    git_out(
+        path,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://work.example/team/project.git",
+        ],
+    );
+    assert!(matches!(
+        apply(Change::NewBranch("work".into())),
+        Err(Error::Work)
+    ));
+    assert_eq!(git_tools::branches(path).unwrap().len(), 2);
+}
+
+#[test]
+fn saving_tracked_changes_preserves_untracked_files_and_apply_keeps_stash() {
+    use forgebraid_core::git_tools::{self, Change, Error};
+    let repo = tempfile::tempdir().unwrap();
+    let path = repo.path();
+    init(path);
+    commit_file(path, "one [test]", "before\n");
+    commit_file(path, "one t", "before\n");
+    let config = Config::default();
+    let apply = |change| git_tools::apply(path, &config, &change, false);
+    std::fs::write(path.join("one [test]"), "after\n").unwrap();
+    std::fs::write(path.join("one t"), "another\n").unwrap();
+    let files = git::changed_files(path).unwrap();
+    let selected = files.iter().find(|f| f.path == "one [test]").unwrap();
+    let diff = git_tools::file_diff(path, selected, DiffScope::Unstaged).unwrap();
+    assert!(diff.contains("+after") && !diff.contains("+another"));
+    git_out(path, &["add", "one t"]);
+    std::fs::write(path.join("untouched"), "local").unwrap();
+    apply(Change::SaveStash("sample".into())).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path.join("untouched")).unwrap(),
+        "local"
+    );
+    assert!(git_tools::file_diff(path, selected, DiffScope::Unstaged).is_err());
+    let stash = git_tools::stashes(path).unwrap().remove(0);
+    assert!(stash.subject.contains("sample"));
+    assert!(matches!(
+        apply(Change::ApplyStash(stash.id.clone())),
+        Err(Error::Dirty)
+    ));
+    std::fs::remove_file(path.join("untouched")).unwrap();
+    assert!(matches!(
+        apply(Change::ApplyStash("--help".into())),
+        Err(Error::Stale)
+    ));
+    apply(Change::ApplyStash(stash.id.clone())).unwrap();
+    let changes = git::status(path).unwrap().changes;
+    assert_eq!((changes.staged, changes.unstaged), (1, 1));
+    assert_eq!(git_tools::stashes(path).unwrap()[0].id, stash.id);
+}
+
+#[test]
+fn worktree_protection_does_not_remove_external_locks() {
+    use forgebraid_core::git_tools::{self, Change, Error};
+    let repo = tempfile::tempdir().unwrap();
+    let path = repo.path().join("repo");
+    init(&path);
+    commit_file(&path, "file", "hello");
+    git_out(&path, &["worktree", "add", "--detach", "../other checkout"]);
+    let list = git_tools::worktrees(&path).unwrap();
+    assert!(list[0].main && !list[1].main);
+    assert!(list[1].branch.is_none());
+    assert!(list[1].included_in_primary);
+    let other = PathBuf::from("../other checkout");
+    let protect = |locked| {
+        git_tools::apply(
+            &path,
+            &Config::default(),
+            &Change::Lock {
+                path: other.clone(),
+                locked,
+            },
+            false,
+        )
+    };
+    protect(true).unwrap();
+    assert_eq!(
+        git_tools::worktrees(&path).unwrap()[1].lock.as_deref(),
+        Some(git_tools::LOCK_REASON)
+    );
+    protect(false).unwrap();
+    git_out(
+        &path,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "external",
+            "../other checkout",
+        ],
+    );
+    assert!(matches!(protect(false), Err(Error::Stale)));
+    assert_eq!(
+        git_tools::worktrees(&path).unwrap()[1].lock.as_deref(),
+        Some("external")
+    );
+}

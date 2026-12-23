@@ -246,3 +246,94 @@ fn branch_names_are_validated() {
         Err(ReviewError::InvalidCommit(_))
     ));
 }
+
+#[test]
+#[cfg(unix)]
+fn review_preserves_trailing_spaces_in_checkout_names() {
+    let root = tempfile::tempdir().unwrap();
+    let sibling = project(root.path(), None);
+    let selected = root.path().join("tool ");
+    std::fs::rename(sibling, &selected).unwrap();
+    project(root.path(), Some("https://work.example/org/protected.git"));
+    std::fs::write(selected.join("a.txt"), "chosen").unwrap();
+    let agent = fake_agent(root.path(), "cat a.txt", "");
+    let record = review::run(
+        &request(&selected, agent, root.path().join("reports")),
+        &Config::default(),
+    )
+    .unwrap();
+    assert!(
+        std::fs::read_to_string(record.report)
+            .unwrap()
+            .contains("chosen")
+    );
+}
+
+#[test]
+fn copy_preserves_staged_files_without_synthetic_setting_deletions() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = project(root.path(), None);
+    std::fs::create_dir(repo.join(".codex")).unwrap();
+    std::fs::write(repo.join(".codex/config.toml"), "# private").unwrap();
+    git_out(&repo, &["add", "."]);
+    git_out(&repo, &["commit", "-qm", "settings"]);
+    std::fs::write(repo.join("new.txt"), "add").unwrap();
+    git_out(&repo, &["add", "new.txt"]);
+    std::fs::write(repo.join("a.txt"), "edit").unwrap();
+    git_out(&repo, &["config", "diff.noprefix", "true"]);
+    git_out(&repo, &["config", "diff.external", "no-such-helper"]);
+    git_out(&repo, &["config", "color.ui", "always"]);
+    let agent = fake_agent(
+        root.path(),
+        "test ! -e .codex || exit 1\ngit diff HEAD --name-only",
+        "if exist .codex exit /b 1\r\ngit diff HEAD --name-only",
+    );
+    let req = request(&repo, agent, root.path().join("store"));
+    let record = review::run(&req, &Config::default()).unwrap();
+    let report = std::fs::read_to_string(record.report).unwrap();
+    assert_eq!(record.outcome, Outcome::Finished, "{report}");
+    assert_eq!(report.lines().collect::<Vec<_>>(), ["a.txt", "new.txt"]);
+}
+
+#[test]
+fn detached_head_and_local_base_are_resolved_in_the_source_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = project(root.path(), None);
+    git_out(&repo, &["checkout", "--detach", "-q"]);
+    std::fs::write(repo.join("a.txt"), "edit").unwrap();
+    git_out(&repo, &["commit", "-am", "detached"]);
+    let agent = fake_agent(
+        root.path(),
+        "echo \"$2\"; git log -1 --format=%s",
+        "echo %2\r\ngit log -1 --format=%%s",
+    );
+    let mut req = request(&repo, agent, root.path().join("store"));
+    req.target = Target::Base("main".into());
+    let record = review::run(&req, &Config::default()).unwrap();
+    let report = std::fs::read_to_string(record.report).unwrap();
+    assert_eq!(record.outcome, Outcome::Finished, "{report}");
+    assert!(report.contains("detached"), "{report}");
+    assert!(!report.contains("against main"), "{report}");
+    assert!(report.contains("against "), "{report}");
+}
+
+#[test]
+fn review_lock_is_released_by_closing_the_handle() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = project(root.path(), None);
+    let agent = fake_agent(root.path(), "echo ok", "echo ok");
+    let req = request(&repo, agent, root.path().join("store"));
+    let dir = review::store_for(&req.store, &forgebraid_core::canonicalize(&repo).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = std::fs::File::create(dir.join(".lock")).unwrap();
+    file.try_lock().unwrap();
+    assert!(matches!(
+        review::run(&req, &Config::default()),
+        Err(ReviewError::Busy(_))
+    ));
+    drop(file);
+    assert_eq!(
+        review::run(&req, &Config::default()).unwrap().outcome,
+        Outcome::Finished
+    );
+}

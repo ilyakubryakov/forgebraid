@@ -5,7 +5,7 @@
 <h1 align="center">ForgeBraid</h1>
 
 <p align="center">
-  A desktop home for all your repositories and the coding agents that work in them.<br>
+  Find a project, inspect its changes and pick up the last coding session.<br>
   Linux, macOS, Windows. Desktop app <code>forgebraid</code> and CLI <code>fbraid</code>.
 </p>
 
@@ -13,6 +13,7 @@
   <a href="https://github.com/ilyakubryakov/forgebraid/releases/latest">Download</a> ·
   <a href="#what-it-does">What it does</a> ·
   <a href="#install">Install</a> ·
+  <a href="#oninix">OniNix</a> ·
   <a href="#command-line">CLI</a> ·
   <a href="#safety">Safety</a>
 </p>
@@ -21,32 +22,29 @@
   <img src="docs/screenshots/linux-agents-dark.png" alt="ForgeBraid on Linux: the project tree and the agents of a work project">
 </p>
 
-## Why I built it
-
-I keep a lot of repositories: my own, my employers', forks, experiments. Some push to my
-own server, some to GitHub, some to a company GitLab, some nowhere. In most of them I work
-with Claude Code or Codex, and every agent keeps its own sessions, memory and instruction
-files somewhere else.
-
-After one reorganisation of my projects folder I counted how many places pointed at
-project paths: agent data folders keyed by path, shell aliases, systemd units, editor
-workspaces, Nix inputs, links between repositories. Moving a folder by hand broke half of
-them, and one tool merged two agent folders and lost transcripts.
-
-So I wanted one place that knows every project, tells me which of them are work and which
-are mine, shows what each agent did there, and moves a project without breaking anything.
-That is ForgeBraid.
-
 ## What it does
+
+Open a folder of projects and ForgeBraid shows which branches need attention, where
+they push and what your agents were working on. Select a repository to see the last
+conversation alongside staged, unstaged and untracked changes.
+
+| To get started | In ForgeBraid |
+| --- | --- |
+| Find a project or action | Press **Ctrl+K** (**Cmd+K** on macOS) and type a few letters. |
+| Pick up a conversation | Choose **Resume** in Overview or **Reattach** for a verified tmux pane. |
+| Review a change | Open **Git**, select a file and inspect the patch or request a second opinion. |
+| Switch project folders | Add a root in **Settings > Projects** and switch above the tree. |
+
+![Quick open searching across projects and actions](docs/screenshots/linux-quick-open.png)
 
 ### Every project in one tree
 
-ForgeBraid walks your projects root and finds repositories, nested repositories, linked
-worktrees and plain folders with build or agent files. For each one you see the branch,
-uncommitted changes, commits ahead and behind, and where it pushes. Remotes on hosts you
-mark as yours are personal, remotes that are local paths are local, everything else is
-work: marked in the tree, and a push to it asks first. Search, filter (dirty, ahead, no upstream, work, by agent, by your
-own tags) and open anything in your editor, terminal or file manager.
+Find nested repositories, linked worktrees and plain folders with build or agent files.
+Filter by **Favorites**, **Recent**, **Needs attention**, **Active agents** or your own
+tags. The desktop shows one root at a time. Run `fbraid list --all-roots` to see them all.
+
+Mark hosts or repository owners as personal in Settings. Local paths are marked local.
+Other remotes are marked work, and pushing to one requires confirmation.
 
 <p align="center">
   <img src="docs/screenshots/linux-overview-dark.png" alt="A work project: branch, dirty state, commits ahead, its work remote and tags">
@@ -71,9 +69,31 @@ Claude Code, Codex and Antigravity are first-class:
   <img src="docs/screenshots/linux-agents.png" alt="Agent hub: sessions, memory and instruction files of a project">
 </p>
 
-### Moving and renaming without breaking links
+### Optional Fleetwright integration
 
-A move starts with a plan you can read: every file edit with old and new text, every
+On Linux and macOS, connect [Fleetwright](https://github.com/ilyakubryakov/fleetwright)
+with **Install Fleetwright** in **Settings > Fleetwright** or in
+**Agents**. Git and Python 3.11+ with SQLite FTS5 and curses are required. Interactive
+agent sessions also need tmux and the agent's CLI. On Windows the panel says **Coming soon**.
+
+ForgeBraid uses an existing installation from `FLEETWRIGHT_DIR` or `agent-console` on
+`PATH` when available. Otherwise it downloads a pinned revision from the upstream GitHub
+repository, verifies its contents and installs it under the ForgeBraid data folder.
+Installation needs no administrator privileges and leaves your shell and scheduled jobs alone.
+
+In **Agents**, open the lead or choose a new session, inspect worktree tasks and diffs,
+request a review, delegate a task, search indexed decisions and check usage. Changing the
+Fleetwright lead affects other projects too. Review the recipient, permissions and project
+before sending work. After you open the integration, pending questions appear in the project
+header and can be handled in the Fleetwright console.
+
+### Preview a move or rename
+
+Choose a destination and click **Generate plan**. Read **Impact** for blockers and
+manual checks, inspect **Full edits**, then review and confirm. **Archive** suggests
+a location under the archive group and follows the same steps.
+
+The plan lists every file edit with old and new text, every
 agent data folder that follows the project, every worktree repair, and everything
 ForgeBraid will not touch so you can check it yourself. Applying writes a journal and
 backups, verify checks that git and references are fine, and rollback restores the old
@@ -81,33 +101,38 @@ state and stops if you edited something since. History (git history, agent trans
 logs) is never rewritten.
 
 <p align="center">
-  <img src="docs/screenshots/linux-move.png" alt="A move plan: agent config, tags, shell rc, a linked worktree and the Claude Code data folder, all listed before anything changes">
+  <img src="docs/screenshots/linux-move.png" alt="Preview of the files and references affected by moving billing-api">
 </p>
 
 ### Git without leaving the tree
 
-Diff, stage, commit, fetch, fast-forward pull. Push only when you press it, and a push
+Open a file diff, inspect recent commits, create or switch branches, and protect linked
+worktrees from pruning. Save tracked changes to a stash or apply a stash while keeping it.
+Request a review from a second agent in the Git tab. Use the remote links to visit the
+repository, issues and pull or merge requests on supported hosts.
+
+Stage, commit, fetch and fast-forward pull. Push only when you press it, and a push
 to a work remote asks for confirmation and names the real destination, including
 `pushurl` and `insteadOf` rewrites.
 
-### Removing goes to the trash, after a plan
+![Local Git changes and patch preview](docs/screenshots/linux-git.png)
+
+### Review a removal before moving to trash
 
 Remove shows what you would lose first: uncommitted changes, commits on any branch that
 are on no remote, stashes, nested repositories, programs still working in the folder,
 other projects that point at it. Then the folder goes to the system trash, never deleted
 for good.
 
-### The app is its own project
+### Rebuild from a source checkout
 
-Clone ForgeBraid's source into your projects folder and point `source_dir` at it
-(a build from that checkout finds it by itself): the app treats it as one of your
-projects. Ask your agent to change it, press **Rebuild and restart**: it builds
-into a separate folder, runs the tests, swaps the binary and keeps the previous build
-for rollback.
+If you work on ForgeBraid itself, set `source_dir` to the checkout. For a self-managed
+build, **Rebuild and restart** builds in a separate folder, runs the tests and keeps the
+previous binary for rollback. For package installations, use your package manager.
 
 ## On every desktop
 
-| Linux | macOS | Windows |
+| Linux · 1.1 | macOS · 1.0 | Windows · 1.0 |
 |---|---|---|
 | ![Linux](docs/screenshots/linux-agents-dark.png) | ![macOS](docs/screenshots/macos.png) | ![Windows](docs/screenshots/windows.png) |
 
@@ -115,7 +140,18 @@ Light and dark follow the system, with built-in themes on top. A tray icon keeps
 click away, and closing the window can keep it in the tray (on Linux this needs a
 StatusNotifierItem host, such as KDE Plasma or Waybar).
 
+## OniNix
+
+ForgeBraid follows the active Control Center palette on first launch. Switch palettes
+in Control Center and the open window updates automatically. If you already picked
+a theme, select **Settings > General > Appearance > Follow OniNix Control Center**
+to restore this behavior. Passing `--theme-file` overrides the selection for that launch.
+
+Linux packages include a transparent application icon and a symbolic tray icon.
+The OniNix dock can tint the same silhouette to match your desktop.
+
 ## Install
+
 
 Packages for every release are on the
 [releases page](https://github.com/ilyakubryakov/forgebraid/releases/latest):
@@ -125,16 +161,30 @@ Packages for every release are on the
 | Debian, Ubuntu | `.deb` |
 | Fedora, openSUSE | `.rpm` |
 | Arch | `PKGBUILD-bin` from the release |
-| Any x86_64 Linux (glibc 2.28+, Wayland or X11) | `x86_64-linux.tar.gz` |
+| x86_64 Linux (glibc 2.28+, Wayland or X11) | `x86_64-linux.tar.gz` |
 | NixOS, Nix | `nix run github:ilyakubryakov/forgebraid` |
 | macOS 12+ (Apple silicon) | `.dmg` |
 | Windows 10/11 | `.zip` |
 
-The macOS and Windows builds are not signed. On macOS, after the first launch is
+The macOS app is signed ad hoc and is not notarized. The Windows build is unsigned. On macOS, after the first launch is
 blocked, allow it in System Settings > Privacy & Security > **Open Anyway**. On Windows
 SmartScreen may warn: **More info** > **Run anyway**.
 
-Build it yourself with a stable Rust toolchain and `git`:
+### Install and update with Nix
+
+Install the desktop launcher and CLI in your user profile. This tracks the GitHub
+`main` branch and builds from source. Run the second command when a new release is
+available, then quit ForgeBraid completely (including the tray) and reopen it.
+
+```sh
+nix profile add github:ilyakubryakov/forgebraid#forgebraid
+nix profile upgrade --refresh forgebraid
+```
+
+### Build from source
+
+Use a stable Rust toolchain and `git`. On NixOS, run these commands inside `nix develop`
+so the window system libraries are available at runtime.
 
 ```sh
 cargo build --release
@@ -144,10 +194,12 @@ cargo build --release
 
 ## Command line
 
-Everything the app does, the CLI does too, so scripts, launchers and agents can use it.
+Use `fbraid` from scripts, launchers and agent sessions. Run `fbraid --help` for details.
 
 ```sh
-fbraid list --tree                        # every project: branch, state, remote, agents
+fbraid list --tree                        # branch, state, remote and agents
+fbraid list --all-roots
+fbraid fleetwright status
 fbraid refs ~/Projects/group/tool         # who points at this project
 fbraid move plan ~/Projects/old/tool ~/Projects/new/tool --out plan.json
 fbraid move apply plan.json               # then: move verify / move rollback
@@ -163,17 +215,20 @@ fbraid self status|rebuild|rollback|update
 <summary>All commands</summary>
 
 ```sh
-fbraid list [--tree] [--json] [--tag NAME]
+fbraid list [--tree] [--json] [--tag NAME] [--all-roots]
 fbraid edit [PATH] [--dry-run]
 fbraid config path|show|check
 fbraid tag list|create|colour|rename|delete|add|remove ...
 fbraid refs <project> [--root DIR] [--json]
 fbraid git -p <project> diff|stage|unstage|commit|fetch|pull|push
+fbraid git -p <project> history|branches|switch|worktrees|stash ...
+fbraid fleetwright status|install
+fbraid fleetwright show [DIR] [--json]
 fbraid move plan|adopt|apply|verify|rollback ...
 fbraid agents|sessions|memory [DIR]
 fbraid open claude|codex|antigravity [DIR] [--resume ID | --continue] [--dry-run]
 fbraid review [DIR] --reviewer codex [--commit SHA | --uncommitted]
-fbraid new group/name [--init] [--agents claude,codex] [--remote URL]
+fbraid new group/name [--init] [--template rust|python|node|go|c] [--agents claude,codex] [--remote URL]
 fbraid init [DIR] --agents claude,codex [--dry-run]
 fbraid remove DIR [--yes [--confirm ID]] [--accept-partial-process-check]
 fbraid self status|rebuild|rollback|update
@@ -184,7 +239,7 @@ fbraid self status|rebuild|rollback|update
 ## Configure
 
 <p align="center">
-  <img src="docs/screenshots/linux-settings.png" alt="Settings: theme, tray, editor and terminal choosers, projects folder and personal remotes picked from the catalogue">
+  <img src="docs/screenshots/linux-settings.png" alt="General settings with the active Control Center palette">
 </p>
 
 Settings in the app edit `~/.config/forgebraid/config.toml` (on Windows
@@ -193,6 +248,7 @@ Settings in the app edit `~/.config/forgebraid/config.toml` (on Windows
 
 ```toml
 projects_root = "~/Projects"
+# additional_roots = ["~/OtherProjects"]
 
 # Remotes you own: "host" for every owner on it, "host/owner" for one.
 # Everything else is work: marked in the app, and a push to it asks first.

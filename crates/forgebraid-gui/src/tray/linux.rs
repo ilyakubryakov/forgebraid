@@ -4,7 +4,10 @@ use ksni::menu::{StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, OfflineReason, Tray, TrayMethods};
 use tokio::sync::{Notify, mpsc, watch};
 
-use super::{Action, Event, ICON_RGBA, ICON_SIZE, RECENT_LABEL, RecentProject};
+use super::{Action, Event, ICON_SIZE, RECENT_LABEL, RecentProject};
+
+const SYMBOLIC_RGBA: &[u8; (ICON_SIZE * ICON_SIZE * 4) as usize] =
+    include_bytes!("../../../../packaging/icons/forgebraid-symbolic.rgba");
 
 pub(super) async fn run(
     events: mpsc::UnboundedSender<Event>,
@@ -62,7 +65,7 @@ impl Tray for Item {
         vec![Icon {
             width: ICON_SIZE as i32,
             height: ICON_SIZE as i32,
-            data: ICON_RGBA
+            data: SYMBOLIC_RGBA
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -116,4 +119,42 @@ fn item(label: String, action: Action) -> MenuItem<Item> {
         ..Default::default()
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbolic_tray_and_coloured_linux_window_share_the_braid_mask() {
+        let item = Item {
+            events: mpsc::unbounded_channel().0,
+            recent: Vec::new(),
+            offline: Arc::new(Notify::new()),
+        };
+        assert!(item.icon_name().is_empty());
+        let icons = item.icon_pixmap();
+        let icon = &icons[0];
+        assert_eq!((icon.width, icon.height), (64, 64));
+        assert_eq!(icon.data.len(), 64 * 64 * 4);
+        for (tray, window) in icon
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(super::super::ICON_RGBA.as_chunks::<4>().0)
+        {
+            assert_eq!(tray[0], window[3]);
+            if tray[0] != 0 {
+                assert_eq!(tray[1..], [255, 255, 255]);
+            }
+        }
+        let alpha = |x: usize, y: usize| icon.data[(y * 64 + x) * 4];
+        for (x, y) in [(12, 9), (12, 55), (52, 9), (52, 55), (32, 32)] {
+            assert_eq!(alpha(x, y), 255);
+        }
+        for (x, y) in [(0, 0), (32, 8), (32, 56), (26, 36), (38, 28)] {
+            assert_eq!(alpha(x, y), 0);
+        }
+    }
 }

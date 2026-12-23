@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ pub(super) struct Preferences {
     pub built_in_editor: bool,
     pub theme: Option<String>,
     pub close_to_tray: bool,
+    pub favorites: BTreeSet<PathBuf>,
+    pub recent: Vec<PathBuf>,
     pub last_project: Option<PathBuf>,
     pub last_tab: super::ProjectTab,
 }
@@ -37,9 +40,51 @@ impl Default for Preferences {
             built_in_editor: false,
             theme: None,
             close_to_tray: false,
+            favorites: BTreeSet::new(),
+            recent: Vec::new(),
             last_project: None,
             last_tab: super::ProjectTab::default(),
         }
+    }
+}
+
+impl Preferences {
+    pub fn remember(&mut self, path: &Path) -> bool {
+        if path.to_str().is_none() || self.recent.first().is_some_and(|first| first == path) {
+            return false;
+        }
+        self.recent.retain(|entry| entry != path);
+        self.recent.insert(0, path.to_owned());
+        self.recent.truncate(12);
+        true
+    }
+
+    pub fn relocate(&mut self, from: &Path, to: Option<&Path>) -> bool {
+        let mut changed = false;
+        let mut relocate = |path: PathBuf| {
+            let Ok(tail) = path.strip_prefix(from) else {
+                return Some(path);
+            };
+            changed = true;
+            let target = if tail.as_os_str().is_empty() {
+                to?.to_owned()
+            } else {
+                to?.join(tail)
+            };
+            target.to_str().is_some().then_some(target)
+        };
+        self.favorites = std::mem::take(&mut self.favorites)
+            .into_iter()
+            .filter_map(&mut relocate)
+            .collect();
+        let mut seen = BTreeSet::new();
+        self.recent = std::mem::take(&mut self.recent)
+            .into_iter()
+            .filter_map(&mut relocate)
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+        self.last_project = self.last_project.take().and_then(relocate);
+        changed
     }
 }
 
@@ -172,6 +217,37 @@ mod tests {
             layout.preferences.last_tab,
             super::super::ProjectTab::Agents
         );
+    }
+
+    #[test]
+    fn favorites_and_recent_follow_moves_and_removals_without_matching_sibling_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui.json");
+        let mut layout = Layout::load(Some(path.clone())).unwrap();
+        let old = dir.path().join("app");
+        let sibling = dir.path().join("app2");
+        let new = dir.path().join("renamed");
+        let prefs = &mut layout.preferences;
+        prefs
+            .favorites
+            .extend([old.clone(), old.join("nested"), sibling.clone()]);
+        prefs.remember(&old);
+        prefs.remember(&old.join("nested"));
+        prefs.remember(&new);
+        prefs.last_project = Some(old.clone());
+        assert!(prefs.relocate(&old, Some(&new)));
+        save(&path, prefs).unwrap();
+
+        let mut prefs = Layout::load(Some(path)).unwrap().preferences;
+        assert_eq!(prefs.recent, [new.clone(), new.join("nested")]);
+        assert_eq!(prefs.favorites.len(), 3);
+        assert_eq!(prefs.last_project.as_ref(), Some(&new));
+        assert!(prefs.relocate(&new, Some(&old)));
+        assert!(prefs.favorites.contains(&old.join("nested")));
+        assert!(prefs.relocate(&old, None));
+        assert!(prefs.last_project.is_none());
+        assert_eq!(prefs.favorites, BTreeSet::from([sibling]));
+        assert!(prefs.recent.is_empty());
     }
 
     #[test]

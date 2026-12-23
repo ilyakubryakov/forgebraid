@@ -72,7 +72,7 @@ pub enum ReviewError {
         "{series} already had {cycles} review cycles; fix the findings and start a new series, or allow one more"
     )]
     TooManyCycles { series: String, cycles: u32 },
-    #[error("another review of this project is running ({0} exists)")]
+    #[error("another review of this project is running ({0} is locked)")]
     Busy(PathBuf),
     #[error("invalid commit {0:?}")]
     InvalidCommit(String),
@@ -207,7 +207,7 @@ pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, Rev
         }
         _ => {}
     }
-    let project = toplevel(&given).unwrap_or(given);
+    let project = git::checkout_root(&given).unwrap_or(given);
     if let Some(kind) = git::checkout_kind(&project) {
         let state = git::inspect(&project, kind);
         if state.ownership(config) == Ownership::Work && !request.confirm_work {
@@ -226,7 +226,7 @@ pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, Rev
     let dir = store_for(&request.store, &project);
     create_private_dir(&dir)?;
     let lock = dir.join(".lock");
-    let _guard = Lock::take(&lock)?;
+    let _guard = take_lock(&lock)?;
     let previous = history(&request.store, &project)
         .into_iter()
         .filter(|record| record.series == series && record.outcome == Outcome::Finished)
@@ -251,13 +251,13 @@ pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, Rev
         .map_err(io(Path::new("temporary folder")))?;
     let copy = workspace.path().join("repository");
     let scratch_report = workspace.path().join("report.md");
-    let (outcome, text) = match disposable_copy(&project, &copy, &request.target) {
+    let (outcome, text) = match disposable_copy(&project, &copy, &request.target, head.as_deref()) {
         Err(error) => (
             Outcome::Failed,
             format!("could not prepare a copy: {error}"),
         ),
-        Ok(()) => {
-            let args = argv(request.reviewer, &request.target, &program, &scratch_report);
+        Ok(resolved) => {
+            let args = argv(request.reviewer, &resolved, &program, &scratch_report);
             let mut command = crate::platform::command(&args[0]);
             command.args(&args[1..]).current_dir(&copy);
             match run_group(command, REVIEW_TIMEOUT) {
@@ -306,21 +306,15 @@ pub fn run(request: &ReviewRequest, config: &Config) -> Result<ReviewRecord, Rev
     Ok(record)
 }
 
-fn toplevel(dir: &Path) -> Option<PathBuf> {
-    let output = git::command(dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end()))
-}
-
 // The reviewer works in a throwaway clone without the project's own agent settings, so
 // neither its flags nor the reviewed repository's configuration can let it change the
 // real project.
-fn disposable_copy(project: &Path, copy: &Path, target: &Target) -> Result<(), String> {
+fn disposable_copy(
+    project: &Path,
+    copy: &Path,
+    target: &Target,
+    head: Option<&str>,
+) -> Result<Target, String> {
     let git_step = |dir: &Path, args: &[&str], input: Option<&[u8]>| -> Result<Vec<u8>, String> {
         let mut command = git::command(dir);
         command.args(args);
@@ -332,24 +326,79 @@ fn disposable_copy(project: &Path, copy: &Path, target: &Target) -> Result<(), S
             Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
         }
     };
+    let head = head.ok_or("the checkout has no commit to review")?;
+    let resolve = |value: &str| -> Result<String, String> {
+        let id = git_step(
+            project,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{value}^{{commit}}"),
+            ],
+            None,
+        )?;
+        Ok(String::from_utf8_lossy(&id).trim().to_owned())
+    };
+    let resolved = match target {
+        Target::Commit(value) => Target::Commit(resolve(value)?),
+        Target::Base(value) => Target::Base(resolve(value)?),
+        Target::Uncommitted => Target::Uncommitted,
+    };
     let parent = copy.parent().unwrap_or(Path::new("/"));
-    git_step(
-        parent,
-        &[
+    let mut command = git::command(parent);
+    command
+        .args([
             "clone",
             "--quiet",
             "--no-hardlinks",
             "--no-local",
+            "--no-checkout",
             "--",
-            &project.to_string_lossy(),
-            &copy.to_string_lossy(),
-        ],
-        None,
-    )?;
+        ])
+        .arg(project)
+        .arg(copy);
+    let cloned = git::output_with_input(command, None, Duration::from_secs(600))
+        .map_err(|e| e.to_string())?;
+    if !cloned.status.success() {
+        return Err(String::from_utf8_lossy(&cloned.stderr).trim().to_owned());
+    }
+    let ensure_commit = |id: &str| -> Result<(), String> {
+        if git_step(copy, &["cat-file", "-e", &format!("{id}^{{commit}}")], None).is_err() {
+            git_step(copy, &["fetch", "--quiet", "--no-tags", "origin", id], None)?;
+        }
+        Ok(())
+    };
+    ensure_commit(head)?;
+    if let Target::Base(value) | Target::Commit(value) = &resolved {
+        ensure_commit(value)?;
+    }
+    git_step(copy, &["checkout", "--quiet", "--detach", head, "--"], None)?;
     if *target == Target::Uncommitted {
-        let diff = git_step(project, &["diff", "HEAD", "--binary"], None)?;
+        let diff = git_step(
+            project,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--binary",
+                head,
+                "--",
+            ],
+            None,
+        )?;
         if !diff.is_empty() {
-            git_step(copy, &["apply", "--whitespace=nowarn"], Some(&diff))?;
+            git_step(
+                copy,
+                &["apply", "--index", "--whitespace=nowarn"],
+                Some(&diff),
+            )?;
         }
         let untracked = git_step(
             project,
@@ -371,6 +420,16 @@ fn disposable_copy(project: &Path, copy: &Path, target: &Target) -> Result<(), S
             }
         }
     }
+    let mut list = vec!["ls-files", "-z", "--"];
+    list.extend_from_slice(PROJECT_AGENT_SETTINGS);
+    let tracked = git_step(copy, &list, None)?;
+    if !tracked.is_empty() {
+        git_step(
+            copy,
+            &["update-index", "--skip-worktree", "-z", "--stdin"],
+            Some(&tracked),
+        )?;
+    }
     for name in PROJECT_AGENT_SETTINGS {
         let path = copy.join(name);
         if path.is_dir() && !path.is_symlink() {
@@ -379,7 +438,7 @@ fn disposable_copy(project: &Path, copy: &Path, target: &Target) -> Result<(), S
             std::fs::remove_file(&path).map_err(|error| error.to_string())?;
         }
     }
-    Ok(())
+    Ok(resolved)
 }
 
 fn run_group(command: Command, timeout: Duration) -> Result<std::process::Output, git::GitError> {
@@ -387,27 +446,18 @@ fn run_group(command: Command, timeout: Duration) -> Result<std::process::Output
         .ok_or(git::GitError::Timeout(timeout.as_secs()))
 }
 
-struct Lock(PathBuf);
-
-impl Lock {
-    fn take(path: &Path) -> Result<Self, ReviewError> {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(_) => Ok(Self(path.to_owned())),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(ReviewError::Busy(path.to_owned()))
-            }
-            Err(error) => Err(io(path)(error)),
-        }
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+fn take_lock(path: &Path) -> Result<std::fs::File, ReviewError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io(path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(ReviewError::Busy(path.to_owned())),
+        Err(std::fs::TryLockError::Error(error)) => Err(io(path)(error)),
     }
 }
 

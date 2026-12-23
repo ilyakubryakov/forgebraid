@@ -68,3 +68,37 @@ fn needs_a_folder_and_an_agent() {
         Err(InitError::NotAFolder(_))
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn init_never_reads_or_writes_through_an_ignore_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let external = root.path().join("outside");
+    let request = request(&project, root.path(), vec![Agent::Codex]);
+    std::os::unix::fs::symlink(&external, project.join(".gitignore")).unwrap();
+    assert!(init_agents_plan(&request).is_err());
+    assert!(init_agents(&request).is_err());
+    assert!(!external.exists());
+    std::fs::write(&external, "keep").unwrap();
+    assert!(init_agents_plan(&request).is_err());
+    assert!(init_agents(&request).is_err());
+    assert!(!project.join("AGENTS.md").exists());
+    assert_eq!(std::fs::read_to_string(external).unwrap(), "keep");
+}
+
+#[test]
+fn init_refuses_to_edit_a_hard_linked_ignore_file() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let external = root.path().join("outside");
+    std::fs::write(&external, "keep").unwrap();
+    std::fs::hard_link(&external, project.join(".gitignore")).unwrap();
+    let request = request(&project, root.path(), vec![Agent::Codex]);
+    assert!(init_agents_plan(&request).is_err());
+    assert!(init_agents(&request).is_err());
+    assert!(!project.join("AGENTS.md").exists());
+    assert_eq!(std::fs::read_to_string(external).unwrap(), "keep");
+}

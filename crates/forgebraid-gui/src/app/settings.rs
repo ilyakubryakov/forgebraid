@@ -1,11 +1,11 @@
 mod choices;
 use choices::SettingsChoices;
-pub use choices::{CommandChoice, CommandKind, FolderField, SocketChoice};
+pub use choices::{CommandChoice, CommandKind, FolderField, SettingsCategory, SocketChoice};
 
 use super::*;
 
 use forgebraid_core::args;
-use forgebraid_core::config::{ConfigError, Problem};
+use forgebraid_core::config::{ConfigError, Problem, same_root};
 
 pub const EDITOR_INPUT: &str = "settings-editor";
 
@@ -31,7 +31,6 @@ pub enum SettingsMessage {
     OpenEditor,
     EditConfig,
     Back,
-    Cancel,
     Revert,
     ReloadKeepEdits,
     KeepEditing,
@@ -48,6 +47,14 @@ pub enum SettingsMessage {
     Personal(String, bool),
     ChooseFolder(FolderField),
     FolderChosen(u64, FolderField, Option<PathBuf>),
+    /// Opens a settings page. Navigation never touches the draft.
+    Category(SettingsCategory),
+    /// Makes a saved root (`None` is the default root) the draft's active root.
+    UseRoot(Option<PathBuf>),
+    RemoveRoot(PathBuf),
+    ShowRootInput,
+    RootInput(String),
+    SubmitRoot,
     ReferenceInput(String),
     SubmitReference,
     Toggle(ToggleField, bool),
@@ -104,6 +111,8 @@ pub struct Settings {
     upstream_source: Option<PathBuf>,
     pub folder_picker: Option<u64>,
     pub folder_notice: Option<FolderField>,
+    pub category: SettingsCategory,
+    pub root_input: Option<String>,
     pub reference_input: Option<String>,
     pub builtin: bool,
     pub new_pattern: Option<String>,
@@ -138,6 +147,8 @@ impl Settings {
             upstream_source: None,
             folder_picker: None,
             folder_notice: None,
+            category: SettingsCategory::default(),
+            root_input: None,
             reference_input: None,
             builtin: false,
             new_pattern: None,
@@ -201,6 +212,7 @@ impl Settings {
                 .as_ref()
                 .is_some_and(|value| !value.trim().is_empty())
                 || self.has_pending_reference()
+                || self.has_pending_root()
                 || original != &self.config
                 || self.editor != command_text(&original.editor)
                 || self.terminal != command_text(&original.terminal)
@@ -225,6 +237,7 @@ impl Settings {
             && self.editor_error.is_none()
             && self.terminal_error.is_none()
             && !self.has_pending_reference()
+            && !self.has_pending_root()
             && !self
                 .config
                 .reference_roots
@@ -235,6 +248,12 @@ impl Settings {
 
     fn has_pending_reference(&self) -> bool {
         self.reference_input
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty())
+    }
+
+    fn has_pending_root(&self) -> bool {
+        self.root_input
             .as_ref()
             .is_some_and(|value| !value.trim().is_empty())
     }
@@ -282,6 +301,7 @@ impl Settings {
         }
         retain_edits!(
             projects_root,
+            additional_roots,
             personal_remotes,
             reference_roots,
             source_dir,
@@ -304,6 +324,7 @@ impl Settings {
         }
         self.new_pattern.clone_from(&previous.new_pattern);
         self.reference_input.clone_from(&previous.reference_input);
+        self.root_input.clone_from(&previous.root_input);
         self.pattern_error.clone_from(&previous.pattern_error);
         self.editor_choice = self.choices.current(
             CommandKind::Editor,
@@ -378,6 +399,46 @@ impl Settings {
                         .retain(|value| !choices::same_pattern(value, &pattern));
                 } else if !self.has_pattern(&pattern) {
                     self.config.personal_remotes.push(pattern);
+                }
+            }
+            SettingsMessage::UseRoot(root) => {
+                self.config.switch_projects_root(root);
+                if self.folder_notice == Some(FolderField::Projects) {
+                    self.folder_notice = None;
+                }
+            }
+            SettingsMessage::RemoveRoot(root) => {
+                // The active root always stays on offer, so removing it would do nothing
+                // the user can see: switch to another root first.
+                let active = self
+                    .config
+                    .projects_root
+                    .as_deref()
+                    .is_some_and(|active| same_root(active, &root));
+                if !active {
+                    self.config
+                        .additional_roots
+                        .retain(|saved| !same_root(saved, &root));
+                }
+            }
+            SettingsMessage::ShowRootInput => {
+                self.root_input = match self.root_input.take() {
+                    Some(_) => None,
+                    None => Some(String::new()),
+                };
+                if self.folder_notice == Some(FolderField::Root) {
+                    self.folder_notice = None;
+                }
+            }
+            SettingsMessage::RootInput(value) if self.root_input.is_some() => {
+                self.root_input = Some(value);
+                if self.folder_notice == Some(FolderField::Root) {
+                    self.folder_notice = None;
+                }
+            }
+            SettingsMessage::SubmitRoot if self.has_pending_root() => {
+                if let Some(value) = self.root_input.take() {
+                    self.set_folder(FolderField::Root, PathBuf::from(value.trim()));
                 }
             }
             SettingsMessage::ReferenceInput(value) if self.reference_input.is_some() => {
@@ -592,7 +653,7 @@ impl App {
                     return self.edit_config();
                 }
             }
-            SettingsMessage::Back | SettingsMessage::Cancel => {
+            SettingsMessage::Back => {
                 if self.try_leave_settings(DiscardTarget::Settings) {
                     return self.load_visible_hub();
                 }
@@ -653,6 +714,15 @@ impl App {
                     draft.open_choices = (draft.open_choices != Some(kind)).then_some(kind);
                 }
             }
+            SettingsMessage::Category(category) => {
+                if let Some(draft) = self
+                    .settings
+                    .as_mut()
+                    .filter(|draft| draft.discard.is_none())
+                {
+                    draft.show(category);
+                }
+            }
             SettingsMessage::ChooseFolder(field) => return self.choose_folder(field),
             SettingsMessage::FolderChosen(revision, field, folder) => {
                 if let Some(draft) = &mut self.settings
@@ -664,8 +734,14 @@ impl App {
                         return self.validate_settings();
                     }
                     draft.folder_notice = Some(field);
-                    if field == FolderField::Reference {
-                        draft.reference_input.get_or_insert_with(String::new);
+                    match field {
+                        FolderField::Reference => {
+                            draft.reference_input.get_or_insert_with(String::new);
+                        }
+                        FolderField::Root => {
+                            draft.root_input.get_or_insert_with(String::new);
+                        }
+                        FolderField::Projects | FolderField::Source => {}
                     }
                     return Task::batch([
                         self.validate_settings(),
@@ -678,6 +754,11 @@ impl App {
             | SettingsMessage::Socket(..)
             | SettingsMessage::Upstream(..)
             | SettingsMessage::Personal(..)
+            | SettingsMessage::UseRoot(_)
+            | SettingsMessage::RemoveRoot(_)
+            | SettingsMessage::ShowRootInput
+            | SettingsMessage::RootInput(_)
+            | SettingsMessage::SubmitRoot
             | SettingsMessage::ReferenceInput(_)
             | SettingsMessage::SubmitReference
             | SettingsMessage::Toggle(..)
@@ -772,7 +853,7 @@ impl App {
                 .clone()
                 .or_else(|| draft.config.resolved_projects_root()),
             FolderField::Source => Some(draft.config.resolved_source_dir(management::built_from())),
-            FolderField::Reference => draft.config.resolved_projects_root(),
+            FolderField::Root | FolderField::Reference => draft.config.resolved_projects_root(),
         };
         let revision = self.next_settings_revision();
         if let Some(draft) = &mut self.settings {
@@ -852,6 +933,7 @@ impl App {
         if keep_edits {
             loaded.reapply(previous);
         }
+        loaded.category = previous.category;
         if loaded.dirty() {
             loaded.discard = previous.discard.take();
         } else if let Some(target) = previous.discard.take()
@@ -887,6 +969,7 @@ impl App {
     }
 
     fn focus_editor_choice(draft: &mut Settings) -> Task<Message> {
+        draft.show(SettingsCategory::Tools);
         if draft.editor_choice == CommandChoice::Custom {
             iced::widget::operation::focus(EDITOR_INPUT)
         } else {
@@ -1024,5 +1107,114 @@ impl App {
         self.rebuild_visible();
         self.discard_scan = self.scanning;
         self.rescan_catalogue()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SettingsMessage as Edit;
+
+    #[test]
+    fn switching_the_active_root_is_a_draft_edit_that_save_writes_with_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        for root in [&first, &second] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "# Mine\nprojects_root = {:?} # active\n",
+                first.display().to_string()
+            ),
+        )
+        .unwrap();
+        let original = Config::load(&path).unwrap();
+        let mut draft = Settings::draft(Some(path.clone()), Some(original.clone()), None);
+        assert!(!draft.dirty());
+
+        draft.set_folder(FolderField::Root, second.clone());
+        draft.edit(Edit::UseRoot(Some(second.clone())));
+        assert!(draft.dirty());
+        assert!(draft.can_save());
+        assert_eq!(Config::load(&path).unwrap(), original);
+
+        draft.config.save_over(&path, &original).unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.projects_root.as_ref(), Some(&second));
+        assert_eq!(saved.additional_roots, [first.clone(), second.clone()]);
+        assert!(saved.problems().is_empty(), "{:?}", saved.problems());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Mine\n"), "{text}");
+        assert!(text.contains("# active"), "{text}");
+
+        draft.edit(Edit::UseRoot(Some(first.clone())));
+        assert_eq!(draft.config.projects_root.as_ref(), Some(&first));
+        assert_eq!(draft.config.additional_roots, [first, second]);
+    }
+
+    #[test]
+    fn a_typed_root_guards_the_draft_until_it_is_added_and_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("active");
+        let extra = dir.path().join("extra");
+        let original = Config {
+            projects_root: Some(active.clone()),
+            ..Config::default()
+        };
+        let mut draft = Settings::draft(None, Some(original.clone()), None);
+        draft.edit(Edit::RootInput("ignored while hidden".into()));
+        assert!(draft.root_input.is_none());
+        draft.edit(Edit::ShowRootInput);
+        assert_eq!(draft.root_input.as_deref(), Some(""));
+        draft.edit(Edit::SubmitRoot);
+        assert!(!draft.dirty());
+
+        draft.edit(Edit::RootInput(format!("  {}  ", extra.display())));
+        assert!(draft.dirty());
+        assert!(!draft.can_save());
+
+        let on_disk = Config {
+            tmux_socket: Some("disk".into()),
+            ..original.clone()
+        };
+        let mut reloaded = Settings::draft(None, Some(on_disk), None);
+        reloaded.reapply(&draft);
+        assert_eq!(reloaded.root_input, draft.root_input);
+        assert!(!reloaded.can_save());
+
+        reloaded.edit(Edit::SubmitRoot);
+        assert!(reloaded.root_input.is_none());
+        assert_eq!(
+            reloaded.config.additional_roots,
+            std::slice::from_ref(&extra)
+        );
+        assert_eq!(reloaded.config.tmux_socket.as_deref(), Some("disk"));
+        assert!(reloaded.can_save());
+
+        let mut kept = Settings::draft(None, Some(original), None);
+        kept.reapply(&reloaded);
+        assert_eq!(kept.config.additional_roots, std::slice::from_ref(&extra));
+
+        reloaded.edit(Edit::RemoveRoot(active.clone()));
+        assert_eq!(reloaded.config.projects_root.as_ref(), Some(&active));
+        reloaded.edit(Edit::UseRoot(Some(extra.clone())));
+        assert_eq!(
+            reloaded.config.additional_roots,
+            [active.clone(), extra.clone()]
+        );
+        reloaded.edit(Edit::RemoveRoot(extra.clone()));
+        assert_eq!(
+            reloaded.config.additional_roots,
+            [active.clone(), extra.clone()]
+        );
+        reloaded.edit(Edit::RemoveRoot(active.join("")));
+        assert_eq!(reloaded.config.additional_roots, [extra]);
+        reloaded.edit(Edit::ShowRootInput);
+        reloaded.edit(Edit::ShowRootInput);
+        assert!(reloaded.root_input.is_none());
     }
 }

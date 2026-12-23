@@ -2,6 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -14,9 +15,10 @@ use iced::{Color, Theme, stream};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThemeChoice {
     System,
+    ControlCenter,
     Light,
     Dark,
     Nord,
@@ -29,6 +31,7 @@ impl ThemeChoice {
     pub fn standard_options(has_file: bool) -> impl Iterator<Item = Self> {
         [
             Self::System,
+            Self::ControlCenter,
             Self::Light,
             Self::Dark,
             Self::Nord,
@@ -52,6 +55,7 @@ impl ThemeChoice {
     pub fn id(self) -> &'static str {
         match self {
             Self::System => "system",
+            Self::ControlCenter => "oninix",
             Self::Light => "light",
             Self::Dark => "dark",
             Self::Nord => "iced-nord",
@@ -79,7 +83,7 @@ impl ThemeChoice {
             Self::Dark => Some(Theme::Dark),
             Self::Nord => Some(Theme::Nord),
             Self::SolarizedLight => Some(Theme::SolarizedLight),
-            Self::File => imported.cloned(),
+            Self::File | Self::ControlCenter => imported.cloned(),
             Self::Bundled(index) => BUNDLED.get(usize::from(index)).cloned(),
         }
     }
@@ -89,6 +93,7 @@ impl fmt::Display for ThemeChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::System => "System",
+            Self::ControlCenter => "Follow OniNix Control Center",
             Self::Light => "Light",
             Self::Dark => "Dark",
             Self::Nord => "Nord",
@@ -280,13 +285,31 @@ impl SemanticRoles {
     }
 }
 
+pub fn control_center_file(gui_state: &Path, saved: Option<&str>) -> Option<PathBuf> {
+    let app_state = gui_state.parent()?;
+    if !app_state.is_absolute() || app_state.file_name()? != "forgebraid" {
+        return None;
+    }
+    // Keep the unresolved path so replacing the current symlink changes the palette.
+    let path = app_state
+        .parent()?
+        .join("theme/current/quickshell-colors.json");
+    (saved == Some(ThemeChoice::ControlCenter.id()) || path.is_file()).then_some(path)
+}
+
 pub fn load_theme(path: &Path) -> Result<Theme> {
     read_palette(path).with_context(|| format!("Cannot load theme file {}", path.display()))
 }
 
 fn read_palette(path: &Path) -> Result<Theme> {
+    const LIMIT: u64 = 1024 * 1024;
     ensure!(fs::metadata(path)?.is_file(), "Expected a regular file");
-    let source = fs::read_to_string(path)?;
+    let mut source = Vec::new();
+    fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut source)?;
+    ensure!(source.len() as u64 <= LIMIT, "Palette exceeds 1 MiB");
+    let source = std::str::from_utf8(&source)?;
     let mut content = source.trim_start_matches('\u{feff}').trim_start();
     // Some palette generators write a line comment before the JSON object.
     while content.starts_with("//") {
@@ -521,8 +544,10 @@ yellow = "#FFCC00"
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
-        let current = dir.path().join("current");
-        let path = current.join("palette.toml");
+        let current = dir.path().join("theme/current");
+        fs::create_dir(current.parent().unwrap()).unwrap();
+        let state = dir.path().join("forgebraid/gui.json");
+        let json = r##"{"background":"#111","foreground":"#eee","accent":"#AABBCC"}"##;
         let next = dir.path().join("next");
         let first = dir.path().join("first");
         let second = dir.path().join("second");
@@ -530,18 +555,20 @@ yellow = "#FFCC00"
         fs::create_dir(&first).unwrap();
         fs::create_dir(&second).unwrap();
         fs::create_dir(&replacement).unwrap();
-        fs::write(first.join("palette.toml"), TOML).unwrap();
+        fs::write(first.join("quickshell-colors.json"), json).unwrap();
         fs::write(
-            second.join("palette.toml"),
-            TOML.replace("#AABBCC", "#0000FF"),
+            second.join("quickshell-colors.json"),
+            json.replace("#AABBCC", "#0000FF"),
         )
         .unwrap();
         fs::write(
-            replacement.join("palette.toml"),
-            TOML.replace("#AABBCC", "#112244"),
+            replacement.join("quickshell-colors.json"),
+            json.replace("#AABBCC", "#112244"),
         )
         .unwrap();
         symlink(&first, &current).unwrap();
+        let path = control_center_file(&state, None).unwrap();
+        assert_eq!(path, current.join("quickshell-colors.json"));
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -555,7 +582,7 @@ yellow = "#FFCC00"
             fs::rename(&next, &current).unwrap();
             expect_accent(&mut changes, "#0000FF").await;
 
-            fs::write(&next, TOML.replace("#AABBCC", "#334455")).unwrap();
+            fs::write(&next, json.replace("#AABBCC", "#334455")).unwrap();
             fs::rename(&next, &path).unwrap();
             expect_accent(&mut changes, "#334455").await;
 
@@ -564,8 +591,8 @@ yellow = "#FFCC00"
             expect_accent(&mut changes, "#112244").await;
 
             fs::write(
-                second.join("palette.toml"),
-                TOML.replace("#AABBCC", "#002233"),
+                second.join("quickshell-colors.json"),
+                json.replace("#AABBCC", "#002233"),
             )
             .unwrap();
             expect_accent(&mut changes, "#002233").await;

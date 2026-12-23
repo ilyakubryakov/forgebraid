@@ -49,20 +49,48 @@ pub(super) fn panel<'a>(
                 .on_toggle(move |enabled| {
                     Message::Project(target.clone(), ProjectMessage::ShowNonInteractive(enabled))
                 });
-            let agents = column(Agent::ALL.into_iter().map(|agent| {
-                agent_panel(
-                    path,
-                    agent,
-                    report,
-                    enabled,
-                    hub.show_non_interactive,
-                    builtin,
+            let agents = row(Agent::ALL.into_iter().map(|agent| {
+                let status = report.instructions.agents.iter().find(|s| s.agent == agent);
+                let live = report.live_count(agent);
+                let trust = status
+                    .and_then(|s| s.trusted)
+                    .map(|trusted| if trusted { "Trusted" } else { "Trust required" })
+                    .or_else(|| status.and_then(|s| s.trust_level.as_deref()))
+                    .unwrap_or("Trust unknown");
+                container(
+                    column![
+                        launch_button(
+                            path,
+                            Icon::Terminal,
+                            format!("Start {}", agent.name()),
+                            report
+                                .new_sessions
+                                .get(&agent)
+                                .map(|p| p.as_ref().map_err(String::as_str)),
+                            enabled,
+                            outlined
+                        ),
+                        caption(
+                            if live > 0 {
+                                format!("{live} live · {trust}")
+                            } else {
+                                trust.to_string()
+                            },
+                            SMALL
+                        ),
+                    ]
+                    .spacing(4),
                 )
+                .padding(8)
+                .style(surface)
+                .into()
             }))
-            .spacing(12);
+            .spacing(8)
+            .wrap();
             column![
                 (!report.live_detection_available())
                     .then(|| caption(LIVE_DETECTION_UNAVAILABLE, BODY)),
+                agents,
                 sessions_toggle,
                 (!report.sessions.ambiguous_with.is_empty()).then(|| notice(
                     "Ambiguous Claude Code session locations",
@@ -74,9 +102,37 @@ pub(super) fn panel<'a>(
                         .collect::<Vec<_>>()
                         .join("\n"),
                 )),
-                agents,
-                drift(path, report, hub.expanded_drift),
-                memory(path, &report.memory, enabled, builtin),
+                history(path, report, enabled, hub.show_non_interactive),
+                action_button(
+                    path,
+                    if hub.instructions_open {
+                        Icon::Expanded
+                    } else {
+                        Icon::Collapsed
+                    },
+                    format!(
+                        "Instructions · {} files · {} differences",
+                        report.instructions.files.len(),
+                        report.instructions.drift.len()
+                    ),
+                    Some(ProjectMessage::ToggleInstructions)
+                ),
+                hub.instructions_open
+                    .then(|| instructions(path, report, enabled, builtin)),
+                hub.instructions_open
+                    .then(|| drift(path, report, hub.expanded_drift)),
+                action_button(
+                    path,
+                    if hub.memory_open {
+                        Icon::Expanded
+                    } else {
+                        Icon::Collapsed
+                    },
+                    "Memory",
+                    Some(ProjectMessage::ToggleMemory)
+                ),
+                hub.memory_open
+                    .then(|| memory(path, &report.memory, enabled, builtin)),
             ]
             .spacing(12)
             .into()
@@ -86,24 +142,13 @@ pub(super) fn panel<'a>(
     section("Agent hub", column![load, body].spacing(8).into())
 }
 
-fn agent_panel<'a>(
+fn instructions<'a>(
     path: &Path,
-    agent: Agent,
     report: &'a HubReport,
     enabled: bool,
-    include_non_interactive: bool,
     builtin: bool,
 ) -> Element<'a, Message> {
-    let status = report
-        .instructions
-        .agents
-        .iter()
-        .find(|status| status.agent == agent);
-    let files = report
-        .instructions
-        .files
-        .iter()
-        .filter(|file| file.agents.contains(&agent));
+    let files = report.instructions.files.iter();
     let contained = path.to_owned();
     let files =
         column(files.map(|file| {
@@ -124,6 +169,14 @@ fn agent_panel<'a>(
             column![
                 row![
                     badge(Icon::File, scope, Tone::Neutral),
+                    caption(
+                        file.agents
+                            .iter()
+                            .map(|agent| agent.name())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        SMALL
+                    ),
                     inline_path(
                         file.path
                             .strip_prefix(&contained)
@@ -143,35 +196,89 @@ fn agent_panel<'a>(
             .into()
         }))
         .spacing(4);
+    files.into()
+}
+
+pub(super) fn timestamp(session: &forgebraid_core::hub::Session) -> String {
+    let Some(value) = session.updated.as_deref().or(session.started.as_deref()) else {
+        return "Time unknown".into();
+    };
+    if value.ends_with('Z')
+        && value.as_bytes().get(10) == Some(&b'T')
+        && let Some(prefix) = value.get(..16)
+    {
+        format!("{} UTC", prefix.replace('T', " "))
+    } else {
+        value.to_string()
+    }
+}
+
+fn attach(
+    path: &Path,
+    agent: Agent,
+    pid: u32,
+    started: Option<u64>,
+    enabled: bool,
+) -> Option<Element<'static, Message>> {
+    if cfg!(windows) {
+        return None;
+    }
+    let started = started?;
+    Some(
+        action_button(
+            path,
+            Icon::Terminal,
+            "Reattach",
+            enabled.then_some(ProjectMessage::HubOpen(OpenRequest::Attach {
+                agent,
+                pid,
+                started,
+            })),
+        )
+        .into(),
+    )
+}
+
+fn history<'a>(
+    path: &Path,
+    report: &'a HubReport,
+    enabled: bool,
+    include_non_interactive: bool,
+) -> Element<'a, Message> {
     let sessions: Vec<_> = report
         .sessions
         .sessions
         .iter()
         .enumerate()
-        .filter(|(_, session)| {
-            session.agent == agent && (include_non_interactive || session.interactive)
-        })
+        .filter(|(_, session)| include_non_interactive || session.interactive)
         .collect();
     let standalone_live = report.sessions.live.iter().filter(|process| {
-        process.agent == agent
-            && !report.sessions.sessions.iter().any(|session| {
-                session.agent == agent
-                    && (session
-                        .live
-                        .as_ref()
-                        .is_some_and(|live| live.pid == process.pid)
-                        || process.session_id.as_deref() == Some(session.id.as_str()))
-            })
+        !report.sessions.sessions.iter().any(|session| {
+            session.agent == process.agent
+                && (session
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.pid == process.pid)
+                    || process.session_id.as_deref() == Some(session.id.as_str()))
+        })
     });
     let standalone = column(standalone_live.map(|process| {
         column![
             heading(
                 format!(
-                    "PID {} · {}",
+                    "{} · PID {} · {}",
+                    process.agent.name(),
                     process.pid,
                     live_status(process.status.as_deref(), process.attached)
                 ),
                 13
+            ),
+            attach(
+                path,
+                process.agent,
+                process.pid,
+                process.start_time.filter(|_| process.attached.is_some()),
+                enabled
             ),
             process
                 .cwd
@@ -196,12 +303,10 @@ fn agent_panel<'a>(
             }
             None => "Past session".into(),
         };
+        let stamp = timestamp(session);
         let details = [
-            session
-                .updated
-                .as_deref()
-                .or(session.started.as_deref())
-                .unwrap_or("Time unknown"),
+            session.agent.name(),
+            stamp.as_str(),
             if session.interactive {
                 "Interactive"
             } else {
@@ -247,6 +352,13 @@ fn agent_panel<'a>(
             ]
             .spacing(4)
             .width(Fill),
+            session.live.as_ref().and_then(|live| attach(
+                path,
+                session.agent,
+                live.pid,
+                live.start_time.filter(|_| live.attached.is_some()),
+                enabled
+            )),
             (session.live.is_none() && !session.live_unverified).then(|| launch_button(
                 path,
                 Icon::Resume,
@@ -266,93 +378,7 @@ fn agent_panel<'a>(
     } else {
         session_rows.into()
     };
-    let live_count = report.live_count(agent);
-    let last = report
-        .sessions
-        .sessions
-        .iter()
-        .position(|session| session.agent == agent && session.interactive);
-    let launch_area = container(
-        column![
-            heading(agent.name(), SECTION),
-            row![
-                launch_button(
-                    path,
-                    Icon::Terminal,
-                    format!("Start {}", agent.name()),
-                    report
-                        .new_sessions
-                        .get(&agent)
-                        .map(|plan| plan.as_ref().map_err(String::as_str)),
-                    enabled,
-                    primary,
-                ),
-                launch_button(
-                    path,
-                    Icon::Resume,
-                    "Continue last",
-                    last.and_then(|index| report.resume_plan(index)),
-                    enabled,
-                    outlined,
-                ),
-                badge(
-                    Icon::Verify,
-                    if status.is_some_and(|status| status.configured) {
-                        "Configured"
-                    } else {
-                        "No configuration detected"
-                    },
-                    if status.is_some_and(|status| status.configured) {
-                        Tone::Success
-                    } else {
-                        Tone::Neutral
-                    },
-                ),
-                badge(
-                    Icon::Conflict,
-                    status
-                        .and_then(|status| status.trust_level.as_deref())
-                        .map(|level| format!("Trust: {level}"))
-                        .unwrap_or_else(|| match status.and_then(|status| status.trusted) {
-                            Some(true) => "Trusted".into(),
-                            Some(false) => "Trust required".into(),
-                            None => "Trust unknown".into(),
-                        }),
-                    if status.and_then(|status| status.trusted) == Some(false) {
-                        Tone::Warning
-                    } else {
-                        Tone::Neutral
-                    },
-                ),
-                report.live_detection_available().then(|| badge(
-                    Icon::Terminal,
-                    format!("{live_count} live"),
-                    if live_count > 0 {
-                        Tone::Success
-                    } else {
-                        Tone::Neutral
-                    }
-                )),
-            ]
-            .align_y(iced::Center)
-            .spacing(8)
-            .wrap(),
-        ]
-        .spacing(8),
-    )
-    .style(surface)
-    .padding(8)
-    .width(Fill);
     column![
-        launch_area,
-        heading("Instruction files", SMALL),
-        (!report
-            .instructions
-            .files
-            .iter()
-            .any(|file| file.agents.contains(&agent)))
-        .then(|| empty("No instruction files found.", SMALL)),
-        files,
         heading("Sessions", SMALL),
         sessions
             .is_empty()
@@ -436,60 +462,78 @@ impl std::fmt::Display for AgentOption {
     }
 }
 
-pub(super) fn shortcut(path: &Path, activity: &ProjectActivity) -> Element<'static, Message> {
-    let report = activity
-        .hub
-        .report
-        .as_ref()
-        .and_then(|result| result.as_ref().ok());
-    let favorite = report.map(|report| report.most_used_agent());
+pub(super) fn shortcut(
+    app: &crate::app::App,
+    project: &Project,
+    activity: &ProjectActivity,
+) -> Element<'static, Message> {
+    use crate::app::{ProjectTab, workspace};
+    let path = &project.path;
     let enabled = activity.can_open();
-    let options: Vec<_> = Agent::ALL
-        .into_iter()
-        .filter(|agent| Some(*agent) != favorite)
-        .map(AgentOption)
-        .collect();
-    let target = path.to_owned();
-    let primary_button = if activity.hub.start_confirmation.is_some() {
-        status_line(Icon::Pending, "Finding most-used agent…", SMALL)
-    } else if let Some((report, agent)) = report.zip(favorite) {
-        launch_button(
-            path,
-            Icon::Terminal,
-            format!("Start {}", agent.name()),
-            report
-                .new_sessions
-                .get(&agent)
-                .map(|plan| plan.as_ref().map_err(String::as_str)),
-            enabled,
-            primary,
-        )
-    } else {
-        action_button(
-            path,
-            Icon::Terminal,
-            "Start most-used agent",
-            enabled.then_some(ProjectMessage::HubOpen(OpenRequest::Start(None))),
-        )
-        .style(primary)
-        .into()
-    };
+    let summary = app.summary(path);
+    let primary_button: Element<'static, Message> =
+        if summary.is_some_and(workspace::needs_session_picker) {
+            action(Icon::Agent, "Choose session")
+                .on_press(Message::Tab(ProjectTab::Agents))
+                .style(primary)
+                .into()
+        } else if let Some(last) = summary.and_then(|s| s.last.as_ref()) {
+            let verb = if last.live.is_some() {
+                "Reattach"
+            } else {
+                "Resume"
+            };
+            action(Icon::Resume, format!("{verb} {}", last.agent.name()))
+                .style(primary)
+                .on_press_maybe(enabled.then(|| {
+                    Message::Workspace(workspace::Event::Resume(path.clone(), last.into()))
+                }))
+                .into()
+        } else if app.without_agents(path) {
+            action_button(
+                path,
+                Icon::Editor,
+                "Open in editor",
+                enabled.then_some(ProjectMessage::Open(
+                    crate::project_actions::OpenAction::Editor,
+                )),
+            )
+            .style(primary)
+            .into()
+        } else {
+            let agent = project.agents.first().map(|a| a.agent);
+            action_button(
+                path,
+                Icon::Terminal,
+                agent.map_or_else(
+                    || "Start agent".to_string(),
+                    |a| format!("Start {}", a.name()),
+                ),
+                enabled.then_some(ProjectMessage::HubOpen(OpenRequest::Start(agent))),
+            )
+            .style(primary)
+            .into()
+        };
+    let target = path.clone();
     row![
         primary_button,
-        enabled.then(|| pick_list(options, None::<AgentOption>, move |option| {
-            Message::Project(
+        enabled.then(|| pick_list(
+            Agent::ALL.into_iter().map(AgentOption).collect::<Vec<_>>(),
+            None::<AgentOption>,
+            move |a| Message::Project(
                 target.clone(),
-                ProjectMessage::HubOpen(OpenRequest::Start(Some(option.0))),
+                ProjectMessage::HubOpen(OpenRequest::Start(Some(a.0)))
             )
-        })
-        .placeholder("Other agents")
-        .padding([8, 8])
+        )
+        .placeholder("Start agent")
+        .padding(8)
         .text_size(SMALL)
         .text_line_height(PICKER_LINE)
-        .style(picker_style)),
+        .style(picker_style))
     ]
+    .spacing(4)
     .align_y(iced::Center)
-    .spacing(2)
+    .wrap()
     .into()
 }
 

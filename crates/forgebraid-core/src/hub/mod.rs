@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
@@ -190,14 +191,16 @@ pub fn sessions(
         report.sessions.retain(|session| session.interactive);
         report.hidden_non_interactive = before - report.sessions.len();
     }
-    report.sessions.sort_by(|a, b| {
-        b.updated
-            .cmp(&a.updated)
-            .then_with(|| a.agent.cmp(&b.agent))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    report.sessions.sort_by(cmp_session);
     report.live = live_processes(project, procs, &registry, &report.sessions, &wanted);
     report
+}
+
+fn cmp_session(a: &Session, b: &Session) -> std::cmp::Ordering {
+    b.updated
+        .cmp(&a.updated)
+        .then_with(|| a.agent.cmp(&b.agent))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 fn live_processes(

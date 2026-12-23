@@ -107,17 +107,22 @@ without clicking:
 
 | File | View |
 | --- | --- |
-| `linux-agents-dark.png` | Agents tab of `work/billing-api`, Catppuccin theme (the README's first picture) |
-| `linux-overview-dark.png` | Overview of `work/billing-api`, Catppuccin theme |
-| `linux-agents.png` | Agents tab of `work/billing-api`, system light theme |
-| `linux-move.png` | Move plan of `work/billing-api` to `clients/` (plan only, do not apply) |
-| `linux-settings.png` | Settings |
-| `macos.png`, `windows.png` | Agents tab of `work/billing-api` with the system's own window frame |
+| `linux-agents-dark.png` | Agent hub, conversation history and Fleetwright installation |
+| `linux-agents.png` | Same window after switching to Catppuccin Latte in the demo profile |
+| `linux-overview-dark.png` | Last conversation, Git state and tags of `work/billing-api` |
+| `linux-quick-open.png` | Keyboard search for `billing` |
+| `linux-git.png` | Staged patch of `internal/webhooks/retry.go` |
+| `linux-move.png` | Impact of moving `work/billing-api` to `clients/` (plan only) |
+| `linux-settings.png` | Follow OniNix Control Center in the theme picker |
+| `macos.png`, `windows.png` | Agent hub with native window frames from the 1.0 release |
 
-How they were taken: on Linux in a headless sway (`WLR_BACKENDS=headless`) driven
-through wayvnc and `vncdo`, captured with `grim`, so nothing touches the desktop in use;
-on macOS `screencapture -l <window id>` of the app window only; on Windows a capture of
-the window's frame bounds in the logged-in session. The Linux pictures get rounded
-corners and a shadow with ImageMagick; macOS adds its own.
+For the 1.1 Linux captures, use a private Sway output on Wayland
+(`WLR_BACKENDS=headless`) at 1.5x scale. Control the demo with `wayvnc` on a private
+Unix socket and `vncdo`. Put only the palette JSON under the demo user's
+`$XDG_STATE_HOME/theme/current/quickshell-colors.json` and leave the app theme unset.
+Switch the demo's `current` symlink to capture another palette without restarting.
+Capture the output with `grim` and use the OniNix screenshot backdrop for the frame
+and shadow. The desktop in use stays out of the picture.
 
-Delete the demo home when done; it is not reused between releases.
+On macOS use `screencapture -l <window id>`. On Windows capture the window frame
+bounds in the logged-in session. Delete the demo home after the capture session.

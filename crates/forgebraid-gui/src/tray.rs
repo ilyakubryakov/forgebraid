@@ -12,6 +12,10 @@ mod linux;
 mod native;
 
 pub const ICON_SIZE: u32 = 64;
+#[cfg(target_os = "linux")]
+pub const ICON_RGBA: &[u8; (ICON_SIZE * ICON_SIZE * 4) as usize] =
+    include_bytes!("../../../packaging/icons/forgebraid-linux.rgba");
+#[cfg(not(target_os = "linux"))]
 pub const ICON_RGBA: &[u8; (ICON_SIZE * ICON_SIZE * 4) as usize] =
     include_bytes!("../../../packaging/icons/forgebraid.rgba");
 pub const RECENT_LIMIT: usize = 5;

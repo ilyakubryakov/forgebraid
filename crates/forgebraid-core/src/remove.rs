@@ -156,8 +156,17 @@ fn plan_without_id(request: &RemoveRequest, config: &Config) -> RemovePlan {
         ));
     }
     let home = crate::config::home_dir().map(|home| platform::canonicalize(&home).unwrap_or(home));
+    if let Some(home) = &home {
+        plan.warnings
+            .extend(crate::fleetwright::path_warnings(home, &path));
+    }
     let protected = [projects_root.clone(), home];
-    for root in protected.into_iter().flatten() {
+    for root in protected.into_iter().flatten().chain(
+        config
+            .resolved_additional_roots()
+            .into_iter()
+            .map(|root| platform::canonicalize(&root).unwrap_or(root)),
+    ) {
         if root.starts_with(&path) {
             plan.blockers.push(format!(
                 "{} holds {}; only a single project can be removed",

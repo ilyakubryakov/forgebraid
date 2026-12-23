@@ -39,8 +39,12 @@ pub enum DbError {
     Unstable,
 }
 
+pub(super) fn db_path(homes: &AgentHomes) -> PathBuf {
+    homes.antigravity().join(DB_NAME)
+}
+
 pub fn read_summaries(homes: &AgentHomes) -> Result<Vec<Summary>, DbError> {
-    let db = homes.antigravity().join(DB_NAME);
+    let db = db_path(homes);
     if !db.is_file() {
         return Ok(Vec::new());
     }
@@ -58,9 +62,15 @@ pub fn read_summaries(homes: &AgentHomes) -> Result<Vec<Summary>, DbError> {
     }
 }
 
-fn wal_path(db: &Path) -> PathBuf {
+pub(super) fn wal_path(db: &Path) -> PathBuf {
     let mut name = db.as_os_str().to_owned();
     name.push("-wal");
+    PathBuf::from(name)
+}
+
+pub(super) fn shm_path(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push("-shm");
     PathBuf::from(name)
 }
 
@@ -202,12 +212,16 @@ fn workspace_paths(json: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn first_prompt(homes: &AgentHomes, id: &str) -> Option<String> {
-    let path = homes
+pub(super) fn transcript_path(homes: &AgentHomes, id: &str) -> PathBuf {
+    homes
         .antigravity()
         .join("brain")
         .join(id)
-        .join(".system_generated/logs/transcript.jsonl");
+        .join(".system_generated/logs/transcript.jsonl")
+}
+
+pub fn first_prompt(homes: &AgentHomes, id: &str) -> Option<String> {
+    let path = transcript_path(homes, id);
     let file = read::open(&path).ok()?;
     let mut prompt = None;
     read::for_each_line(file, TRANSCRIPT_CAP, |line| {
@@ -234,6 +248,44 @@ pub fn first_prompt(homes: &AgentHomes, id: &str) -> Option<String> {
     prompt
 }
 
+pub(super) fn live_holder(
+    homes: &AgentHomes,
+    procs: &ProcTable,
+    id: &str,
+    status: Option<&str>,
+) -> Option<Live> {
+    let lock = homes
+        .antigravity()
+        .join("presence")
+        .join(format!("{id}.lock"));
+    procs
+        .lock_holder(&lock, Agent::Antigravity)
+        .map(|pid| Live {
+            pid,
+            status: status.map(str::to_owned),
+            tmux: None,
+            attached: None,
+            start_time: procs.agents.get(&pid).map(|process| process.start_time),
+        })
+}
+
+pub(super) fn build_session(
+    summary: &Summary,
+    attribution: Attribution,
+    cwd: PathBuf,
+    first_prompt: Option<String>,
+    live: Option<Live>,
+) -> Session {
+    let mut session = Session::new(Agent::Antigravity, summary.id.clone(), attribution);
+    session.title = summary.title.clone().or_else(|| first_prompt.clone());
+    session.first_prompt = first_prompt;
+    session.updated = summary.last_modified.clone();
+    session.cwd = Some(cwd);
+    session.parent = summary.parent.clone();
+    session.live = live;
+    session
+}
+
 pub fn sessions(homes: &AgentHomes, project: &Path, procs: &ProcTable) -> Vec<Session> {
     let Ok(summaries) = read_summaries(homes) else {
         return Vec::new();
@@ -248,26 +300,9 @@ pub fn sessions(homes: &AgentHomes, project: &Path, procs: &ProcTable) -> Vec<Se
                     attribute(workspace, project).map(|found| (found, workspace.clone()))
                 })
                 .min_by_key(|(found, _)| *found != Attribution::Exact)?;
-            let mut session = Session::new(Agent::Antigravity, summary.id.clone(), attribution);
-            session.first_prompt = first_prompt(homes, &summary.id);
-            session.title = summary.title.or_else(|| session.first_prompt.clone());
-            session.updated = summary.last_modified;
-            session.cwd = Some(cwd);
-            session.parent = summary.parent;
-            let lock = homes
-                .antigravity()
-                .join("presence")
-                .join(format!("{}.lock", summary.id));
-            session.live = procs
-                .lock_holder(&lock, Agent::Antigravity)
-                .map(|pid| Live {
-                    pid,
-                    status: summary.status.clone(),
-                    tmux: None,
-                    attached: None,
-                    start_time: procs.agents.get(&pid).map(|process| process.start_time),
-                });
-            Some(session)
+            let prompt = first_prompt(homes, &summary.id);
+            let live = live_holder(homes, procs, &summary.id, summary.status.as_deref());
+            Some(build_session(&summary, attribution, cwd, prompt, live))
         })
         .collect()
 }
@@ -348,5 +383,69 @@ mod tests {
             paths,
             [PathBuf::from("/w/one two"), PathBuf::from("/w/three")]
         );
+    }
+
+    #[test]
+    fn reads_summaries_from_temp_database_and_builds_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = AgentHomes::under(dir.path());
+        std::fs::create_dir_all(homes.antigravity()).unwrap();
+        let db = db_path(&homes);
+        assert_eq!(
+            wal_path(&db).file_name().unwrap(),
+            "conversation_summaries.db-wal"
+        );
+        assert_eq!(
+            shm_path(&db).file_name().unwrap(),
+            "conversation_summaries.db-shm"
+        );
+
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT,
+                title TEXT,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                parent_conversation_id TEXT
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            [
+                "conv-1",
+                "",
+                "2026-06-01T09:00:00Z",
+                r#"["file:///w/project"]"#,
+                "idle",
+                "",
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let rows = read_summaries(&homes).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "conv-1");
+        assert_eq!(rows[0].title, None);
+        assert_eq!(
+            rows[0].last_modified.as_deref(),
+            Some("2026-06-01T09:00:00.000Z")
+        );
+        assert_eq!(rows[0].workspaces, [PathBuf::from("/w/project")]);
+
+        let session = build_session(
+            &rows[0],
+            Attribution::Exact,
+            PathBuf::from("/w/project"),
+            Some("fallback prompt".into()),
+            None,
+        );
+        assert_eq!(session.title.as_deref(), Some("fallback prompt"));
+        assert_eq!(session.first_prompt.as_deref(), Some("fallback prompt"));
+        assert_eq!(session.updated.as_deref(), Some("2026-06-01T09:00:00.000Z"));
     }
 }

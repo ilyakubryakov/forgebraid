@@ -129,8 +129,98 @@ impl fmt::Display for HostingFilter {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub enum Collection {
+    #[default]
+    All,
+    Favorites,
+    Recent,
+    Attention,
+    Active,
+}
+
+impl Collection {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Favorites,
+        Self::Recent,
+        Self::Attention,
+        Self::Active,
+    ];
+}
+
+impl fmt::Display for Collection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::All => "All projects",
+            Self::Favorites => "Favorites",
+            Self::Recent => "Recent",
+            Self::Attention => "Needs attention",
+            Self::Active => "Active agents",
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GitSignal {
+    Conflicts(u32),
+    Incomplete,
+    UpstreamGone,
+    NoUpstream,
+    Dirty,
+    Ahead(u32),
+    Behind(u32),
+}
+
+impl fmt::Display for GitSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflicts(count) => write!(f, "Conflicts: {count}"),
+            Self::Incomplete => f.write_str("Incomplete Git status"),
+            Self::UpstreamGone => f.write_str("Upstream gone"),
+            Self::NoUpstream => f.write_str("No upstream"),
+            Self::Dirty => f.write_str("Uncommitted changes"),
+            Self::Ahead(count) => write!(f, "Ahead {count}"),
+            Self::Behind(count) => write!(f, "Behind {count}"),
+        }
+    }
+}
+
+pub fn git_signals(project: &Project) -> impl Iterator<Item = GitSignal> {
+    let git = project.git.as_ref();
+    let status = git.and_then(|state| state.status.as_ref());
+    let errors = git.is_some_and(|state| {
+        !state.errors.is_empty() || !state.remotes_known || state.status.is_none()
+    });
+    let count = status.map_or(0, |status| status.changes.conflicted);
+    [
+        (count > 0).then_some(GitSignal::Conflicts(count)),
+        errors.then_some(GitSignal::Incomplete),
+        status
+            .is_some_and(Status::upstream_gone)
+            .then_some(GitSignal::UpstreamGone),
+        (git.is_some_and(|state| !state.remotes.is_empty())
+            && status.is_some_and(|state| GitFilter::NoUpstream.matches(state)))
+        .then_some(GitSignal::NoUpstream),
+        status
+            .is_some_and(|state| !state.changes.is_clean() && count == 0)
+            .then_some(GitSignal::Dirty),
+        status
+            .and_then(|s| s.ahead)
+            .filter(|&n| n > 0)
+            .map(GitSignal::Ahead),
+        status
+            .and_then(|s| s.behind)
+            .filter(|&n| n > 0)
+            .map(GitSignal::Behind),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 #[derive(Debug, Default)]
 pub struct Filters {
+    pub collection: Collection,
     pub search: String,
     pub kind: ProjectKind,
     pub group: GroupFilter,
@@ -164,8 +254,11 @@ impl Filters {
     }
 
     pub fn is_active(&self) -> bool {
-        !self.search.trim().is_empty()
-            || self.kind != ProjectKind::All
+        self.collection != Collection::All || !self.search.trim().is_empty() || self.has_options()
+    }
+
+    pub fn has_options(&self) -> bool {
+        self.kind != ProjectKind::All
             || self.group != GroupFilter::All
             || self.hosting != HostingFilter::All
             || GitFilter::ALL.into_iter().any(|filter| self.git(filter))
@@ -386,6 +479,31 @@ mod tests {
             errors: Vec::new(),
         });
         project
+    }
+
+    #[test]
+    fn tree_and_attention_filter_prioritize_conflicts_and_keep_sync_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = with_git(
+            project(dir.path(), "app", None),
+            Ownership::Local,
+            Some(Status::default()),
+        );
+        assert!(git_signals(&app).next().is_none());
+        let status = app.git.as_mut().unwrap().status.as_mut().unwrap();
+        status.ahead = Some(3);
+        status.behind = Some(2);
+        status.changes.conflicted = 2;
+        assert_eq!(
+            git_signals(&app).collect::<Vec<_>>(),
+            [
+                GitSignal::Conflicts(2),
+                GitSignal::Ahead(3),
+                GitSignal::Behind(2)
+            ]
+        );
+        app.git.as_mut().unwrap().status = None;
+        assert_eq!(git_signals(&app).next(), Some(GitSignal::Incomplete));
     }
 
     #[test]

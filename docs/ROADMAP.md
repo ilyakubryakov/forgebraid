@@ -1,4 +1,16 @@
-# ForgeBraid roadmap to 1.0
+# ForgeBraid roadmap
+
+## 1.1 and beyond
+
+- Released in 1.1: faster project navigation and session summaries, Git tools and reviews,
+  saved roots, templates, archive and a guided move, grouped settings and optional
+  Fleetwright integration on Linux and macOS. Automatic OniNix palette changes and
+  transparent Linux icons.
+- Next minor update: consider explicit batch fetch with per-remote consent and automatic
+  move plan previews. Applying a move will still require a reviewed plan and confirmation.
+- Windows integration depends on Fleetwright support for Windows.
+
+## 1.0 milestones
 
 Each milestone is done when its acceptance criteria have tests (temporary trees only),
 `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass, a

@@ -10,6 +10,7 @@ use forgebraid_core::config::ConfigError;
 
 fn every_key() -> Config {
     Config {
+        additional_roots: vec![],
         projects_root: Some("~/Code".into()),
         personal_remotes: vec!["github.com/alice".into(), "git.example.org".into()],
         reference_roots: Some(vec!["~/.config".into(), "/etc/example".into()]),

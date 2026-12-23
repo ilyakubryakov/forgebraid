@@ -68,6 +68,55 @@ impl RemoteLocation {
         }
     }
 
+    pub fn web_urls(&self, original: &str) -> Vec<(&'static str, String)> {
+        let Self::Hosted { host, path } = self else {
+            return vec![];
+        };
+        let safe = |s: &str| {
+            !matches!(s, "" | "." | "..")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        };
+        if !host.split('.').all(safe) || !path.split('/').all(safe) || !path.contains('/') {
+            return vec![];
+        }
+        let authority = if let Some(raw) = original.strip_prefix("https://") {
+            let Some((auth, _)) = raw.split_once('/') else {
+                return vec![];
+            };
+            let auth = auth.rsplit('@').next().unwrap_or_default();
+            if let Some((name, port)) = auth.split_once(':') {
+                if !name.eq_ignore_ascii_case(host)
+                    || port.parse::<u16>().is_err()
+                    || !port.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return vec![];
+                }
+            } else if !auth.eq_ignore_ascii_case(host) {
+                return vec![];
+            }
+            auth
+        } else if matches!(host.as_str(), "github.com" | "codeberg.org" | "gitlab.com") {
+            host.as_str()
+        } else {
+            return vec![];
+        };
+        let base = format!("https://{authority}/{path}");
+        let mut urls = vec![("Repository", base.clone())];
+        match host.as_str() {
+            "github.com" | "codeberg.org" => {
+                urls.push(("Issues", format!("{base}/issues")));
+                urls.push(("Pull requests", format!("{base}/pulls")));
+            }
+            "gitlab.com" => {
+                urls.push(("Issues", format!("{base}/-/issues")));
+                urls.push(("Merge requests", format!("{base}/-/merge_requests")));
+            }
+            _ => {}
+        }
+        urls
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Hosted { host, path } => match path.rsplit_once('/') {
@@ -232,5 +281,28 @@ mod tests {
             hosted("gitlab.com", "group/sub/tool").label(),
             "gitlab.com/group/sub"
         );
+    }
+}
+
+#[test]
+fn web_links_reject_local_paths_and_queries_and_drop_credentials() {
+    assert_eq!(
+        RemoteLocation::parse("git@github.com:org/demo.git")
+            .web_urls("git@github.com:org/demo.git")[2]
+            .1,
+        "https://github.com/org/demo/pulls"
+    );
+    assert_eq!(
+        RemoteLocation::parse("https://user@example.org:8443/team/repo.git")
+            .web_urls("https://user@example.org:8443/team/repo.git"),
+        [("Repository", "https://example.org:8443/team/repo".into())]
+    );
+    for invalid in [
+        "/local/path",
+        "ssh://example.org/name/../repo",
+        "git@private-alias:org/repo",
+        "https://example.org/org/repo?x=1",
+    ] {
+        assert!(RemoteLocation::parse(invalid).web_urls(invalid).is_empty());
     }
 }

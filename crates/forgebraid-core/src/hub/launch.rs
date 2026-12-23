@@ -13,6 +13,7 @@ const NAME_LIMIT: usize = 64;
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum Mode {
     New,
+    Fresh,
     Resume(String),
     Continue,
 }
@@ -82,7 +83,7 @@ pub fn agent_argv(agent: Agent, mode: &Mode) -> Result<Vec<OsString>, LaunchErro
         validate_id(id)?;
     }
     let args: Vec<&str> = match (agent, mode) {
-        (_, Mode::New) => vec![],
+        (_, Mode::New | Mode::Fresh) => vec![],
         (Agent::ClaudeCode, Mode::Resume(id)) => vec!["--resume", id],
         (Agent::ClaudeCode, Mode::Continue) => vec!["--continue"],
         (Agent::Codex, Mode::Resume(id)) => vec!["resume", id],
@@ -123,6 +124,12 @@ pub fn session_name(agent: Agent, dir: &Path, mode: &Mode) -> String {
         }
         Mode::Continue => suffix.push_str("-continue"),
         Mode::New => {}
+        Mode::Fresh => {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            suffix.push_str(&format!("-{:x}", time.as_nanos()));
+        }
     }
     let base = dir
         .file_name()
@@ -421,12 +428,11 @@ pub(crate) fn plan_on(
             argv.push("-L".into());
             argv.push(socket.into());
         }
-        argv.extend([
-            "new-session".into(),
-            "-A".into(),
-            "-s".into(),
-            session_name.clone().into(),
-        ]);
+        argv.push("new-session".into());
+        if mode != Mode::Fresh {
+            argv.push("-A".into());
+        }
+        argv.extend(["-s".into(), session_name.clone().into()]);
         if let Some(shell) = options.shell.as_ref().filter(|shell| posix_shell(shell)) {
             argv.extend([shell.into(), "-ic".into(), "\"$@\"".into(), "fbraid".into()]);
         }
@@ -441,6 +447,27 @@ pub(crate) fn plan_on(
         session_name,
         agent_argv,
         argv,
+    })
+}
+
+pub fn open_terminal(
+    dir: &Path,
+    terminal: Option<&[String]>,
+    title: &str,
+    command: Vec<OsString>,
+) -> Result<u32, LaunchError> {
+    if command.is_empty() {
+        return Err(LaunchError::EmptyTerminal);
+    }
+    let host = Host::current();
+    let mut argv = host.terminal(terminal, dir, title, APP_ID)?;
+    let start = argv.len();
+    argv.extend(command);
+    let argv = host.finish(argv, start);
+    let program = argv.first().ok_or(LaunchError::EmptyTerminal)?;
+    spawn_detached(program, &argv[1..], dir).map_err(|source| LaunchError::Spawn {
+        program: program.to_string_lossy().into_owned(),
+        source,
     })
 }
 
@@ -566,6 +593,25 @@ mod tests {
             shell,
             terminal,
         }
+    }
+
+    #[test]
+    fn explicit_new_session_never_attaches_to_an_existing_terminal() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = host(Os::Unix, || panic!("custom terminal"));
+        let plan = plan_on(
+            &host,
+            Agent::Codex,
+            temp.path(),
+            Mode::Fresh,
+            &options(None, Some(vec!["terminal".into()])),
+        )
+        .unwrap();
+        assert!(!strings(&plan.argv).contains(&"-A".to_owned()));
+        assert_ne!(
+            plan.session_name,
+            session_name(Agent::Codex, temp.path(), &Mode::New)
+        );
     }
 
     #[test]

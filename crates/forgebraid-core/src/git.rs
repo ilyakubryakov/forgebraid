@@ -118,9 +118,10 @@ pub fn output_with_input(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin.write_all(bytes)?;
-    }
+    let writer = input.zip(child.stdin.take()).map(|(bytes, mut stdin)| {
+        let bytes = bytes.to_owned();
+        std::thread::spawn(move || stdin.write_all(&bytes))
+    });
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
     let out_reader = std::thread::spawn(move || {
@@ -145,6 +146,24 @@ pub fn output_with_input(
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
+    // A Git helper can inherit a pipe and keep it open after Git exits.
+    while !out_reader.is_finished()
+        || !err_reader.is_finished()
+        || writer.as_ref().is_some_and(|thread| !thread.is_finished())
+    {
+        if std::time::Instant::now() >= deadline {
+            return Err(GitError::Timeout(timeout.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if let Some(writer) = writer {
+        let result = writer
+            .join()
+            .map_err(|_| std::io::Error::other("git input worker failed"))?;
+        if status.success() {
+            result?;
+        }
+    }
     Ok(std::process::Output {
         status,
         stdout: out_reader.join().unwrap_or_default(),
@@ -375,7 +394,14 @@ fn run(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String, GitError> 
     run_bytes(dir, args, ok_codes).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn run_bytes(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<Vec<u8>, GitError> {
+pub(crate) fn checkout_root(dir: &Path) -> Result<PathBuf, GitError> {
+    let bytes = run_bytes(dir, &["rev-parse", "--show-toplevel"], &[0])?;
+    Ok(crate::platform::path_from_bytes(
+        bytes.strip_suffix(b"\n").unwrap_or(&bytes),
+    ))
+}
+
+pub(crate) fn run_bytes(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<Vec<u8>, GitError> {
     // Reads must not write: --no-optional-locks keeps `git status` from refreshing the
     // index, and fsmonitor is off because it can start a daemon or run a configured hook.
     let mut command = command(dir);
@@ -446,6 +472,43 @@ fn parse_header(header: &str, status: &mut Status) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_input_does_not_hide_early_git_errors() {
+        let mut command = crate::command("git");
+        command.arg("not-a-real-forgebraid-subcommand");
+        let output = output_with_input(command, Some(&vec![0; 2_000_000]), READ_TIMEOUT).unwrap();
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_covers_pipes_inherited_by_a_helper() {
+        let mut command = crate::command("sh");
+        command.args(["-c", "sleep 2 & exit 0"]);
+        assert!(matches!(
+            output_with_timeout(command, std::time::Duration::from_millis(100)),
+            Err(GitError::Timeout(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_also_covers_writing_to_a_full_pipe() {
+        let mut command = crate::command("sleep");
+        command.arg("10");
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            output_with_input(
+                command,
+                Some(&vec![0; 2_000_000]),
+                std::time::Duration::from_millis(100)
+            ),
+            Err(GitError::Timeout(_))
+        ));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn parses_status_records() {

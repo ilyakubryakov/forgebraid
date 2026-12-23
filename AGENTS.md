@@ -18,7 +18,7 @@ Linux, macOS and Windows. Design: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Status
 
-1.0 released; progress and later work in `docs/ROADMAP.md`. Decisions are in
+1.1 released; progress and later work in `docs/ROADMAP.md`. Decisions are in
 `docs/DESIGN.md`, section "Decisions"; they outrank the rest of that document.
 
 ## Personal layer
@@ -57,6 +57,7 @@ The app works on people's real projects, including their employers' code.
   not embed a terminal.
 
 ## Workflow
+Procedure: skill `forgebraid-port-verify`
 
 - Run the relevant tests and `cargo clippy` before calling work done; GUI behaviour is
   checked by a human, not by launching the app from an agent.
@@ -79,17 +80,20 @@ cargo build                                   # whole workspace
 cargo test                                    # unit and integration tests (temp trees only)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-cargo run -p forgebraid-cli -- list --root <dir> [--tree] [--json]
+cargo run -p forgebraid-cli -- list [--root <dir> | --all-roots] [--tree] [--json]
 cargo run -p forgebraid-cli -- edit [PATH] --dry-run
 cargo run -p forgebraid-cli -- config path|show|check
 cargo run -p forgebraid-cli -- tag list|create|colour|rename|delete|add|remove ...
 cargo run -p forgebraid-cli -- refs <project> --root <dir>
 cargo run -p forgebraid-cli -- git -p <project> diff|stage|unstage|commit|fetch|pull|push
+cargo run -p forgebraid-cli -- git -p <project> history|branches|switch|worktrees|stash ...
+cargo run -p forgebraid-cli -- fleetwright status|install
+cargo run -p forgebraid-cli -- fleetwright show [DIR] [--json]
 cargo run -p forgebraid-cli -- move plan|adopt|apply|verify|rollback ...
 cargo run -p forgebraid-cli -- agents|sessions|memory [DIR]
 cargo run -p forgebraid-cli -- open claude|codex|antigravity [DIR] --dry-run
 cargo run -p forgebraid-cli -- review [DIR] --reviewer codex [--commit SHA|--uncommitted]
-cargo run -p forgebraid-cli -- new group/name --init --agents claude,codex
+cargo run -p forgebraid-cli -- new group/name --init --agents claude,codex [--template rust|python|node|go|c]
 cargo run -p forgebraid-cli -- init [DIR] --agents claude,codex --dry-run
 cargo run -p forgebraid-cli -- remove DIR            # plan only; --yes [--confirm PLAN_ID] moves it to the trash
 cargo run -p forgebraid-cli -- self status|rebuild|rollback|update
@@ -97,7 +101,7 @@ cargo run -p forgebraid-gui                    # binary `forgebraid`; checked by
 cargo xtask demo <empty-dir> [--now TIME]      # made-up world for screenshots (docs/SCREENSHOTS.md)
 ```
 
-Config: `$XDG_CONFIG_HOME/forgebraid/config.toml` (`projects_root`, `personal_remotes`,
+Config: `$XDG_CONFIG_HOME/forgebraid/config.toml` (`projects_root`, `additional_roots`, `personal_remotes`,
 for example `["github.com/alice", "git.example.org"]`, `reference_roots`, `tmux_socket`,
 `launch_via_shell`, `terminal`, `editor`, `editor_in_terminal`, `source_dir`,
 `upstream_remote`); the GUI writes it through `Config::save`, which keeps comments. User tags live in

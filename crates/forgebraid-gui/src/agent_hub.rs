@@ -17,6 +17,17 @@ use crate::project_actions::{self, OpenAction, OpenError, display_error};
 pub enum OpenRequest {
     Launch(Arc<LaunchPlan>),
     Start(Option<Agent>),
+    Attach {
+        pid: u32,
+        started: u64,
+        agent: Agent,
+    },
+    Recent {
+        agent: Agent,
+        id: String,
+        cwd: Option<PathBuf>,
+        uncertain: bool,
+    },
     EditFile(PathBuf),
 }
 
@@ -35,7 +46,13 @@ pub struct OpenConfirmation {
 
 impl OpenRequest {
     pub fn needs_live_confirmation(&self, report: Option<&HubReport>) -> bool {
-        matches!(self, Self::Launch(plan) if matches!(plan.mode, Mode::Resume(_) | Mode::Continue))
+        matches!(
+            self,
+            Self::Recent {
+                uncertain: true,
+                ..
+            }
+        ) || matches!(self, Self::Launch(plan) if matches!(plan.mode, Mode::Resume(_) | Mode::Continue))
             && report.is_none_or(|report| !report.live_detection_available())
     }
 
@@ -47,8 +64,81 @@ impl OpenRequest {
         accept_unknown_live_status: bool,
     ) -> Result<(), OpenError> {
         match self {
+            Self::Attach {
+                pid,
+                started,
+                agent,
+            } => {
+                let homes = homes.ok_or_else(|| "Cannot verify the live terminal.".to_string())?;
+                let procs = ProcTable::read(&homes.proc_root);
+                let process = procs
+                    .agents
+                    .get(pid)
+                    .filter(|p| p.agent == *agent && p.start_time == *started)
+                    .ok_or_else(|| "Session changed. Refresh the agent list.".to_string())?;
+                let sockets = [config.tmux_socket.as_deref(), Some("agents")];
+                for socket in sockets {
+                    if let Some(pane) = live::tmux_panes(socket)
+                        .iter()
+                        .find(|pane| pane.pid == *pid || pane.pid == process.ppid)
+                        && procs.still_running(*pid, Some(*started))
+                        && valid_pane(&pane.pane)
+                    {
+                        let mut argv = vec!["tmux".into()];
+                        if let Some(socket) = socket {
+                            argv.extend(["-L".into(), socket.into()]);
+                        }
+                        argv.extend([
+                            "attach-session".into(),
+                            "-t".into(),
+                            pane.pane.clone().into(),
+                        ]);
+                        return launch::open_terminal(
+                            project,
+                            config.terminal.as_deref(),
+                            agent.name(),
+                            argv,
+                        )
+                        .map(|_| ())
+                        .map_err(|e| display_error(e).into());
+                    }
+                }
+                Err("No matching tmux pane. Return to the original terminal."
+                    .to_string()
+                    .into())
+            }
+            Self::Recent { agent, id, cwd, .. } => {
+                let checkout = match cwd {
+                    Some(dir) => hub::activity::resume_root(project, dir).ok_or_else(|| {
+                        "Session folder changed. Refresh the agent list.".to_string()
+                    })?,
+                    None => project.to_path_buf(),
+                };
+                let project = checkout.as_path();
+                let report = load(project, config, homes)?;
+                let index = report
+                    .sessions
+                    .sessions
+                    .iter()
+                    .position(|s| {
+                        s.interactive
+                            && s.agent == *agent
+                            && s.id == *id
+                            && s.cwd == *cwd
+                            && !matches!(
+                                s.attribution,
+                                hub::Attribution::Shared | hub::Attribution::SlugOnly
+                            )
+                    })
+                    .ok_or_else(|| "This conversation is no longer available.".to_string())?;
+                let plan = report
+                    .resume_plan(index)
+                    .ok_or_else(|| "Cannot prepare this session.".to_string())?
+                    .map_err(str::to_owned)?;
+                Self::Launch(plan.clone()).run(project, config, homes, accept_unknown_live_status)
+            }
             Self::Launch(plan) => {
-                if !matches!(plan.mode, Mode::New) {
+                if !matches!(plan.mode, Mode::Fresh) {
                     let homes = homes.ok_or_else(|| {
                         OpenError::Other(
                             "Cannot check if the agent session is still running.".into(),
@@ -94,7 +184,7 @@ impl OpenRequest {
                     Some(agent) => *agent,
                     None => load(project, config, homes)?.most_used_agent(),
                 };
-                let plan = launch::plan(agent, project, Mode::New, &launch_options(config))
+                let plan = launch::plan(agent, project, Mode::Fresh, &launch_options(config))
                     .map_err(display_error)?;
                 launch::spawn(&plan)
                     .map(|_| ())
@@ -105,11 +195,21 @@ impl OpenRequest {
     }
 
     pub fn launches_agent(&self) -> bool {
-        matches!(self, Self::Launch(_) | Self::Start(_))
+        !matches!(self, Self::EditFile(_))
     }
 
     pub fn description(&self, project: &Path) -> String {
         match self {
+            Self::Attach { agent, .. } => {
+                format!("Reattach to {} in {}?", agent.name(), project.display())
+            }
+            Self::Recent { agent, cwd, .. } => {
+                format!(
+                    "Resume {} in {}?",
+                    agent.name(),
+                    cwd.as_deref().unwrap_or(project).display()
+                )
+            }
             Self::Launch(plan) => format!(
                 "Allow {} to run in {}?",
                 plan.agent.name(),
@@ -123,6 +223,11 @@ impl OpenRequest {
             Self::EditFile(path) => format!("Open {} for editing?", path.display()),
         }
     }
+}
+
+fn valid_pane(id: &str) -> bool {
+    id.strip_prefix('%')
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[derive(Debug, Clone)]
@@ -255,10 +360,20 @@ pub struct HubActivity {
     pub loading: bool,
     pub start_confirmation: Option<u64>,
     pub show_non_interactive: bool,
+    pub instructions_open: bool,
+    pub memory_open: bool,
+    pub details_open: bool,
     pub expanded_drift: Option<usize>,
     pub report: Option<Result<Arc<HubReport>, String>>,
 }
 
+pub fn panes(socket: Option<&str>) -> Vec<live::Pane> {
+    let mut panes = live::tmux_panes(socket);
+    if socket != Some("agents") {
+        panes.extend(live::tmux_panes(Some("agents")));
+    }
+    panes
+}
 pub fn load(
     path: &Path,
     config: &Config,
@@ -278,7 +393,7 @@ pub fn load(
     let procs = if matches!(procs.support(), Support::Unsupported(_)) {
         procs
     } else {
-        sessions.annotate_panes(&live::tmux_panes(config.tmux_socket.as_deref()), &procs);
+        sessions.annotate_panes(&panes(config.tmux_socket.as_deref()), &procs);
         ProcTable::read(&homes.proc_root)
     };
     sessions.retain_running(&procs);
@@ -318,7 +433,7 @@ fn build_report(
     };
     let new_sessions = Agent::ALL
         .into_iter()
-        .map(|agent| (agent, plan(agent, path, Mode::New)))
+        .map(|agent| (agent, plan(agent, path, Mode::Fresh)))
         .collect();
     let resume = sessions
         .sessions

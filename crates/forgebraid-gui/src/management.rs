@@ -9,14 +9,14 @@ use std::time::Instant;
 
 use forgebraid_core::agents::Agent;
 use forgebraid_core::config::home_dir;
-use forgebraid_core::create::{self, NewProject, Source};
+use forgebraid_core::create::{self, NewProject, Source, Template};
 use forgebraid_core::discovery::PROJECT_FILE;
 use forgebraid_core::moves::{
     self, Journal, JournalSummary, Manual, MoveError, Plan, PlanRequest, Step, Verification,
 };
 use forgebraid_core::remote::{Ownership, RemoteLocation, redact_url};
 use forgebraid_core::selfbuild::{self, Builder, Status};
-use forgebraid_core::{Config, git};
+use forgebraid_core::{Catalogue, Config, Project, git};
 
 use crate::project_actions::{display_error, spawn_detached};
 
@@ -62,8 +62,55 @@ impl fmt::Display for CreateMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MoveStep {
+    #[default]
+    Destination,
+    Impact,
+    Edits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveStage {
+    Destination,
+    Impact,
+    Edits,
+    ReviewApply,
+    Verification,
+}
+
+impl MoveStage {
+    pub const ALL: [Self; 5] = [
+        Self::Destination,
+        Self::Impact,
+        Self::Edits,
+        Self::ReviewApply,
+        Self::Verification,
+    ];
+
+    pub fn number(self) -> usize {
+        match self {
+            Self::Destination => 1,
+            Self::Impact => 2,
+            Self::Edits => 3,
+            Self::ReviewApply => 4,
+            Self::Verification => 5,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Destination => "Destination",
+            Self::Impact => "Impact",
+            Self::Edits => "Full edits",
+            Self::ReviewApply => "Review & apply",
+            Self::Verification => "Verification",
+        }
+    }
+}
+
 pub enum Screen {
-    Move(MoveDialog),
+    Move(Box<MoveDialog>),
     Remove(crate::removal::Dialog),
     New(NewDialog),
     Journal(JournalDialog),
@@ -83,6 +130,7 @@ pub enum TextField {
 #[derive(Debug, Clone)]
 pub enum Message {
     Move(PathBuf),
+    Archive(PathBuf),
     Rename(PathBuf),
     Remove(PathBuf),
     Removal(crate::removal::Message),
@@ -93,11 +141,14 @@ pub enum Message {
     Back,
     Text(TextField, String),
     DestinationMode(DestinationMode),
+    MoveStep(MoveStep),
     CreateMode(CreateMode),
+    Template(Template),
     Agent(Agent, bool),
     Plan,
     Planned(Result<Arc<PlannedMove>, String>),
     ToggleFile(usize, bool),
+    ToggleAllFiles(bool),
     ReviewApply,
     AcceptApplyProcessCheck(bool),
     CancelApply,
@@ -127,10 +178,13 @@ pub struct MoveDialog {
     pub old_path: String,
     pub adopt: bool,
     pub rename: bool,
+    pub archive: bool,
+    pub archive_notice: Option<String>,
     pub mode: DestinationMode,
     pub group: String,
     pub name: String,
     pub destination: String,
+    pub step: MoveStep,
     pub planning: bool,
     pub error: Option<String>,
     pub draft: Option<MoveDraft>,
@@ -151,6 +205,7 @@ impl MoveDialog {
             TextField::Destination => self.destination = value,
             _ => return,
         }
+        self.archive_notice = None;
         self.invalidate();
     }
 
@@ -159,6 +214,41 @@ impl MoveDialog {
         self.draft = None;
         self.result = None;
         self.rollback = Rollback::default();
+        self.step = MoveStep::Destination;
+    }
+
+    pub fn stage(&self) -> MoveStage {
+        if self.result.is_some() {
+            MoveStage::Verification
+        } else if self.applying
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.confirmation.is_some())
+        {
+            MoveStage::ReviewApply
+        } else if self.draft.is_none() {
+            MoveStage::Destination
+        } else {
+            match self.step {
+                MoveStep::Destination => MoveStage::Destination,
+                MoveStep::Impact => MoveStage::Impact,
+                MoveStep::Edits => MoveStage::Edits,
+            }
+        }
+    }
+
+    pub fn preview_destination(&self, root: &Path) -> Option<PathBuf> {
+        if self.rename {
+            let parent = self.from.as_deref()?.parent()?;
+            return Some(parent.join(relative_project("", &self.name).ok()?));
+        }
+        match self.mode {
+            DestinationMode::GroupAndName => {
+                Some(root.join(relative_project(&self.group, &self.name).ok()?))
+            }
+            DestinationMode::Path => absolute_input(&self.destination, "").ok(),
+        }
     }
 
     pub fn request(&self, root: &Path, written_root: &Path) -> Result<PlanRequest, String> {
@@ -323,6 +413,65 @@ impl MoveDraft {
         }
     }
 
+    pub fn toggle_all_files(&mut self, enabled: bool) {
+        if self.confirmation.is_some() {
+            return;
+        }
+        for (index, step) in self.data.plan.steps.iter().enumerate() {
+            if matches!(step, Step::EditFile { .. }) {
+                self.included[index] = enabled;
+            }
+        }
+    }
+
+    pub fn manual_checks(&self) -> impl Iterator<Item = &Manual> {
+        self.data
+            .plan
+            .manual
+            .iter()
+            .filter(|item| !is_partial_process_check(item))
+    }
+
+    pub fn impact_summary(&self) -> MoveImpactSummary {
+        let mut summary = MoveImpactSummary {
+            blockers: self.data.plan.blockers.len(),
+            manual_checks: self.manual_checks().count(),
+            has_work_risk: self.data.work,
+            has_process_check: self.process_check.is_some(),
+            ..MoveImpactSummary::default()
+        };
+        for (index, step) in self.data.plan.steps.iter().enumerate() {
+            match step {
+                Step::EditFile { edits, .. } => {
+                    summary.file_edit_steps += 1;
+                    summary.total_replacements += edits.len();
+                    if self.included[index] {
+                        summary.included_file_edits += 1;
+                        summary.included_replacements += edits.len();
+                    } else {
+                        summary.skipped_file_edits += 1;
+                    }
+                }
+                Step::Relink { .. } => {
+                    summary.required_steps += 1;
+                    summary.relinks += 1;
+                }
+                Step::MoveAgentData { .. } => {
+                    summary.required_steps += 1;
+                    summary.agent_data_moves += 1;
+                }
+                Step::RepairWorktrees { .. } => {
+                    summary.required_steps += 1;
+                    summary.worktree_repairs += 1;
+                }
+                Step::MoveDirectory { .. } => {
+                    summary.required_steps += 1;
+                }
+            }
+        }
+        summary
+    }
+
     pub fn applicable(&self) -> bool {
         self.data.plan.blockers.is_empty() && self.included.iter().any(|included| *included)
     }
@@ -349,6 +498,155 @@ impl MoveDraft {
         let mut included = self.included.iter();
         plan.steps.retain(|_| included.next() == Some(&true));
         plan
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoveImpactSummary {
+    pub blockers: usize,
+    pub manual_checks: usize,
+    pub has_work_risk: bool,
+    pub has_process_check: bool,
+    pub required_steps: usize,
+    pub file_edit_steps: usize,
+    pub included_file_edits: usize,
+    pub skipped_file_edits: usize,
+    pub total_replacements: usize,
+    pub included_replacements: usize,
+    pub relinks: usize,
+    pub agent_data_moves: usize,
+    pub worktree_repairs: usize,
+}
+
+pub const DEFAULT_ARCHIVE_GROUP: &str = "archive";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivePrefill {
+    pub group: String,
+    pub name: String,
+    pub notice: Option<String>,
+}
+
+fn is_visible_segment(part: &str) -> bool {
+    !part.is_empty()
+        && !part.starts_with('.')
+        && !part.contains(['/', '\\', '\0', '\n', '\r'])
+        && !matches!(part, "node_modules" | "target" | "vendor" | "__pycache__")
+}
+
+fn normal_segments(path: &Path) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
+        }
+    }
+    Some(parts)
+}
+
+fn existing_archive_group(catalogue: &Catalogue) -> String {
+    let candidates = catalogue
+        .groups
+        .iter()
+        .map(|group| group.relative.as_path())
+        .chain(
+            catalogue
+                .projects
+                .iter()
+                .filter_map(|project| project.relative.parent())
+                .filter(|parent| !parent.as_os_str().is_empty()),
+        )
+        .filter_map(|path| match path.components().next()? {
+            Component::Normal(first) => first.to_str(),
+            _ => None,
+        })
+        .filter(|first| {
+            first.eq_ignore_ascii_case(DEFAULT_ARCHIVE_GROUP) && is_visible_segment(first)
+        });
+
+    let mut found = BTreeSet::new();
+    for candidate in candidates {
+        if candidate == DEFAULT_ARCHIVE_GROUP {
+            return DEFAULT_ARCHIVE_GROUP.to_owned();
+        }
+        found.insert(candidate);
+    }
+    found
+        .into_iter()
+        .next()
+        .unwrap_or(DEFAULT_ARCHIVE_GROUP)
+        .to_owned()
+}
+
+pub fn archive_prefill(catalogue: &Catalogue, project: &Project) -> ArchivePrefill {
+    let name = crate::catalogue::name(project).into_owned();
+    let archive_root = existing_archive_group(catalogue);
+    let segments = normal_segments(&project.relative);
+    let current_parent = project
+        .relative
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .and_then(normal_segments)
+        .filter(|parts| parts.len() <= 5 && parts.iter().all(|part| is_visible_segment(part)))
+        .map(|parts| parts.join("/"))
+        .unwrap_or_default();
+
+    if let Some(parts) = segments.as_deref()
+        && let Some(first) = parts.first()
+        && first.eq_ignore_ascii_case(DEFAULT_ARCHIVE_GROUP)
+    {
+        if parts.len() == 1 {
+            return ArchivePrefill {
+                group: String::new(),
+                name,
+                notice: Some(
+                    "This project folder has the same name as the archive group at the projects root. Choose a different archive group before generating a plan."
+                        .into(),
+                ),
+            };
+        }
+        return ArchivePrefill {
+            group: current_parent,
+            name,
+            notice: Some(
+                "This project is already in the archive group. Choose a different group or name if you want to move it."
+                    .into(),
+            ),
+        };
+    }
+
+    let archive_is_project = catalogue.projects.iter().any(|other| {
+        other.path != project.path
+            && normal_segments(&other.relative).is_some_and(|parts| {
+                parts.len() == 1 && parts[0].eq_ignore_ascii_case(&archive_root)
+            })
+    });
+    if archive_is_project {
+        return ArchivePrefill {
+            group: String::new(),
+            name,
+            notice: Some(format!(
+                "Another project already occupies '{archive_root}' at the projects root. Choose another archive group before generating a plan."
+            )),
+        };
+    }
+
+    let target_relative = Path::new(&archive_root).join(&name);
+    let collision = catalogue
+        .projects
+        .iter()
+        .any(|other| other.path != project.path && other.relative == target_relative);
+    let notice = collision.then(|| {
+        format!(
+            "A project already exists at '{archive_root}/{name}'. Choose a subgroup or a different name before generating a plan."
+        )
+    });
+
+    ArchivePrefill {
+        group: archive_root,
+        name,
+        notice,
     }
 }
 
@@ -507,8 +805,9 @@ impl RollbackTarget {
         }
         let plan = journal.plan().map_err(display_error)?;
         let summary = journal.summary().map_err(display_error)?;
-        if summary.rolled_back_steps >= summary.total_steps
-            && (summary.repaired_after_rollback || !can_retry_worktree_repair(&plan))
+        if !summary.has_recorded_steps
+            || summary.pending_rollback_steps == 0
+                && (summary.repaired_after_rollback || !can_retry_worktree_repair(&plan))
         {
             return Err(MoveOperationError::Other(
                 "This move journal has no remaining rollback steps.".into(),
@@ -658,13 +957,14 @@ pub fn list_journals(root: &Path) -> Result<Arc<JournalList>, String> {
         match journal.summary() {
             Ok(summary) if name == OsStr::new(&summary.id) => {
                 let can_retry_worktree_repair = has_log
-                    && summary.rolled_back_steps == summary.total_steps
+                    && summary.has_recorded_steps
+                    && summary.pending_rollback_steps == 0
                     && !summary.repaired_after_rollback
                     && journal
                         .plan()
                         .is_ok_and(|plan| can_retry_worktree_repair(&plan));
-                let can_rollback = has_log && summary.rolled_back_steps < summary.total_steps
-                    || can_retry_worktree_repair;
+                let can_rollback =
+                    has_log && summary.pending_rollback_steps > 0 || can_retry_worktree_repair;
                 list.entries.push(JournalEntry {
                     summary,
                     can_rollback,
@@ -688,6 +988,7 @@ pub struct NewDialog {
     pub group: String,
     pub name: String,
     pub mode: CreateMode,
+    pub template: Template,
     pub clone_url: String,
     pub remote: String,
     pub agents: Vec<Agent>,
@@ -706,6 +1007,9 @@ impl NewDialog {
                 "Enter a clone URL or local repository path.",
             )?),
         };
+        if self.mode == CreateMode::Clone && self.template != Template::None {
+            return Err("Project templates cannot be used when cloning a repository.".into());
+        }
         let remote = match (source == Source::Empty, self.remote.trim().is_empty()) {
             (true, false) => return Err("An optional remote requires Git.".into()),
             (_, true) => None,
@@ -725,16 +1029,12 @@ impl NewDialog {
 fn relative_project(group: &str, name: &str) -> Result<PathBuf, String> {
     let group = group.trim();
     let name = name.trim();
-    let visible = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('.')
-            && !part.contains(['\\', '\0', '\n', '\r'])
-            && !matches!(part, "node_modules" | "target" | "vendor" | "__pycache__")
-    };
-    if !visible(name) || name.contains('/') {
+    if !is_visible_segment(name) {
         return Err("Enter one visible folder name for the project.".into());
     }
-    if !group.is_empty() && (!group.split('/').all(visible) || group.split('/').count() > 5) {
+    if !group.is_empty()
+        && (!group.split('/').all(is_visible_segment) || group.split('/').count() > 5)
+    {
         return Err("Enter a relative group path with up to five visible folders.".into());
     }
     let path = Path::new(group).join(name);
@@ -773,7 +1073,18 @@ pub struct CreatedProject {
     pub memory_error: Option<String>,
 }
 
-pub fn create_project(mut request: NewProject) -> Result<CreatedProject, String> {
+#[cfg(test)]
+pub fn create_project(request: NewProject) -> Result<CreatedProject, String> {
+    create_project_with_template(request, Template::None)
+}
+
+pub fn create_project_with_template(
+    mut request: NewProject,
+    template: Template,
+) -> Result<CreatedProject, String> {
+    if matches!(request.source, Source::Clone(_)) && template != Template::None {
+        return Err("Project templates cannot be used when cloning a repository.".into());
+    }
     let mut created_dirs = CreatedDirs::default();
     let parent = prepare_parent(
         &request.root,
@@ -793,7 +1104,7 @@ pub fn create_project(mut request: NewProject) -> Result<CreatedProject, String>
         )));
     }
     let memory_index = if request.claude_home.is_some() {
-        let plan = create::plan(&request).map_err(display_error)?;
+        let plan = create::plan_with_template(&request, template).map_err(display_error)?;
         plan.files
             .into_iter()
             .find(|path| !path.starts_with(&plan.path))
@@ -825,14 +1136,14 @@ pub fn create_project(mut request: NewProject) -> Result<CreatedProject, String>
     let clone_remote = matches!(request.source, Source::Clone(_))
         .then(|| request.remote.take())
         .flatten();
-    let created = create::create(&request).map_err(display_error)?;
+    let created = create::create_with_template(&request, template).map_err(display_error)?;
     if matches!(request.source, Source::Clone(_)) {
         write_clone_templates(&created.path, name.to_string_lossy().as_ref(), &agents)?;
         if let Some(url) = clone_remote {
             add_clone_remote(&created.path, &url)?;
         }
     }
-    if request.source == Source::Empty {
+    if request.source == Source::Empty && template == Template::None {
         fs::File::create_new(created.path.join(PROJECT_FILE)).map_err(display_error)?;
     }
     moves::rename_noreplace(&created.path, &destination).map_err(|error| {
@@ -1595,6 +1906,7 @@ mod tests {
         moves::write_plan(&plan, &journal.dir.join("plan.json")).unwrap();
         let log_path = journal.dir.join("log.jsonl");
         let mut log = fs::File::create(&log_path).unwrap();
+        writeln!(log, "{{\"step\":0,\"status\":\"started\"}}").unwrap();
         for step in 0..plan.steps.len() {
             writeln!(log, "{{\"step\":{step},\"status\":\"rolled_back\"}}").unwrap();
         }
@@ -1768,5 +2080,276 @@ mod tests {
                 .any(|item| item.name == "publish" && item.url == url)
         );
         assert!(cloned.join("AGENTS.md").is_file());
+    }
+
+    #[test]
+    fn move_draft_impact_summary_and_bulk_edit_toggle_preserve_required_steps() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = forgebraid_core::canonicalize(temp.path()).unwrap();
+        let request = move_request(&root);
+        fs::write(
+            root.join("one.md"),
+            format!(
+                "First {}\nSecond {}\n",
+                request.from.display(),
+                request.from.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("two.md"),
+            format!("Only {}\n", request.from.display()),
+        )
+        .unwrap();
+        let mut data = PlannedMove::load(request, &config(), &[], Some(&root)).unwrap();
+        let inner = Arc::get_mut(&mut data).unwrap();
+        inner.work = true;
+        inner
+            .plan
+            .manual
+            .retain(|item| !is_partial_process_check(item));
+        inner.plan.manual.push(Manual {
+            file: root.join("Cargo.lock"),
+            line: 4,
+            column: 1,
+            reason: "lock file".into(),
+            excerpt: "path = ...".into(),
+        });
+        inner.plan.manual.push(Manual {
+            file: inner.plan.from.clone(),
+            line: 0,
+            column: 0,
+            reason: "the active-process check is incomplete (test)".into(),
+            excerpt: String::new(),
+        });
+
+        let mut draft = MoveDraft::new(data);
+        let summary = draft.impact_summary();
+        assert_eq!(summary.blockers, 0);
+        assert_eq!(summary.manual_checks, 1);
+        assert!(summary.has_work_risk);
+        assert!(summary.has_process_check);
+        assert_eq!(summary.required_steps, 1);
+        assert_eq!(summary.file_edit_steps, 2);
+        assert_eq!(summary.included_file_edits, 2);
+        assert_eq!(summary.skipped_file_edits, 0);
+        assert_eq!(summary.total_replacements, 3);
+        assert_eq!(summary.included_replacements, 3);
+
+        draft.toggle_all_files(false);
+        assert!(draft.applicable());
+        let summary = draft.impact_summary();
+        assert_eq!(summary.included_file_edits, 0);
+        assert_eq!(summary.skipped_file_edits, 2);
+        assert_eq!(summary.included_replacements, 0);
+        assert_eq!(draft.selected_plan().steps.len(), 1);
+
+        draft.confirmation = Some(Instant::now());
+        draft.toggle_all_files(true);
+        assert_eq!(draft.impact_summary().included_file_edits, 0);
+
+        draft.confirmation = None;
+        draft.toggle_all_files(true);
+        assert_eq!(draft.impact_summary().included_file_edits, 2);
+    }
+
+    #[test]
+    fn archive_prefill_handles_normal_casing_already_archived_conflicts_and_collisions() {
+        use forgebraid_core::discovery::Group;
+
+        let make_project = |root: &Path, relative: &str| Project {
+            path: root.join(relative),
+            relative: PathBuf::from(relative),
+            group: Path::new(relative)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_owned),
+            nested_in: None,
+            markers: Vec::new(),
+            agents: Vec::new(),
+            git: None,
+            ownership: None,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let alpha = make_project(root, "alpha");
+        let beta = make_project(root, "tools/beta");
+        let catalogue = Catalogue {
+            root: root.to_owned(),
+            projects: vec![alpha.clone(), beta.clone()],
+            groups: Vec::new(),
+            unreadable: Vec::new(),
+            skipped_symlinks: Vec::new(),
+        };
+        assert_eq!(
+            archive_prefill(&catalogue, &alpha),
+            ArchivePrefill {
+                group: "archive".into(),
+                name: "alpha".into(),
+                notice: None,
+            }
+        );
+        assert_eq!(
+            archive_prefill(&catalogue, &beta),
+            ArchivePrefill {
+                group: "archive".into(),
+                name: "beta".into(),
+                notice: None,
+            }
+        );
+
+        let titled_catalogue = Catalogue {
+            root: root.to_owned(),
+            projects: vec![beta.clone(), make_project(root, "Archive/existing")],
+            groups: vec![Group {
+                relative: PathBuf::from("Archive"),
+                agents: Vec::new(),
+            }],
+            unreadable: Vec::new(),
+            skipped_symlinks: Vec::new(),
+        };
+        assert_eq!(
+            archive_prefill(&titled_catalogue, &beta),
+            ArchivePrefill {
+                group: "Archive".into(),
+                name: "beta".into(),
+                notice: None,
+            }
+        );
+
+        let archived = make_project(root, "Archive/2025/old");
+        let archived_prefill = archive_prefill(&titled_catalogue, &archived);
+        assert_eq!(archived_prefill.group, "Archive/2025");
+        assert!(
+            archived_prefill
+                .notice
+                .unwrap()
+                .contains("already in the archive group")
+        );
+
+        let root_archive = make_project(root, "archive");
+        let root_catalogue = Catalogue {
+            root: root.to_owned(),
+            projects: vec![root_archive.clone(), beta.clone()],
+            groups: Vec::new(),
+            unreadable: Vec::new(),
+            skipped_symlinks: Vec::new(),
+        };
+        let self_conflict = archive_prefill(&root_catalogue, &root_archive);
+        assert_eq!(self_conflict.group, "");
+        assert!(
+            self_conflict
+                .notice
+                .unwrap()
+                .contains("same name as the archive group")
+        );
+
+        let occupied = archive_prefill(&root_catalogue, &beta);
+        assert_eq!(occupied.group, "");
+        assert!(occupied.notice.unwrap().contains("already occupies"));
+
+        let collision_catalogue = Catalogue {
+            root: root.to_owned(),
+            projects: vec![beta.clone(), make_project(root, "archive/beta")],
+            groups: Vec::new(),
+            unreadable: Vec::new(),
+            skipped_symlinks: Vec::new(),
+        };
+        let collision = archive_prefill(&collision_catalogue, &beta);
+        assert_eq!(collision.group, "archive");
+        assert!(collision.notice.unwrap().contains("already exists"));
+    }
+
+    #[test]
+    fn create_project_with_template_creates_discoverable_projects_rejects_clone_and_rolls_back() {
+        use forgebraid_core::discovery::Marker;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        let rust_dialog = NewDialog {
+            group: "lab".into(),
+            name: "demo-rs".into(),
+            mode: CreateMode::Empty,
+            template: Template::Rust,
+            ..NewDialog::default()
+        };
+        let rust_path =
+            create_project_with_template(rust_dialog.request(root).unwrap(), rust_dialog.template)
+                .unwrap()
+                .path;
+        assert!(rust_path.join("Cargo.toml").is_file());
+        assert!(rust_path.join("src/main.rs").is_file());
+        assert!(rust_path.join(".gitignore").is_file());
+        assert!(!rust_path.join(PROJECT_FILE).exists());
+
+        let py_dialog = NewDialog {
+            group: "lab".into(),
+            name: "demo-py".into(),
+            mode: CreateMode::Init,
+            template: Template::Python,
+            agents: vec![Agent::ClaudeCode],
+            ..NewDialog::default()
+        };
+        let py_path =
+            create_project_with_template(py_dialog.request(root).unwrap(), py_dialog.template)
+                .unwrap()
+                .path;
+        assert!(py_path.join(".git").is_dir());
+        assert!(py_path.join("pyproject.toml").is_file());
+        assert!(py_path.join("src/demo_py/__init__.py").is_file());
+        assert!(py_path.join("src/demo_py/__main__.py").is_file());
+        assert!(py_path.join("AGENTS.md").is_file());
+        assert!(py_path.join("CLAUDE.md").is_file());
+        let ignore = fs::read_to_string(py_path.join(".gitignore")).unwrap();
+        assert!(ignore.contains("__pycache__/"));
+        assert!(ignore.contains("CLAUDE.local.md"));
+
+        let catalogue =
+            forgebraid_core::scan(root, &config(), &forgebraid_core::ScanOptions::default())
+                .unwrap();
+        assert_eq!(catalogue.projects.len(), 2);
+        assert!(
+            catalogue
+                .projects
+                .iter()
+                .any(|project| project.path == rust_path
+                    && project.markers.contains(&Marker::Build("Cargo.toml")))
+        );
+        assert!(
+            catalogue
+                .projects
+                .iter()
+                .any(|project| project.path == py_path
+                    && project.markers.contains(&Marker::Build("pyproject.toml")))
+        );
+
+        let clone_dialog = NewDialog {
+            group: "fresh-group".into(),
+            name: "cloned".into(),
+            mode: CreateMode::Clone,
+            template: Template::Go,
+            clone_url: py_path.display().to_string(),
+            ..NewDialog::default()
+        };
+        assert!(clone_dialog.request(root).is_err());
+        let direct_clone = NewProject {
+            root: root.to_owned(),
+            relative: PathBuf::from("fresh-group/cloned"),
+            source: Source::Clone(py_path.display().to_string()),
+            agents: Vec::new(),
+            remote: None,
+            claude_home: None,
+        };
+        assert!(create_project_with_template(direct_clone, Template::Go).is_err());
+        assert!(!root.join("fresh-group").exists());
+
+        // Existing destination leaves it untouched and cleans up any staging directory.
+        assert!(
+            create_project_with_template(rust_dialog.request(root).unwrap(), rust_dialog.template)
+                .is_err()
+        );
+        assert!(rust_path.join("Cargo.toml").is_file());
     }
 }

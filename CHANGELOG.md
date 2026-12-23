@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.0
+
+- Follow the OniNix Control Center palette as it changes. Use a transparent braid
+  in the Linux dock and a symbolic tray icon that works with monochrome panels.
+- Fix the Nix package build and install both launcher and CLI with their runtime dependencies.
+- Find projects with favorites, recent projects, attention and active-agent filters,
+  tags and a keyboard command palette. Save several roots and switch between them.
+- Inspect local changes and the last interactive session in Overview. Reattach to a live
+  tmux pane or resume a conversation by ID. Browse a combined session history in Agents.
+- Install Fleetwright from the desktop on Linux and macOS. View roles, tasks, pending
+  questions, usage and knowledge. Confirm before starting work or changing the lead.
+- Restore visible patch rows in two-axis scrolling views. Keep filenames visible in
+  the patch sidebar and mark tabs with arrows.
+- Browse Git history, file patches, branches, linked worktrees and stashes. Request
+  independent reviews in the desktop app. Open supported forge links in a browser.
+- Start a Rust, Python, Node.js, Go or C project from a template. Review the impact of
+  a move or archive before selecting edits. Find advanced preferences in Settings.
+- Protect project creation from destination races and linked ignore files. Keep completed
+  rollbacks from affecting later moves. Handle large Git inputs and detached review targets.
+
 ## 1.0.0
 
 First public release.
@@ -19,8 +39,8 @@ What is in it:
 - Linux, macOS and Windows, a tray icon, built-in and system themes.
 
 Packages: `.deb`, `.rpm`, an AUR `PKGBUILD-bin` and a tarball for x86_64 Linux, a `.dmg`
-for Apple silicon, a `.zip` for Windows, and the Nix flake. The macOS and Windows builds
-are not signed. Known limitations are listed in
+for Apple silicon, a `.zip` for Windows, and the Nix flake. The macOS build is signed ad hoc.
+Windows binaries are unsigned. Known limitations are listed in
 [CHANGELOG.md](https://github.com/ilyakubryakov/forgebraid/blob/main/CHANGELOG.md#known-limitations).
 
 Since 1.0.0-rc.3:

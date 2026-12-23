@@ -10,6 +10,9 @@ use crate::remote::{Ownership, RemoteLocation};
 pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projects_root: Option<PathBuf>,
+    /// Saved project roots to switch between. `projects_root` stays the active one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_roots: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub personal_remotes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,6 +35,7 @@ pub struct Config {
 
 const KEYS: &[&str] = &[
     "projects_root",
+    "additional_roots",
     "personal_remotes",
     "reference_roots",
     "source_dir",
@@ -245,6 +249,29 @@ impl Config {
                 format!("{} is not a folder", root.display()),
             );
         }
+        for (index, root) in self.additional_roots.iter().enumerate() {
+            if root.as_os_str().is_empty() {
+                report("additional_roots", "a saved root has no path".into());
+                continue;
+            }
+            if self.additional_roots[..index]
+                .iter()
+                .any(|earlier| same_root(earlier, root))
+            {
+                report(
+                    "additional_roots",
+                    format!("{} is listed twice", root.display()),
+                );
+                continue;
+            }
+            let root = expand_home(root);
+            if !root.is_dir() {
+                report(
+                    "additional_roots",
+                    format!("{} is not a folder", root.display()),
+                );
+            }
+        }
         for pattern in &self.personal_remotes {
             if let Err(message) = personal_pattern(pattern) {
                 report("personal_remotes", message);
@@ -321,8 +348,79 @@ impl Config {
     pub fn resolved_projects_root(&self) -> Option<PathBuf> {
         match &self.projects_root {
             Some(root) => Some(expand_home(root)),
-            None => home_dir().map(|home| home.join("Projects")),
+            None => Self::default_projects_root(),
         }
+    }
+
+    /// The root used when `projects_root` is not set.
+    pub fn default_projects_root() -> Option<PathBuf> {
+        home_dir().map(|home| home.join("Projects"))
+    }
+
+    /// The saved roots as written, each listed once: an explicit `projects_root` that
+    /// is not among `additional_roots` comes first, then `additional_roots` in order.
+    /// The default root is not listed; see [`Config::default_projects_root`].
+    pub fn saved_roots(&self) -> Vec<PathBuf> {
+        let active = self.projects_root.iter().filter(|active| {
+            !self
+                .additional_roots
+                .iter()
+                .any(|saved| same_root(saved, active))
+        });
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for root in active.chain(&self.additional_roots) {
+            if !root.as_os_str().is_empty() && !roots.iter().any(|saved| same_root(saved, root)) {
+                roots.push(root.clone());
+            }
+        }
+        roots
+    }
+
+    pub fn resolved_additional_roots(&self) -> Vec<PathBuf> {
+        self.additional_roots
+            .iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| expand_home(p))
+            .collect()
+    }
+
+    /// Whether `root` is the root the catalogue is read from.
+    pub fn is_active_root(&self, root: &Path) -> bool {
+        self.resolved_projects_root()
+            .is_some_and(|active| active == expand_home(root))
+    }
+
+    /// Adds `root` to the saved roots unless it is already there, is the active root or
+    /// is the default root, which is always on offer. Returns whether the list changed.
+    pub fn add_root(&mut self, root: PathBuf) -> bool {
+        if root.as_os_str().is_empty()
+            || self
+                .saved_roots()
+                .iter()
+                .any(|saved| same_root(saved, &root))
+            || Self::default_projects_root().is_some_and(|default| default == expand_home(&root))
+        {
+            return false;
+        }
+        self.additional_roots.push(root);
+        true
+    }
+
+    /// Makes `root` the active root (`None` is the default root). The root that was
+    /// active stays in the saved roots, so switching back is one step.
+    pub fn switch_projects_root(&mut self, root: Option<PathBuf>) {
+        let root = root.filter(|root| !root.as_os_str().is_empty());
+        if let Some(previous) = self.projects_root.take()
+            && !previous.as_os_str().is_empty()
+            && !self
+                .additional_roots
+                .iter()
+                .any(|saved| same_root(saved, &previous))
+            && Self::default_projects_root().is_none_or(|default| default != expand_home(&previous))
+        {
+            self.additional_roots.insert(0, previous);
+        }
+        self.projects_root = root;
     }
 
     /// The configured (or default) reference roots, plus the tags file, which holds
@@ -701,9 +799,119 @@ fn expand_home(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether two roots name the same folder once `~` is expanded. Symlinks are not
+/// followed, so this stays cheap and works for folders that do not exist yet.
+pub fn same_root(left: &Path, right: &Path) -> bool {
+    expand_home(left) == expand_home(right)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn additional_roots_default_to_empty_and_round_trip_with_comments() {
+        assert!(Config::default().additional_roots.is_empty());
+        assert!(
+            toml::from_str::<Config>("projects_root = \"~/Code\"\n")
+                .unwrap()
+                .additional_roots
+                .is_empty()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let play = dir.path().join("play");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&play).unwrap();
+        let before = format!(
+            "# Header\nprojects_root = {:?} # active\nadditional_roots = [\n  {:?}, # client work\n]\ntmux_socket = \"a\"\n",
+            work.display().to_string(),
+            work.display().to_string(),
+        );
+        let after = save_text(&before, |config| {
+            assert!(config.add_root(play.clone()));
+            assert!(!config.add_root(play.clone()));
+            assert!(!config.add_root(work.clone()));
+        });
+        assert!(after.starts_with("# Header\n"), "{after}");
+        assert!(after.contains("# active"), "{after}");
+        assert!(after.contains("# client work"), "{after}");
+        assert!(after.ends_with("tmux_socket = \"a\"\n"), "{after}");
+        let config: Config = toml::from_str(&after).unwrap();
+        assert_eq!(config.additional_roots, [work.clone(), play.clone()]);
+        assert!(config.problems().is_empty(), "{:?}", config.problems());
+
+        let emptied = save_text(&after, |config| config.additional_roots.clear());
+        assert!(!emptied.contains("additional_roots"), "{emptied}");
+        assert!(emptied.contains("# active"), "{emptied}");
+        let added = save_text("tmux_socket = \"a\"\n", |config| {
+            config.additional_roots.push(work.clone())
+        });
+        assert!(added.starts_with("tmux_socket = \"a\"\n"), "{added}");
+        assert!(added.contains("additional_roots"), "{added}");
+    }
+
+    #[test]
+    fn switching_the_active_root_keeps_every_saved_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let mut config = Config {
+            projects_root: Some(first.clone()),
+            additional_roots: vec![second.clone()],
+            ..Config::default()
+        };
+        assert_eq!(config.saved_roots(), [first.clone(), second.clone()]);
+        assert!(config.is_active_root(&first));
+        assert!(!config.is_active_root(&second));
+
+        config.switch_projects_root(Some(second.clone()));
+        assert_eq!(config.projects_root.as_ref(), Some(&second));
+        assert_eq!(config.additional_roots, [first.clone(), second.clone()]);
+        assert_eq!(config.saved_roots(), [first.clone(), second.clone()]);
+        assert!(config.is_active_root(&second));
+
+        config.switch_projects_root(Some(first.clone()));
+        assert_eq!(config.additional_roots, [first.clone(), second.clone()]);
+        config.switch_projects_root(None);
+        assert!(config.projects_root.is_none());
+        assert_eq!(config.saved_roots(), [first.clone(), second.clone()]);
+        assert_eq!(
+            config.resolved_projects_root(),
+            Config::default_projects_root()
+        );
+    }
+
+    #[test]
+    fn saved_roots_that_are_missing_empty_or_repeated_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let config = Config {
+            additional_roots: vec![
+                real.clone(),
+                dir.path().join("missing"),
+                file,
+                PathBuf::new(),
+                real.join(""),
+            ],
+            ..Config::default()
+        };
+        let messages: Vec<String> = config
+            .problems()
+            .into_iter()
+            .filter(|problem| problem.key == "additional_roots")
+            .map(|problem| problem.message)
+            .collect();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert!(messages[0].contains("missing"), "{messages:?}");
+        assert!(messages[1].ends_with("is not a folder"), "{messages:?}");
+        assert!(messages[2].contains("no path"), "{messages:?}");
+        assert!(messages[3].contains("listed twice"), "{messages:?}");
+        assert_eq!(config.saved_roots().len(), 3);
+    }
 
     fn hosted(host: &str, path: &str) -> RemoteLocation {
         RemoteLocation::Hosted {

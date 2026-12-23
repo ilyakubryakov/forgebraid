@@ -14,15 +14,16 @@ use crate::project_actions::{
     display_diff_header, is_diff_file_header, stage_file, unstage_file,
 };
 
-use super::action_button;
+use super::{action_button, git_tools};
 use crate::catalogue::remote_address;
 use crate::views::design::*;
 use forgebraid_core::remote::Ownership;
 
 pub(super) fn panel<'a>(
-    path: &Path,
+    path: &'a Path,
     git: &'a GitState,
     activity: &'a ProjectActivity,
+    projects: &[forgebraid_core::Project],
 ) -> Element<'a, Message> {
     let ready = activity.git_busy.is_none();
     let enabled = ready && activity.confirmation.is_none();
@@ -38,6 +39,24 @@ pub(super) fn panel<'a>(
         Ok(message) => caption(message.as_str(), SMALL).into(),
         Err(error) => error_notice("Git action failed", error.as_str()),
     });
+    let nav = git_tools::nav(path, activity, enabled);
+    let pending = activity
+        .git_busy
+        .map(|action| status_line(Icon::Pending, format!("Still running: {action}…"), SMALL));
+    if let Some(view) = activity.tools.view.as_deref() {
+        return column![
+            nav,
+            pending,
+            feedback,
+            activity
+                .confirmation
+                .as_ref()
+                .map(|confirmation| confirmation_view(path, confirmation, ready)),
+            git_tools::details(path, git, activity, view, enabled, projects),
+        ]
+        .spacing(8)
+        .into();
+    }
     let mut editor = text_editor(&activity.commit_message)
         .placeholder("Commit message")
         .height(84)
@@ -52,6 +71,7 @@ pub(super) fn panel<'a>(
     }
 
     column![
+        nav,
         row![
             git_button(
                 Icon::Diff,
@@ -76,11 +96,7 @@ pub(super) fn panel<'a>(
         ]
         .spacing(8)
         .wrap(),
-        activity.git_busy.map(|action| status_line(
-            Icon::Pending,
-            format!("Still running: {action}…"),
-            SMALL
-        )),
+        pending,
         feedback,
         activity.diff.as_ref().map(|(scope, diff)| diff_view(
             path,
@@ -110,6 +126,13 @@ pub(super) fn panel<'a>(
     .into()
 }
 
+fn patch_label(name: &str) -> Cow<'_, str> {
+    match name.char_indices().rev().nth(14) {
+        Some((offset, last)) => Cow::Owned(format!("…{}", &name[offset + last.len_utf8()..])),
+        None => Cow::Borrowed(name),
+    }
+}
+
 fn diff_view<'a>(
     path: &Path,
     scope: DiffScope,
@@ -137,7 +160,7 @@ fn diff_view<'a>(
                         Icon::All
                     })
                     .draw(BODY, move |theme| face.foreground(theme)),
-                    container(mono_text(name).wrapping(Wrapping::None))
+                    container(mono_text(patch_label(name)).wrapping(Wrapping::None))
                         .width(Fill)
                         .clip(true),
                 ]
@@ -268,6 +291,11 @@ pub(super) fn diff_content(diff: &str, height: u32) -> Element<'_, Message> {
                 Cow::Owned(text)
             }
         };
+        let content = if content.contains('\t') {
+            Cow::Owned(content.replace('\t', "→   "))
+        } else {
+            content
+        };
         container(
             text(content)
                 .font(Font::MONOSPACE)
@@ -276,7 +304,7 @@ pub(super) fn diff_content(diff: &str, height: u32) -> Element<'_, Message> {
                 .wrapping(Wrapping::None),
         )
         .padding([0, 8])
-        .width(Fill)
+        .width(iced::Shrink)
         .style(move |theme| {
             let pair = match line {
                 Line::Added => Tone::Success.pair(theme),
@@ -290,7 +318,7 @@ pub(super) fn diff_content(diff: &str, height: u32) -> Element<'_, Message> {
         })
         .into()
     }))
-    .width(Fill);
+    .width(iced::Shrink);
     scroll_area(body)
         .id(DIFF_SCROLL)
         .direction(Direction::Both {
@@ -314,26 +342,60 @@ fn changed_files<'a>(
                 || file.path.clone(),
                 |original| format!("{original} → {}", file.path),
             );
-            let file_button = |icon, label, action: Option<GitAction>| {
+            let file_button = |icon, label, action: GitAction| {
                 action_button(
                     path,
                     icon,
                     label,
-                    action.filter(|_| enabled).map(ProjectMessage::Git),
+                    enabled.then_some(ProjectMessage::Git(action)),
                 )
-                .width(88)
+            };
+            let tracked = file.kind != forgebraid_core::git::ChangeKind::Untracked;
+            let unstaged = tracked && file.unstaged != '.';
+            let staged = tracked && file.staged != '.';
+            let file_name = if unstaged || staged {
+                let scope = if unstaged {
+                    DiffScope::Unstaged
+                } else {
+                    DiffScope::Staged
+                };
+                let content = container(mono_text(name.clone()).wrapping(Wrapping::None))
+                    .width(Fill)
+                    .clip(true);
+                let select = button(content)
+                    .style(quiet)
+                    .padding([4, 0])
+                    .width(Fill)
+                    .on_press_maybe(enabled.then(|| {
+                        Message::Project(
+                            path.to_owned(),
+                            ProjectMessage::Git(GitAction::FileDiff(scope, file.clone())),
+                        )
+                    }));
+                with_hint(
+                    select,
+                    mono_text(format!("View diff · {name}")),
+                    tooltip::Position::Bottom,
+                )
+            } else {
+                inline_path(name, tooltip::Position::Bottom)
             };
             row![
                 mono(format!("{}{}", file.staged, file.unstaged)).width(28),
-                inline_path(name, tooltip::Position::Bottom),
+                file_name,
+                (unstaged && staged).then(|| file_button(
+                    Icon::Diff,
+                    "Staged diff",
+                    GitAction::FileDiff(DiffScope::Staged, file.clone())
+                )),
                 (!crate::project_actions::deleted_in_worktree(file)).then(|| action_button(
                     path,
                     Icon::Editor,
                     "Edit",
                     enabled.then(|| ProjectMessage::EditFile(path.join(&file.raw_path))),
                 )),
-                file_button(Icon::Stage, "Stage", stage_file(file)),
-                file_button(Icon::Unstage, "Unstage", unstage_file(file)),
+                stage_file(file).map(|action| file_button(Icon::Stage, "Stage", action)),
+                unstage_file(file).map(|action| file_button(Icon::Unstage, "Unstage", action)),
             ]
             .align_y(iced::alignment::Vertical::Center)
             .spacing(8)
@@ -358,9 +420,18 @@ fn changed_files<'a>(
         },
         enabled.then_some(ProjectMessage::Git(GitAction::ChangedFiles)),
     );
-    column![heading("Changed files", BODY), load, list]
-        .spacing(4)
-        .into()
+    column![
+        row![heading("Changed files", BODY).width(Fill), load].align_y(iced::Center),
+        activity
+            .files
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .filter(|files| !files.is_empty())
+            .map(|_| caption("Select a tracked file to view its diff.", SMALL)),
+        list
+    ]
+    .spacing(4)
+    .into()
 }
 
 fn push_controls<'a>(
@@ -429,6 +500,7 @@ fn confirmation_view<'a>(
     ready: bool,
 ) -> Element<'a, Message> {
     let (summary, body, icon, label): (_, Element<'_, Message>, _, _) = match &confirmation.action {
+        ConfirmationAction::Tool(tool) => git_tools::confirmation(path,tool),
         ConfirmationAction::WorkNetwork(action) => (
             format!("{} from a work project?", action.label()),
             caption("This action may contact a remote with a work address or unavailable remote information.", BODY).into(),
@@ -493,6 +565,38 @@ fn confirmation_view<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_patch_labels_keep_the_end_of_the_filename() {
+        assert_eq!(patch_label("one.rs"), "one.rs");
+        assert_eq!(patch_label("src/東京/abcdefghijk.rs"), "…abcdefghijk.rs");
+        assert_eq!(patch_label("src/東京/abcdefghij.rs"), "…/abcdefghij.rs");
+    }
+
+    #[test]
+    fn patch_rows_have_a_finite_visible_width_in_a_two_axis_scroll_area() {
+        use iced::advanced::{layout, renderer::Headless, widget::Tree};
+        use iced::{Renderer, Size};
+        let renderer = iced::futures::executor::block_on(Renderer::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let mut patch = diff_content("@@ -1 +1 @@\n-old\n+new\n", 256);
+        let mut tree = Tree::new(patch.as_widget());
+        let limits = layout::Limits::new(Size::ZERO, Size::new(700.0, 256.0));
+        let area = patch.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let rows = &area.children()[0];
+        assert_eq!(rows.children().len(), 3);
+        for row in rows.children() {
+            let size = row.size();
+            assert!(
+                size.width.is_finite() && size.width > 16.0 && size.height > 0.0,
+                "{size:?}"
+            );
+        }
+    }
 
     #[test]
     fn combined_hunks_read_both_prefix_columns() {

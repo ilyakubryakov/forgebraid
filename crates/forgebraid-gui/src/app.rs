@@ -3,9 +3,12 @@ mod desktop;
 mod file_editor;
 mod init_agents;
 pub use init_agents::{InitMessage, InitPhase};
+pub(crate) mod fleet;
 mod layout;
+pub(crate) mod navigation;
 #[cfg(test)]
 mod theme_tests;
+pub(crate) mod workspace;
 pub use file_editor::{EditorDestination, FileEditor, FileMessage, FilePending};
 mod operations;
 mod removal;
@@ -22,7 +25,7 @@ pub use tags::{ADD_TAG_INPUT, TagMessage, TagState, TagTarget};
 
 pub use settings::{
     CommandChoice, CommandKind, DiscardTarget, EDITOR_INPUT, FolderField, Pending, Settings,
-    SettingsMessage, SocketChoice, TextField, ToggleField,
+    SettingsCategory, SettingsMessage, SocketChoice, TextField, ToggleField,
 };
 pub use tree::{SEARCH, TREE_ROW_HEIGHT, TreeAction};
 
@@ -51,6 +54,7 @@ use crate::catalogue::{
     self, Filters, GitFilter, GroupFilter, HostingFilter, Placement, ProjectKind,
 };
 use crate::management;
+use crate::project_actions::git_tools;
 use crate::project_actions::{
     self, CommitTarget, Confirmation, ConfirmationAction, GitAction, GitCompletion, GitOutcome,
     NetworkAction, OpenAction, ProjectActivity, PushTarget, Revision, display_error,
@@ -65,6 +69,8 @@ pub const DIFF_SCROLL: &str = "project-diff";
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Workspace(workspace::Event),
+    Fleet(fleet::Event),
     Refresh,
     Splitter(Splitter),
     LayoutSaved(Result<(), String>),
@@ -84,6 +90,7 @@ pub enum Message {
     Escape,
     ContextMenu(MenuMessage),
     FilterOptions,
+    Navigation(navigation::Message),
     Tab(ProjectTab),
     Settings(SettingsMessage),
     ClearFilters,
@@ -92,7 +99,7 @@ pub enum Message {
     Theme(ThemeChoice),
     ToggleThemePicker,
     SystemTheme(iced::theme::Mode),
-    ThemeLoaded(Result<Theme, String>),
+    ThemeLoaded(ThemeChoice, Result<Theme, String>),
     Project(PathBuf, ProjectMessage),
     GitFinished(PathBuf, Result<GitCompletion, String>),
     ReferencesFound(PathBuf, u64, Result<Arc<Report>, String>),
@@ -124,6 +131,11 @@ pub enum ProjectMessage {
     SelectPushRemote(String),
     PreparePush(String),
     PrepareCommit,
+    PrepareTool(git_tools::Request),
+    BranchInput(String),
+    StashInput(String),
+    Reviewer(Agent),
+    ReviewSeries(String),
     ConfirmGit(u64),
     CancelGit,
     FindReferences,
@@ -132,6 +144,9 @@ pub enum ProjectMessage {
     LoadHub,
     ShowNonInteractive(bool),
     ToggleDrift(usize),
+    ToggleInstructions,
+    ToggleMemory,
+    ToggleDetails,
     HubOpen(OpenRequest),
     ConfirmOpen(u64),
     CancelOpen,
@@ -194,6 +209,8 @@ impl Clone for Snapshot {
 }
 
 pub struct App {
+    pub workspace: workspace::Workspace,
+    pub fleet: fleet::State,
     args: Args,
     agent_homes: Option<AgentHomes>,
     pub snapshot: Option<Arc<Snapshot>>,
@@ -205,6 +222,7 @@ pub struct App {
     pub tree: Vec<Node>,
     pub tree_state: tree::TreeState,
     pub filter_options: bool,
+    pub palette: Option<navigation::Palette>,
     pub context_menu: Option<Menu>,
     pub tab: ProjectTab,
     pub settings: Option<Settings>,
@@ -242,6 +260,7 @@ pub struct App {
     pub theme_choice: ThemeChoice,
     pub system_theme: iced::theme::Mode,
     pub theme_file: Option<PathBuf>,
+    pub control_center_file: Option<PathBuf>,
     file_theme: Option<Theme>,
     pub theme_error: Option<String>,
 }
@@ -283,19 +302,10 @@ impl App {
                 Some(format!("Cannot resolve theme file path: {error}")),
             ),
         };
-        let file_theme = theme_file
-            .as_deref()
-            .and_then(|path| match theme::load_theme(path) {
-                Ok(theme) => Some(theme),
-                Err(error) => {
-                    theme_error = Some(format!("{error:#}"));
-                    None
-                }
-            });
         let (layout, layout_error) = match layout::Layout::load(state_path.clone()) {
             Ok(layout) => (layout, None),
             Err(error) => (
-                layout::Layout::with_path(state_path),
+                layout::Layout::with_path(state_path.clone()),
                 Some(format!("Could not read window preferences: {error}")),
             ),
         };
@@ -303,21 +313,46 @@ impl App {
             let preferences = &layout.preferences;
             (preferences.last_project.clone(), preferences.last_tab)
         };
+        let saved = layout.preferences.theme.as_deref();
+        let control_center_file = state_path
+            .as_deref()
+            .and_then(|state| theme::control_center_file(state, saved));
         let theme_choice = if args.theme_file.is_some() && theme_file.is_some() {
             ThemeChoice::File
         } else {
-            layout
-                .preferences
-                .theme
-                .as_deref()
+            saved
                 .and_then(|id| ThemeChoice::from_id(id, theme_file.is_some()))
+                .filter(|choice| {
+                    *choice != ThemeChoice::ControlCenter || control_center_file.is_some()
+                })
                 .unwrap_or(if theme_file.is_some() {
                     ThemeChoice::File
+                } else if control_center_file.is_some() {
+                    ThemeChoice::ControlCenter
                 } else {
                     ThemeChoice::System
                 })
         };
+        let file_theme = match theme_choice {
+            ThemeChoice::ControlCenter => control_center_file
+                .as_deref()
+                .and_then(|path| theme::load_theme(path).ok()),
+            ThemeChoice::File => {
+                theme_file
+                    .as_deref()
+                    .and_then(|path| match theme::load_theme(path) {
+                        Ok(theme) => Some(theme),
+                        Err(error) => {
+                            theme_error = Some(format!("{error:#}"));
+                            None
+                        }
+                    })
+            }
+            _ => None,
+        };
         let mut app = Self {
+            workspace: Default::default(),
+            fleet: Default::default(),
             args,
             agent_homes,
             snapshot: None,
@@ -333,6 +368,7 @@ impl App {
             tree: Vec::new(),
             tree_state: tree::TreeState::default(),
             filter_options: false,
+            palette: None,
             context_menu: None,
             tab: last_tab,
             settings: None,
@@ -372,15 +408,40 @@ impl App {
             empty_activity: ProjectActivity::default(),
             theme_choice,
             theme_file,
+            control_center_file,
             system_theme: Default::default(),
             file_theme,
             theme_error,
         };
-        let task = app.refresh();
+        let task = Task::batch([app.refresh(), app.detect_fleet()]);
         (app, task)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.workspace.switching
+            && matches!(
+                message,
+                Message::Navigation(_)
+                    | Message::OpenRecent(_)
+                    | Message::Project(..)
+                    | Message::Settings(_)
+                    | Message::Manage(_)
+                    | Message::InitAgents(_)
+                    | Message::Tags(TagMessage::Open | TagMessage::EditProject(_))
+            )
+        {
+            return Task::none();
+        }
+        if self.palette.is_some()
+            && matches!(
+                message,
+                Message::Tray(tray::Event::Action(_))
+                    | Message::CloseRequested(_)
+                    | Message::OpenRecent(_)
+            )
+        {
+            self.palette = None;
+        }
         if self.init_dialog.is_some()
             && matches!(
                 message,
@@ -409,6 +470,8 @@ impl App {
             return self.editor_navigation(message);
         }
         match message {
+            Message::Workspace(event) => return self.update_workspace(event),
+            Message::Fleet(event) => return self.update_fleet(event),
             Message::File(message) => return self.update_file(message),
             Message::Tags(message) => return self.update_tags(message),
             Message::InitAgents(message) => return self.update_init_agents(message),
@@ -465,6 +528,7 @@ impl App {
                 }
                 return Task::none();
             }
+            Message::Navigation(action) => return self.navigate(action),
             Message::FilterOptions => {
                 self.filter_options = !self.filter_options;
                 return Task::none();
@@ -493,23 +557,33 @@ impl App {
                     {
                         return Task::none();
                     }
-                    if next != self.selected {
+                    let changed = next != self.selected;
+                    if changed {
                         if self.file_editor.is_some() {
                             return self.editor_navigation(Message::Select(path));
                         }
                         self.selection_changed();
                         self.selected = next;
-                        self.remember_selection(path);
-                        return Task::batch([
-                            reset_details_scroll(),
-                            self.load_visible_hub(),
-                            self.save_last_view(),
-                        ]);
                     }
+                    let remember = self.record_recent(&path);
                     self.remember_selection(path);
-                    if leaving_settings {
-                        return Task::batch([self.load_visible_hub(), self.save_last_view()]);
-                    }
+                    return Task::batch([
+                        if changed {
+                            reset_details_scroll()
+                        } else {
+                            Task::none()
+                        },
+                        if leaving_settings || changed {
+                            self.load_visible_hub()
+                        } else {
+                            Task::none()
+                        },
+                        if changed || remember || leaving_settings {
+                            self.save_selection(remember)
+                        } else {
+                            Task::none()
+                        },
+                    ]);
                 }
                 return Task::none();
             }
@@ -528,6 +602,10 @@ impl App {
                     settings.theme_picker = false;
                 }
                 let id = choice.id();
+                if self.theme_choice != choice {
+                    self.file_theme = None;
+                    self.theme_error = None;
+                }
                 self.theme_choice = choice;
                 if self.layout.preferences.theme.as_deref() == Some(id)
                     && self.layout_error.is_none()
@@ -537,13 +615,17 @@ impl App {
                 self.layout.preferences.theme = Some(id.to_owned());
                 return self.save_layout();
             }
-            Message::ThemeLoaded(Ok(theme)) => {
-                self.file_theme = Some(theme);
-                self.theme_error = None;
-                return Task::none();
-            }
-            Message::ThemeLoaded(Err(error)) => {
-                self.theme_error = Some(display_error(error));
+            Message::ThemeLoaded(source, result) => {
+                if self.theme_choice == source {
+                    match result {
+                        Ok(theme) => {
+                            self.file_theme = Some(theme);
+                            self.theme_error = None;
+                        }
+                        Err(_) if source == ThemeChoice::ControlCenter => self.file_theme = None,
+                        Err(error) => self.theme_error = Some(display_error(error)),
+                    }
+                }
                 return Task::none();
             }
             Message::Project(path, message) => return self.update_project(path, message),
@@ -581,19 +663,23 @@ impl App {
                         .as_ref()
                         .is_none_or(|dialog| dialog.path != path) =>
             {
+                let summaries = self.refresh_summaries();
                 if let Some(activity) = self.activity.get_mut(&path)
                     && !activity.hub.loading
                     && let Some(snapshot) = self.snapshot.as_ref()
                 {
-                    return start_hub_load(
-                        path,
-                        revision,
-                        activity,
-                        snapshot.config.clone(),
-                        self.agent_homes.clone(),
-                    );
+                    return Task::batch([
+                        summaries,
+                        start_hub_load(
+                            path,
+                            revision,
+                            activity,
+                            snapshot.config.clone(),
+                            self.agent_homes.clone(),
+                        ),
+                    ]);
                 }
-                return Task::none();
+                return summaries;
             }
             Message::RefreshLaunchedAgent(..) => return Task::none(),
             Message::HubLoaded(path, revision, result) => {
@@ -704,13 +790,20 @@ impl App {
 
     /// The project and tab on screen, so the next start opens them again.
     fn save_last_view(&mut self) -> Task<Message> {
+        self.save_selection(false)
+    }
+
+    fn save_selection(&mut self, recent_changed: bool) -> Task<Message> {
         // gui.json is JSON: a path that is not UTF-8 is not kept rather than failing the save.
         let project = self
             .selected()
             .map(|project| project.path.clone())
             .filter(|path| path.to_str().is_some());
         let preferences = &mut self.layout.preferences;
-        if preferences.last_project == project && preferences.last_tab == self.tab {
+        if !recent_changed
+            && preferences.last_project == project
+            && preferences.last_tab == self.tab
+        {
             return Task::none();
         }
         preferences.last_project = project;
@@ -788,11 +881,14 @@ impl App {
 
     pub fn can_refresh(&self) -> bool {
         !self.scanning
+            && !self.workspace.switching
             && !matches!(&self.management, Some(management::Screen::Remove(dialog)) if dialog.removing)
     }
 
     pub fn has_project_operations(&self) -> bool {
-        self.tag_state.saving()
+        self.fleet.busy.is_some()
+            || self.workspace.switching
+            || self.tag_state.saving()
             || self.initializing_agents()
             || self
                 .activity
@@ -851,11 +947,18 @@ impl App {
         if self.layout_saving {
             running.push("Saving window preferences".into());
         }
+        if self.workspace.switching {
+            running.push("Switching catalogue".into())
+        }
+        if let Some(label) = self.fleet.busy {
+            running.push(label.to_owned())
+        }
         running.sort();
         running
     }
 
     fn selection_changed(&mut self) {
+        self.fleet.pending = None;
         self.context_menu = None;
         self.selection_epoch += 1;
         for activity in self.activity.values_mut() {
@@ -890,6 +993,7 @@ impl App {
     fn rebuild_visible(&mut self) {
         self.visible =
             catalogue::matching_indices(self.projects(), &self.placements, &self.filters);
+        self.filter_collection();
         if self.filters.tags.is_empty()
             && !self.filters.no_agents
             && let Some(path) = &self.pinned_path
@@ -915,7 +1019,9 @@ impl App {
                         .all(|tag| self.tag_state.data.tags.has(path, tag))
             });
         }
-        if let Some(snapshot) = &self.snapshot {
+        if self.filters.collection == catalogue::Collection::Recent {
+            self.show_recent();
+        } else if let Some(snapshot) = &self.snapshot {
             let paths: HashSet<_> = self
                 .visible
                 .iter()
@@ -1021,8 +1127,16 @@ impl App {
                     if !preserve.contains(path) {
                         entry.files = None;
                         entry.diff = None;
+                        entry.tools.view = None;
+                        if !entry.hub.loading && entry.pending_open.is_none() {
+                            entry.hub.report = None;
+                            entry.hub.expanded_drift = None;
+                        }
                     }
-                    entry.git_busy.is_some()
+                    !entry.commit_message.text().is_empty()
+                        || !entry.tools.branch.is_empty()
+                        || !entry.tools.stash.is_empty()
+                        || entry.git_busy.is_some()
                         || entry.opening
                         || entry.finding_references
                         || entry.hub.loading
@@ -1069,12 +1183,17 @@ impl App {
                 scroll,
                 self.load_visible_hub(),
                 self.reload_tags(),
+                self.refresh_summaries(),
                 remember,
             ])
         }
     }
 
     fn load_visible_hub(&mut self) -> Task<Message> {
+        Task::batch([self.refresh_fleet(false), self.load_hub_if_missing()])
+    }
+
+    fn load_hub_if_missing(&mut self) -> Task<Message> {
         if self.tab == ProjectTab::Agents
             && let Some(project) = self.visible_card_project()
             && self.activity(&project.path).hub.report.is_none()
@@ -1116,7 +1235,9 @@ impl App {
         }
         self.create_notice = None;
         let id = match message {
-            ProjectMessage::PrepareCommit | ProjectMessage::HubOpen(_) => self.confirmation_id(),
+            ProjectMessage::PrepareCommit
+            | ProjectMessage::PrepareTool(_)
+            | ProjectMessage::HubOpen(_) => self.confirmation_id(),
             _ => 0,
         };
         let git = project.git.as_ref();
@@ -1125,7 +1246,11 @@ impl App {
         let mut action_to_start = None;
         match message {
             ProjectMessage::Git(action)
-                if git_ready && !matches!(action, GitAction::ConfirmedNetwork(_)) =>
+                if git_ready
+                    && !matches!(
+                        action,
+                        GitAction::ConfirmedNetwork(_) | GitAction::ConfirmedTool(_)
+                    ) =>
             {
                 if matches!(action, GitAction::Network(_)) {
                     activity.git_confirmation_epoch = self.selection_epoch;
@@ -1133,6 +1258,57 @@ impl App {
                 action_to_start = Some(action);
             }
             ProjectMessage::Git(_) => {}
+            ProjectMessage::PrepareTool(request) => {
+                if git_ready
+                    && let Some(git) = git
+                    && let Some(status) = git.status.as_ref()
+                {
+                    let files = if request.needs_files() {
+                        let Some(Ok(files)) = activity.files.as_ref() else {
+                            activity.git_result = Some(Err(
+                                "Refresh the changed file list before continuing.".into(),
+                            ));
+                            return Task::none();
+                        };
+                        Some(files.clone())
+                    } else {
+                        None
+                    };
+                    let action = git_tools::Confirmation {
+                        files,
+                        request,
+                        revision: Revision::from(status),
+                        work: git.ownership(&snapshot.config)
+                            == forgebraid_core::remote::Ownership::Work,
+                    };
+                    activity.confirmation = Some(Confirmation::new(
+                        id,
+                        ConfirmationAction::Tool(Box::new(action)),
+                        Instant::now(),
+                    ));
+                    return reset_details_scroll();
+                }
+            }
+            ProjectMessage::BranchInput(value) => {
+                if git_ready {
+                    activity.tools.branch = value;
+                }
+            }
+            ProjectMessage::StashInput(value) => {
+                if git_ready {
+                    activity.tools.stash = value;
+                }
+            }
+            ProjectMessage::ReviewSeries(value) => {
+                if git_ready {
+                    activity.tools.series = value;
+                }
+            }
+            ProjectMessage::Reviewer(agent) => {
+                if git_ready {
+                    activity.tools.reviewer = Some(agent);
+                }
+            }
             ProjectMessage::CloseDiff => activity.diff = None,
             ProjectMessage::SelectDiffFile(index) => {
                 if activity
@@ -1253,6 +1429,9 @@ impl App {
             ProjectMessage::ShowNonInteractive(enabled) => {
                 activity.hub.show_non_interactive = enabled
             }
+            ProjectMessage::ToggleDetails => activity.hub.details_open ^= true,
+            ProjectMessage::ToggleMemory => activity.hub.memory_open ^= true,
+            ProjectMessage::ToggleInstructions => activity.hub.instructions_open ^= true,
             ProjectMessage::ToggleDrift(index) => {
                 activity.hub.expanded_drift =
                     (activity.hub.expanded_drift != Some(index)).then_some(index);
@@ -1371,6 +1550,10 @@ impl App {
         activity.files = Some(files);
         let mut reset_diff = false;
         match outcome {
+            Ok(GitOutcome::Tool(view)) => {
+                activity.tools.view = Some(view);
+                reset_diff = true;
+            }
             Ok(GitOutcome::Files) => {}
             Ok(GitOutcome::Diff(scope, diff)) => {
                 activity.diff = Some((scope, diff));
@@ -1435,13 +1618,19 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let theme = self
-            .theme_file
-            .as_ref()
-            .map_or_else(Subscription::none, |path| {
-                Subscription::run_with(path.clone(), |path| theme::watch(path))
-                    .map(Message::ThemeLoaded)
-            });
+        let theme = match self.theme_choice {
+            ThemeChoice::File => self.theme_file.as_ref(),
+            ThemeChoice::ControlCenter => self.control_center_file.as_ref(),
+            _ => None,
+        }
+        .map_or_else(Subscription::none, |path| {
+            let source = self.theme_choice;
+            Subscription::run_with((path.clone(), source), |(path, source)| {
+                use iced::futures::StreamExt;
+                let source = *source;
+                theme::watch(path).map(move |result| Message::ThemeLoaded(source, result))
+            })
+        });
         let hub = self
             .visible_card_project()
             .and_then(|project| self.activity(&project.path).hub.report.as_ref())
@@ -1461,10 +1650,16 @@ impl App {
                         .map(|now| Message::File(FileMessage::CheckDraft(now)))
                 }),
             iced::system::theme_changes().map(Message::SystemTheme),
-            iced::event::listen_with(tree::keyboard_message),
+            if self.palette.is_some() {
+                iced::event::listen_with(navigation::palette_key)
+            } else {
+                iced::event::listen_with(navigation::shortcut)
+            },
             window::close_requests().map(Message::CloseRequested),
             window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             self.desktop.tray.subscription().map(Message::Tray),
+            iced::time::every(Duration::from_secs(60))
+                .map(|_| Message::Workspace(workspace::Event::Tick)),
         ])
     }
 }
@@ -1527,11 +1722,20 @@ fn start_git(
     activity: &mut ProjectActivity,
 ) -> Task<Message> {
     activity.git_busy = Some(action.label());
-    activity.git_needs_close_warning = matches!(action, GitAction::Commit(_) | GitAction::Push(_));
+    activity.git_needs_close_warning = matches!(
+        action,
+        GitAction::Commit(_) | GitAction::Push(_) | GitAction::ConfirmedTool(_)
+    );
+    if !matches!(action, GitAction::Tool(_)) {
+        activity.tools.view = None;
+    }
     activity.git_result = None;
     if matches!(
         action,
         GitAction::Diff(_)
+            | GitAction::Tool(_)
+            | GitAction::FileDiff(..)
+            | GitAction::ConfirmedTool(_)
             | GitAction::Stage(_)
             | GitAction::Unstage(_)
             | GitAction::Commit(_)
@@ -1765,17 +1969,17 @@ pub(crate) mod tests {
         let (mut app, _task) = App::new(test_args(temp.path()), None);
         let id = window::Id::unique();
         for screen in [
-            Screen::Move(MoveDialog {
+            Screen::Move(Box::new(MoveDialog {
                 applying: true,
                 ..MoveDialog::default()
-            }),
-            Screen::Move(MoveDialog {
+            })),
+            Screen::Move(Box::new(MoveDialog {
                 rollback: Rollback {
                     busy: true,
                     ..Rollback::default()
                 },
                 ..MoveDialog::default()
-            }),
+            })),
             Screen::Journal(JournalDialog {
                 rollback: Rollback {
                     busy: true,
@@ -2405,7 +2609,7 @@ pub(crate) mod tests {
             "'incomplete".into(),
         )));
 
-        let cancel = app.update(Message::Settings(Edit::Cancel));
+        let cancel = app.update(Message::Settings(Edit::Back));
         assert_eq!(cancel.units(), 0);
         assert!(matches!(
             app.settings.as_ref().unwrap().discard,
@@ -3215,7 +3419,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _) = App::new(test_args(dir.path()), None);
         let old_load = task_output(app.update(Message::Settings(Edit::Open)));
-        let _ = app.update(Message::Settings(Edit::Cancel));
+        let _ = app.update(Message::Settings(Edit::Back));
         edit_settings(&mut app, Edit::Open);
         let validation = task_output(app.update(Message::Settings(Edit::Text(
             TextField::ProjectsRoot,
@@ -3276,7 +3480,7 @@ pub(crate) mod tests {
         let draft = app.settings.as_ref().unwrap();
         assert_eq!(draft.config.tmux_socket.as_deref(), Some("coding"));
         assert!(!draft.can_save());
-        let _ = app.update(Message::Settings(Edit::Cancel));
+        let _ = app.update(Message::Settings(Edit::Back));
         assert!(app.settings.is_none());
     }
 

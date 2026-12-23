@@ -1,6 +1,6 @@
 # ForgeBraid design
 
-Status: 1.0 released (see `ROADMAP.md`). Section "Decisions" records what is
+Status: 1.1 released (see `ROADMAP.md`). Section "Decisions" records what is
 settled and outranks the rest; "Provisional choices" are the team's, awaiting the owner.
 
 ## Goals
@@ -19,8 +19,13 @@ settled and outranks the rest; "Provisional choices" are the team's, awaiting th
 - Discovery needs no manifest: git, agent instruction files and build files mark a project.
   Folders without markers can be registered explicitly. An optional `.project.toml` keeps
   portable per-project settings.
-- Local SQLite: index, a stable project UUID that survives moves, tags, favourites, cached
-  status.
+- The desktop shows one root at a time. Settings store the active and additional roots.
+  Favorites and recent projects use absolute paths in `gui.json`. Activity summaries
+  reuse session metadata in memory, attributed to the nearest catalogued project.
+- Fleetwright is optional on Linux and macOS. A user action installs a verified revision
+  in the application data directory. Windows shows availability as coming soon.
+  Passive views read task records directly because the Fleetwright list commands can
+  reap workers. Confirm agent actions and changes to machine-wide settings separately.
 - Git through the git CLI (`--porcelain`, `-z`) to keep the user's ssh, credential helpers,
   `includeIf` and worktrees behaving as usual. `gix` may later speed up reads after
   measurement.
@@ -150,7 +155,7 @@ Made by the team while building; the owner confirms or changes them.
   external agent.
 - Deferred past 1.0 (moved to "Later" unless the owner objects): hosting API adapters and
   the OS keyring (1.0 uses plain git and stores no tokens); the SQLite index with a project
-  UUID and favourites (adopt works from an old and a new path); ACP; offering a
+  UUID (adopt works from an old and a new path); ACP; offering a
   feature upstream as a pull request; installing the toolchain (1.0 reports what is
   missing and how to install it); the "agent is waiting for input" state; handing a drift
   merge to an agent (1.0 shows the diff).

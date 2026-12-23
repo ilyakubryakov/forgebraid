@@ -1,9 +1,11 @@
 mod context_menu;
 mod design;
 mod file_editor;
+mod fleet_panel;
 mod icons;
 mod init_agents;
 mod management;
+mod navigation;
 mod project;
 mod removal;
 mod settings;
@@ -18,10 +20,8 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, pick_list, row, rule, space, svg, text, tooltip};
 use iced::{Element, Fill, Padding, Shrink};
 
-use crate::app::{
-    App, LIST_SCROLL, Message, SEARCH, SettingsMessage, TREE_ROW_HEIGHT, TagMessage, TreeAction,
-};
-use crate::catalogue::{GitFilter, ProjectKind};
+use crate::app::{App, LIST_SCROLL, Message, SEARCH, SettingsMessage, TREE_ROW_HEIGHT, TreeAction};
+use crate::catalogue::{GitFilter, GitSignal, ProjectKind, git_signals};
 use crate::management::Message as Manage;
 use crate::theme::ThemeChoice;
 
@@ -69,18 +69,7 @@ pub fn view(app: &App, _window: iced::window::Id) -> Element<'_, Message> {
         return management::view(app, screen);
     }
     if let Some(settings) = &app.settings {
-        if settings.discard.is_some() {
-            return settings::view(app, settings);
-        }
-        return row![
-            sidebar(app),
-            splitter::view(),
-            container(settings::view(app, settings))
-                .width(Fill)
-                .height(Fill),
-        ]
-        .height(Fill)
-        .into();
+        return settings::view(app, settings);
     }
     if app.tag_state.managing {
         return tags::manage(&app.tag_state);
@@ -101,7 +90,10 @@ pub fn view(app: &App, _window: iced::window::Id) -> Element<'_, Message> {
     ]
     .height(Fill)
     .into();
-    context_menu::layer(app, app.context_menu.as_ref(), content)
+    navigation::layer(
+        context_menu::layer(app, app.context_menu.as_ref(), content),
+        app.palette.as_ref(),
+    )
 }
 
 fn toolbar(app: &App) -> Element<'_, Message> {
@@ -114,15 +106,24 @@ fn toolbar(app: &App) -> Element<'_, Message> {
             .height(20),
             heading("ForgeBraid", SECTION),
             space::horizontal(),
+            header_action(
+                Icon::Search,
+                if cfg!(target_os = "macos") {
+                    "Quick open   Cmd+K"
+                } else {
+                    "Quick open   Ctrl+K"
+                }
+            )
+            .on_press_maybe(
+                app.can_use_project_menu()
+                    .then(crate::app::navigation::open)
+            ),
             header_action(Icon::New, "New project")
                 .style(primary_header)
                 .on_press_maybe(app.snapshot.as_ref().map(|_| Message::Manage(Manage::New))),
-            header_action(Icon::Adopt, "Adopt folder").on_press_maybe(
-                (app.snapshot.is_some() && !app.tag_state.saving())
-                    .then_some(Message::Manage(Manage::Adopt))
-            ),
-            header_action(Icon::Journal, "Journal").on_press(Message::Manage(Manage::Journal)),
-            header_action(Icon::Build, "Builds").on_press(Message::Manage(Manage::Builds)),
+            row![Icon::Adopt.draw(BODY, foreground), navigation::tools(app)]
+                .align_y(Vertical::Center)
+                .spacing(4),
             header_action(Icon::Settings, "Settings")
                 .on_press(Message::Settings(SettingsMessage::Open)),
             if app.scanning {
@@ -147,6 +148,15 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         row![
             heading("Projects", BODY),
             space::horizontal(),
+            (!app.filters.is_active() && app.sidebar_width() >= 240.0)
+                .then(|| navigation::counts(app)),
+            app.filters.is_active().then(|| icon_action(
+                Icon::Close,
+                "Clear filters",
+                Message::ClearFilters,
+                TREE_ROW_HEIGHT,
+                Face::Panel
+            )),
             text(format!(
                 "{} / {}",
                 app.visible_count(),
@@ -154,52 +164,30 @@ fn sidebar(app: &App) -> Element<'_, Message> {
             ))
             .size(SMALL),
         ]
+        .height(TREE_ROW_HEIGHT)
+        .spacing(4)
         .align_y(Vertical::Center),
         input("Search projects", &app.filters.search)
             .id(SEARCH)
             .on_input(Message::Search)
             .on_submit(Message::Tree(TreeAction::AcceptSearch)),
         row![
-            chip(
-                Icon::All,
-                "All",
-                app.filters.kind == ProjectKind::All,
-                Message::Kind(ProjectKind::All)
-            ),
-            chip(
-                Icon::Personal,
-                "Personal",
-                app.filters.kind == ProjectKind::Personal,
-                Message::Kind(ProjectKind::Personal)
-            ),
-            chip(
-                Icon::Work,
-                "Work",
-                app.filters.kind == ProjectKind::Work,
-                Message::Kind(ProjectKind::Work)
-            ),
-            chip(
-                Icon::Agent,
-                "No agents",
-                app.filters.no_agents,
-                Message::NoAgents(!app.filters.no_agents)
-            ),
+            navigation::collection(app),
             chip(
                 Icon::Filters,
-                "Filters",
-                app.filter_options,
+                if app.filters.has_options() {
+                    "Filtered"
+                } else {
+                    "Filters"
+                },
+                app.filter_options || app.filters.has_options(),
                 Message::FilterOptions
-            ),
+            )
         ]
-        .align_y(Vertical::Center)
         .spacing(4)
-        .wrap(),
-        tags::filters(&app.tag_state, &app.filters.tags, app.settings.is_none()),
-        app.filter_options.then(|| filter_options(app)),
-        app.filters.is_active().then(|| {
-            labeled_action(Icon::Close, "Clear filters", BODY, Face::Panel)
-                .on_press(Message::ClearFilters)
-        }),
+        .align_y(Vertical::Center),
+        app.filter_options
+            .then(|| container(scroll_area(filter_options(app)).height(Shrink)).max_height(230)),
     ]
     .spacing(8);
     let tree: Element<'_, Message> = if app.visible_count() == 0 {
@@ -207,10 +195,20 @@ fn sidebar(app: &App) -> Element<'_, Message> {
             "Scanning projects…"
         } else if app.snapshot.is_none() {
             "Open Settings to check the projects folder."
-        } else if app.filters.is_active() {
-            "Clear filters or try a different search."
+        } else if !app.filters.has_options() && app.filters.search.trim().is_empty() {
+            match app.filters.collection {
+                crate::catalogue::Collection::Favorites => {
+                    "Choose Add to favorites from Quick open to pin a project."
+                }
+                crate::catalogue::Collection::Recent => "Projects you select will appear here.",
+                crate::catalogue::Collection::Active => "No active agents detected.",
+                crate::catalogue::Collection::Attention => "No projects need attention.",
+                crate::catalogue::Collection::All => {
+                    "Add a project or choose a different projects folder."
+                }
+            }
         } else {
-            "Add a project or choose a different projects folder."
+            "Clear filters or try a different search."
         };
         container(status_line_on(
             Face::Panel,
@@ -235,12 +233,6 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         .width(Fill)
         .into()
     };
-    let root = app.snapshot.as_ref().map(|snapshot| {
-        inline_path(
-            snapshot.catalogue.root.display().to_string(),
-            tooltip::Position::Top,
-        )
-    });
     container(column![
         container(filters).padding(12).width(Fill),
         separator(),
@@ -250,7 +242,9 @@ fn sidebar(app: &App) -> Element<'_, Message> {
             .height(Fill)
             .width(Fill),
         separator(),
-        container(root).padding([8, 12]).width(Fill),
+        container(fleet_panel::root_picker(app))
+            .padding([8, 12])
+            .width(Fill),
     ])
     .style(surface)
     .height(Fill)
@@ -324,9 +318,44 @@ fn filter_options(app: &App) -> Element<'_, Message> {
     }))
     .spacing(4)
     .wrap();
-    column![row![group, host].spacing(4), kinds.spacing(4), git, agents,]
+    column![
+        row![
+            chip(
+                Icon::All,
+                "All",
+                app.filters.kind == ProjectKind::All,
+                Message::Kind(ProjectKind::All)
+            ),
+            chip(
+                Icon::Personal,
+                "Personal",
+                app.filters.kind == ProjectKind::Personal,
+                Message::Kind(ProjectKind::Personal)
+            ),
+            chip(
+                Icon::Work,
+                "Work",
+                app.filters.kind == ProjectKind::Work,
+                Message::Kind(ProjectKind::Work)
+            ),
+            chip(
+                Icon::Agent,
+                "No agents",
+                app.filters.no_agents,
+                Message::NoAgents(!app.filters.no_agents)
+            ),
+        ]
         .spacing(4)
-        .into()
+        .wrap(),
+        kinds.spacing(4),
+        row![group, host].spacing(4),
+        git,
+        agents,
+        heading("Collections", SMALL),
+        tags::filters(&app.tag_state, &app.filters.tags, app.settings.is_none()),
+    ]
+    .spacing(4)
+    .into()
 }
 
 fn chip<'a>(
@@ -393,13 +422,49 @@ fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Messa
         .iter()
         .map(|&name| tags::chip(name, tags.tags.get(name).and_then(|tag| tag.colour)))
         .collect();
+    let mut hint = node.relative.display().to_string();
+    let live = project
+        .and_then(|project| app.summary(&project.path))
+        .map_or(0, |summary| summary.live);
+    if live > 0 {
+        hint.push_str(&format!("\nLive agents: {live}"));
+    }
+    let mut signal = None;
+    for status in project.into_iter().flat_map(git_signals) {
+        hint.push_str(&format!("\n{status}"));
+        signal.get_or_insert(match status {
+            GitSignal::Conflicts(_) => Icon::Conflict,
+            GitSignal::Incomplete => Icon::Error,
+            GitSignal::UpstreamGone | GitSignal::NoUpstream => Icon::RemoteGone,
+            GitSignal::Dirty => Icon::Dirty,
+            GitSignal::Ahead(_) => Icon::Ahead,
+            GitSignal::Behind(_) => Icon::Behind,
+        });
+    }
     let content = row![
         icon.draw(BODY, move |theme| face.foreground(theme)),
         Element::new(tree_labels::Labels::new(
             label.wrapping(Wrapping::None),
             labels
         )),
-        without_agents.then(|| Icon::Agent.draw(SMALL, move |theme| face.muted_foreground(theme))),
+        (without_agents && live == 0)
+            .then(|| Icon::Agent.draw(SMALL, move |theme| face.muted_foreground(theme))),
+        (live > 0).then(|| row![
+            Icon::Terminal.draw(SMALL, move |theme| face
+                .role_ink(theme, theme.extended_palette().success.base.color)),
+            text(live).size(SMALL)
+        ]
+        .spacing(2)
+        .align_y(Vertical::Center)),
+        signal.map(|icon| icon.draw(SMALL, move |theme| {
+            let palette = theme.extended_palette();
+            let color = match icon {
+                Icon::Conflict | Icon::Error => palette.danger.base.color,
+                Icon::Ahead | Icon::Behind => palette.primary.base.color,
+                _ => palette.warning.base.color,
+            };
+            face.role_ink(theme, color)
+        })),
         (branch && (project.is_none() || !expanded)).then(|| mono_text(node.projects.to_string())),
         project
             .filter(|project| ProjectKind::of(project) == ProjectKind::Work)
@@ -415,8 +480,6 @@ fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Messa
         .clip(true)
         .style(move |theme, status| face.button(theme, status))
         .on_press(Message::Tree(TreeAction::Click(node.relative.clone())));
-    let path = node.relative.display();
-    let mut hint = path.to_string();
     if without_agents {
         hint.push_str("\nNo agents");
     }
@@ -438,15 +501,6 @@ fn tree_row<'a>(app: &'a App, node: &'a Node, depth: usize) -> Element<'a, Messa
                 .width(((depth.min(10) * 12) as f32).min(app.sidebar_width() - 180.0)),
             indicator,
             item,
-            project
-                .filter(|_| app.settings.is_none())
-                .map(|project| icon_action(
-                    Icon::Stage,
-                    "Edit project tags",
-                    Message::Tags(TagMessage::EditProject(project.path.clone())),
-                    TREE_ROW_HEIGHT,
-                    face,
-                )),
         ]
         .height(TREE_ROW_HEIGHT)
         .width(Fill),

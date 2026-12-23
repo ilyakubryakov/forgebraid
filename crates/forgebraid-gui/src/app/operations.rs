@@ -1,18 +1,21 @@
 use super::*;
 
+use forgebraid_core::create::Template;
 use forgebraid_core::remote::Ownership;
 
 use crate::management::{
     BuildAction, BuildCompletion, BuildDialog, BuildInfo, DestinationMode, JournalDialog,
-    Message as Operation, MoveDialog, MoveDraft, MoveOperationError, NewDialog, ProcessCheck,
-    RollbackTarget, Screen, TextField,
+    Message as Operation, MoveDialog, MoveDraft, MoveOperationError, MoveStep, NewDialog,
+    ProcessCheck, RollbackTarget, Screen, TextField,
 };
 
 pub const OPERATION_SCROLL: &str = "operation";
 
 impl App {
     pub fn blocks_close(&self) -> bool {
-        self.saving_settings()
+        self.workspace.switching
+            || self.fleet.busy.is_some()
+            || self.saving_settings()
             || self.saving_file()
             || self.layout_saving
             || self.tag_state.saving()
@@ -71,14 +74,15 @@ impl App {
                     self.open_management(Screen::New(NewDialog::default()))
                 }
                 Operation::Move(path) if !self.tag_state.saving() => self.open_move(path, false),
+                Operation::Archive(path) if !self.tag_state.saving() => self.open_archive(path),
                 Operation::Rename(path) if !self.tag_state.saving() => self.open_move(path, true),
                 Operation::Remove(path) => self.open_removal(path),
                 Operation::Adopt if self.snapshot.is_some() && !self.tag_state.saving() => self
-                    .open_management(Screen::Move(MoveDialog {
+                    .open_management(Screen::Move(Box::new(MoveDialog {
                         adopt: true,
                         mode: DestinationMode::Path,
                         ..MoveDialog::default()
-                    })),
+                    }))),
                 Operation::Journal => Task::batch([
                     self.open_management(Screen::Journal(JournalDialog {
                         loading: true,
@@ -136,7 +140,9 @@ impl App {
             Some(Screen::Move(dialog)) => {
                 if let Some(snapshot) = self.snapshot.as_ref() {
                     let path = match &message {
-                        Operation::Applied(Ok(result)) => Some(result.to.clone()),
+                        Operation::Applied(Ok(result)) => {
+                            Some((result.from.clone(), result.to.clone()))
+                        }
                         _ => None,
                     };
                     let apply_completed = matches!(
@@ -151,8 +157,9 @@ impl App {
                         Instant::now(),
                         management::journal_root,
                     );
-                    if let Some(path) = path {
-                        return Task::batch([task, self.rescan_and_select(path)]);
+                    if let Some((from, path)) = path {
+                        let shortcuts = self.relocate_shortcuts(&from, Some(&path));
+                        return Task::batch([task, shortcuts, self.rescan_and_select(path)]);
                     }
                     if apply_completed {
                         return Task::batch([task, self.rescan_catalogue()]);
@@ -176,6 +183,15 @@ impl App {
                     if mode == management::CreateMode::Empty {
                         dialog.remote.clear();
                     }
+                    if mode == management::CreateMode::Clone {
+                        dialog.template = Template::None;
+                    }
+                    dialog.error = None;
+                }
+                Operation::Template(template)
+                    if !dialog.busy && dialog.mode != management::CreateMode::Clone =>
+                {
+                    dialog.template = template;
                     dialog.error = None;
                 }
                 Operation::Agent(agent, enabled) if !dialog.busy => {
@@ -188,6 +204,7 @@ impl App {
                     if let Some(snapshot) = &self.snapshot {
                         match dialog.request(&snapshot.catalogue.root) {
                             Ok(mut request) => {
+                                let template = dialog.template;
                                 request.claude_home = forgebraid_core::hub::AgentHomes::from_env()
                                     .filter(|homes| !homes.claude_memory_override)
                                     .map(|homes| homes.claude);
@@ -195,7 +212,9 @@ impl App {
                                 dialog.error = None;
                                 return run(
                                     "create project",
-                                    move || management::create_project(request),
+                                    move || {
+                                        management::create_project_with_template(request, template)
+                                    },
                                     Operation::Created,
                                 );
                             }
@@ -249,14 +268,39 @@ impl App {
         let group = project
             .relative
             .parent()
-            .map_or_else(String::new, |group| group.to_string_lossy().into_owned());
-        self.open_management(Screen::Move(MoveDialog {
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|s| s.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default();
+        self.open_management(Screen::Move(Box::new(MoveDialog {
             from: Some(path),
             rename,
             group,
             name: catalogue::name(project).into_owned(),
             ..MoveDialog::default()
-        }))
+        })))
+    }
+
+    fn open_archive(&mut self, path: PathBuf) -> Task<Message> {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Task::none();
+        };
+        let Some(project) = self.selected().filter(|project| project.path == path) else {
+            return Task::none();
+        };
+        let prefill = management::archive_prefill(&snapshot.catalogue, project);
+        self.open_management(Screen::Move(Box::new(MoveDialog {
+            from: Some(path),
+            archive: true,
+            archive_notice: prefill.notice,
+            group: prefill.group,
+            name: prefill.name,
+            ..MoveDialog::default()
+        })))
     }
 
     fn update_rollback(&mut self, message: Operation, config: Option<Config>) -> Task<Message> {
@@ -354,9 +398,25 @@ impl App {
                     Err(MoveOperationError::Other(error)) => Err(error),
                     Ok(path) => Ok(path),
                 };
-                rollback.confirmation = None;
+                let journal = rollback.confirmation.take().map(|(target, _)| target.dir);
                 let path = result.as_ref().ok().cloned();
                 rollback.result = Some(result);
+                let moved = match &self.management {
+                    Some(Screen::Move(dialog)) => {
+                        dialog.result.as_ref().map(|result| result.to.clone())
+                    }
+                    Some(Screen::Journal(dialog)) => dialog
+                        .list
+                        .as_ref()
+                        .and_then(|list| list.as_ref().ok())
+                        .and_then(|list| {
+                            list.entries
+                                .iter()
+                                .find(|entry| Some(&entry.summary.dir) == journal.as_ref())
+                        })
+                        .map(|entry| entry.summary.to.clone()),
+                    _ => None,
+                };
                 let journals = if let Some(Screen::Journal(dialog)) = self.management.as_mut() {
                     dialog.loading = true;
                     load_journals()
@@ -364,7 +424,12 @@ impl App {
                     Task::none()
                 };
                 let scan = if let Some(path) = path {
-                    self.rescan_and_select(path)
+                    let shortcuts = moved
+                        .filter(|from| *from != path)
+                        .map_or_else(Task::none, |from| {
+                            self.relocate_shortcuts(&from, Some(&path))
+                        });
+                    Task::batch([shortcuts, self.rescan_and_select(path)])
                 } else {
                     self.rescan_catalogue()
                 };
@@ -406,7 +471,14 @@ fn update_move(
         Operation::Text(field, value) if editing => dialog.set_text(field, value),
         Operation::DestinationMode(mode) if editing && !dialog.rename => {
             dialog.mode = mode;
+            dialog.archive_notice = None;
             dialog.invalidate();
+        }
+        Operation::MoveStep(step) if editing => {
+            if step == MoveStep::Destination || dialog.draft.is_some() {
+                dialog.step = step;
+                return scroll_to_top();
+            }
         }
         Operation::Plan if editing => {
             match dialog.request(&snapshot.catalogue.root, &snapshot.written_root) {
@@ -436,13 +508,22 @@ fn update_move(
         Operation::Planned(result) => {
             dialog.planning = false;
             match result {
-                Ok(plan) => dialog.draft = Some(MoveDraft::new(plan)),
+                Ok(plan) => {
+                    dialog.draft = Some(MoveDraft::new(plan));
+                    dialog.step = MoveStep::Impact;
+                    return scroll_to_top();
+                }
                 Err(error) => dialog.error = Some(error),
             }
         }
         Operation::ToggleFile(index, enabled) if editing => {
             if let Some(draft) = dialog.draft.as_mut() {
                 draft.toggle(index, enabled);
+            }
+        }
+        Operation::ToggleAllFiles(enabled) if editing => {
+            if let Some(draft) = dialog.draft.as_mut() {
+                draft.toggle_all_files(enabled);
             }
         }
         Operation::ReviewApply if editing && could_write => {
@@ -465,6 +546,7 @@ fn update_move(
                 if let Some(check) = draft.process_check.as_mut() {
                     check.accepted = false;
                 }
+                return scroll_to_top();
             }
         }
         Operation::Apply if !dialog.applying && could_write => {
@@ -1005,5 +1087,188 @@ mod tests {
         assert!(dialog.loading);
         assert!(dialog.restart.is_none());
         assert_eq!(dialog.log.as_deref(), Some(log));
+    }
+
+    #[test]
+    fn move_wizard_tracks_stages_explicit_generation_and_bulk_edit_toggles() {
+        use crate::management::MoveStage;
+
+        let (temp, snapshot, mut dialog, plan) = move_fixture();
+        let now = Instant::now();
+        let send = |dialog: &mut MoveDialog, operation, at| {
+            let journal = temp.path().join("journal");
+            update_move(dialog, operation, &snapshot, true, at, move || Ok(journal))
+        };
+
+        assert_eq!(dialog.stage(), MoveStage::Destination);
+        assert_eq!(
+            send(&mut dialog, Operation::MoveStep(MoveStep::Impact), now).units(),
+            0
+        );
+        assert_eq!(dialog.stage(), MoveStage::Destination);
+
+        // Editing destination keeps generation explicit (no background task started).
+        assert_eq!(
+            send(
+                &mut dialog,
+                Operation::Text(TextField::Name, "renamed-dest".into()),
+                now
+            )
+            .units(),
+            0
+        );
+        assert!(dialog.draft.is_none());
+        assert!(!dialog.planning);
+
+        let _ = send(&mut dialog, Operation::Planned(Ok(plan)), now);
+        assert_eq!(dialog.stage(), MoveStage::Impact);
+
+        let _ = send(&mut dialog, Operation::MoveStep(MoveStep::Edits), now);
+        assert_eq!(dialog.stage(), MoveStage::Edits);
+        let _ = send(&mut dialog, Operation::ToggleAllFiles(false), now);
+        assert_eq!(
+            dialog
+                .draft
+                .as_ref()
+                .unwrap()
+                .impact_summary()
+                .included_file_edits,
+            0
+        );
+        assert!(dialog.draft.as_ref().unwrap().applicable());
+        let _ = send(&mut dialog, Operation::ToggleAllFiles(true), now);
+        assert_eq!(
+            dialog
+                .draft
+                .as_ref()
+                .unwrap()
+                .impact_summary()
+                .included_file_edits,
+            1
+        );
+
+        let _ = send(&mut dialog, Operation::ReviewApply, now);
+        assert_eq!(dialog.stage(), MoveStage::ReviewApply);
+        // Step navigation and bulk toggles are locked while confirming.
+        let _ = send(&mut dialog, Operation::MoveStep(MoveStep::Destination), now);
+        let _ = send(&mut dialog, Operation::ToggleAllFiles(false), now);
+        assert_eq!(dialog.stage(), MoveStage::ReviewApply);
+        assert_eq!(
+            dialog
+                .draft
+                .as_ref()
+                .unwrap()
+                .impact_summary()
+                .included_file_edits,
+            1
+        );
+
+        let _ = send(&mut dialog, Operation::CancelApply, now);
+        assert_eq!(dialog.stage(), MoveStage::Edits);
+
+        let _ = send(&mut dialog, Operation::MoveStep(MoveStep::Destination), now);
+        assert_eq!(dialog.stage(), MoveStage::Destination);
+        assert!(dialog.draft.is_some());
+        let _ = send(
+            &mut dialog,
+            Operation::Text(TextField::Group, "archive".into()),
+            now,
+        );
+        assert!(dialog.draft.is_none());
+        assert_eq!(dialog.stage(), MoveStage::Destination);
+    }
+
+    #[test]
+    fn archive_action_prefills_archive_group_and_uses_explicit_move_flow() {
+        use crate::app::tests::{marked_project, test_scan};
+        use crate::management::MoveStage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = marked_project(dir.path(), "tools/alpha");
+        let already = marked_project(dir.path(), "archive/old");
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+
+        let _ = app.update(Message::Select(alpha.clone()));
+        // Non-selected project path is ignored.
+        let _ = app.update(Message::Manage(Operation::Archive(already.clone())));
+        assert!(app.management.is_none());
+
+        let _ = app.update(Message::Manage(Operation::Archive(alpha.clone())));
+        let Some(Screen::Move(dialog)) = &app.management else {
+            panic!("expected move dialog for archive");
+        };
+        assert!(dialog.archive);
+        assert!(!dialog.rename);
+        assert!(!dialog.adopt);
+        assert_eq!(dialog.mode, DestinationMode::GroupAndName);
+        assert_eq!(dialog.group, "archive");
+        assert_eq!(dialog.name, "alpha");
+        assert!(dialog.archive_notice.is_none());
+        assert!(dialog.draft.is_none());
+        assert!(!dialog.planning);
+        assert_eq!(dialog.stage(), MoveStage::Destination);
+        let root = &app.snapshot.as_ref().unwrap().catalogue.root;
+        let request = dialog.request(root, root).unwrap();
+        assert_eq!(request.from, alpha);
+        assert_eq!(request.to, root.join("archive/alpha"));
+
+        let _ = app.update(Message::Manage(Operation::Back));
+        let _ = app.update(Message::Select(already.clone()));
+        let _ = app.update(Message::Manage(Operation::Archive(already)));
+        let Some(Screen::Move(dialog)) = &app.management else {
+            panic!("expected move dialog for already archived project");
+        };
+        assert_eq!(dialog.group, "archive");
+        assert_eq!(dialog.name, "old");
+        assert!(
+            dialog
+                .archive_notice
+                .as_deref()
+                .is_some_and(|note| note.contains("already in the archive group"))
+        );
+    }
+
+    #[test]
+    fn new_project_templates_respect_clone_and_init_in_operations() {
+        use crate::app::tests::{marked_project, test_scan};
+        use crate::management::CreateMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        marked_project(dir.path(), "existing");
+        let (mut app, _) = App::new(test_args(dir.path()), None);
+        test_scan(&mut app);
+
+        let _ = app.update(Message::Manage(Operation::New));
+        let _ = app.update(Message::Manage(Operation::Template(Template::Rust)));
+        let Some(Screen::New(dialog)) = &app.management else {
+            panic!("expected new project dialog");
+        };
+        assert_eq!(dialog.template, Template::Rust);
+
+        // Switching to Clone clears the template and ignores template selections.
+        let _ = app.update(Message::Manage(Operation::CreateMode(CreateMode::Clone)));
+        let _ = app.update(Message::Manage(Operation::Template(Template::Python)));
+        let Some(Screen::New(dialog)) = &app.management else {
+            panic!("expected new project dialog");
+        };
+        assert_eq!(dialog.template, Template::None);
+
+        // Switching back to Init creates the selected template with Git initialized.
+        let _ = app.update(Message::Manage(Operation::CreateMode(CreateMode::Init)));
+        let _ = app.update(Message::Manage(Operation::Template(Template::Python)));
+        let _ = app.update(Message::Manage(Operation::Text(
+            TextField::Name,
+            "starter".into(),
+        )));
+        let created = task_output(app.update(Message::Manage(Operation::Create)));
+        let _ = app.update(created);
+        assert!(app.management.is_none());
+        let root = &app.snapshot.as_ref().unwrap().catalogue.root;
+        let starter = root.join("starter");
+        assert!(starter.join(".git").is_dir());
+        assert!(starter.join("pyproject.toml").is_file());
+        assert!(starter.join("src/starter/__init__.py").is_file());
+        assert!(starter.join("src/starter/__main__.py").is_file());
     }
 }

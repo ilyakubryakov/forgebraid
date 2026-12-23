@@ -24,6 +24,9 @@ the workspace scrolls.
   the selection surface across the active tree row. Keep scrollbars slim and draw their
   thumb from the palette. A diff has a file list and a scrollable patch. Highlight
   additions, removals and hunk headers with semantic color and keep the patch markers visible.
+- **Project navigation.** Keep status and work ownership visible in the tree. Put filters
+  behind a toggle. Offer Ctrl+K or Cmd+K for project search and commands. Distinguish
+  reattaching a terminal, resuming a conversation and starting a new session.
 - **Agent setup.** Use a muted agent icon with a "No agents" tooltip for projects
   without setup or Claude Code history. Put the "No agents" filter next to
   ownership. Show the setup plan in the initialization dialog and name work
@@ -32,7 +35,7 @@ the workspace scrolls.
   a readable foreground for each fill. Put tag chips after the project name. Use the
   available row width to decide how many fit, collapse extra tags into `+N`, and show all
   tag names in the row tooltip. Mark selected filter chips with a check and keep counts
-  visible. Give the row's tag action a tooltip and use a labeled confirmation for deleting
+  visible. Keep tagging in the project menu and use a labeled confirmation for deleting
   a tag with the number of affected projects.
 - **Editor.** Recheck the Modified badge after a pause in typing. Use Ctrl+W on Linux and
   Windows and Cmd+W on macOS to close the editor.
@@ -43,28 +46,37 @@ the workspace scrolls.
   state. Use static text and icons for status, progress and empty states. Give icon-only
   controls a tooltip and keep visible labels on rare and destructive actions. Vendor only
   used icons and keep the upstream notices with the assets.
-- **App icon.** The two strands cross while retaining their endpoints. Use the supplied tile
-  for the app and desktop entry. Show the SVG at 20 px before the ForgeBraid title in
-  the main toolbar. The SVG is the source for the 64×64 8-bit RGBA window raster. When
-  updating the source, check legibility at 16 px and regenerate the raster.
+- **App icon.** Show the original tile at 20 px in the toolbar and keep it for native
+  macOS and Windows icons. Linux windows and docks use two colored strands on a
+  transparent background. The matching symbolic icon uses the foreground color. Leave
+  a clear gap on each side of the crossing so the silhouette survives tinting at 16 px.
+  Regenerate the 64×64 window and tray rasters after editing the SVGs.
 
   ```sh
   magick -background none packaging/icons/forgebraid.svg -alpha on -depth 8 \
     RGBA:packaging/icons/forgebraid.rgba
+  rsvg-convert -w 256 packaging/icons/forgebraid-linux.svg | \
+    magick png:- -filter box -resize 64x64 -depth 8 RGBA:packaging/icons/forgebraid-linux.rgba
+  rsvg-convert -w 256 packaging/icons/forgebraid-symbolic.svg | \
+    magick png:- -filter box -resize 64x64 -channel RGB -evaluate set 100% +channel \
+      -background black -alpha background -depth 8 RGBA:packaging/icons/forgebraid-symbolic.rgba
   ```
 
 - **Project context menu.** Anchor to the pointer on right-click and to the selected row
   with Menu or Shift+F10. Keep disabled items visible with a reason on hover. Put removal
   in the danger zone and label the final action **Move to system trash**.
 - **Settings navigation.** Put Back in the header. Back, Escape and selecting a project
-  share the unsaved-config prompt. Preferences stored in `gui.json` apply immediately.
-- **System tray.** Use the packaged app icon. Put Open ForgeBraid, Settings, Rescan
+  share the unsaved-config prompt. Mark pages that apply immediately and those that
+  require Save. Keep installation and other explicit actions separate from form edits.
+- **System tray.** Linux supplies a white ARGB braid on transparency. Leave the SNI
+  icon name empty so hosts use the embedded pixels even outside the icon search path. Put Open ForgeBraid, Settings, Rescan
   projects, and Recent projects before Quit. List up to five explicitly selected
   projects from the current session, most recent first, using catalogue-relative paths.
-  Keep the close-to-tray preference under Settings > Window, with an explanation when
+  Keep the close-to-tray preference under Settings > General, with an explanation when
   the tray is unavailable.
 
-Install the desktop entry under `${XDG_DATA_HOME:-$HOME/.local/share}/applications/` and
-`packaging/icons/forgebraid.svg` under
-`${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/`. Keep the basename
-`forgebraid.svg` so desktop environments can resolve `Icon=forgebraid`.
+Install the desktop entry under `${XDG_DATA_HOME:-$HOME/.local/share}/applications/`.
+Under the same data root, install `packaging/icons/forgebraid-linux.svg` as
+`icons/hicolor/scalable/apps/forgebraid.svg` for `Icon=forgebraid`. Install
+`packaging/icons/forgebraid-symbolic.svg` as
+`icons/hicolor/symbolic/apps/forgebraid-symbolic.svg`.

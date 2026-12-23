@@ -281,24 +281,23 @@ fn ensure_paths(paths: &[PathBuf]) -> Result<(), OpError> {
     }
 }
 
-fn ensure_checkout_root(dir: &Path) -> Result<(), OpError> {
-    let toplevel = run(dir, &["rev-parse", "--show-toplevel"], &[], None)?;
-    let toplevel = toplevel.trim_end_matches('\n');
+pub(crate) fn ensure_checkout_root(dir: &Path) -> Result<(), OpError> {
+    let toplevel = git::checkout_root(dir)?;
     let canonical =
         |path: &Path| crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    if canonical(Path::new(toplevel)) == canonical(dir) {
+    if canonical(&toplevel) == canonical(dir) {
         Ok(())
     } else {
         Err(OpError::NotCheckoutRoot {
             project: dir.to_owned(),
-            toplevel: toplevel.to_owned(),
+            toplevel: toplevel.display().to_string(),
         })
     }
 }
 
 pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn run(
+pub(crate) fn run(
     dir: &Path,
     args: &[&str],
     paths: &[PathBuf],

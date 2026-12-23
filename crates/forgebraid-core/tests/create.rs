@@ -224,3 +224,59 @@ fn refuses_bad_paths_and_existing_folders_and_cleans_up() {
     assert!(failed.is_err());
     assert!(!root.path().join("new group").exists());
 }
+
+#[test]
+fn clone_and_remote_keeps_origin_and_adds_publish() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git_out(&source, &["init", "-q"]);
+    let mut new = request(root.path(), "copy", Source::Clone("source".into()));
+    let publish = "https://git.example.org/team/copy.git";
+    new.remote = Some(publish.into());
+    let plan = create::plan(&new).unwrap();
+    assert_eq!(plan.git[1], format!("remote add publish {publish}"));
+    let created = create::create(&new).unwrap();
+    let origin = git_out(&created.path, &["remote", "get-url", "origin"]);
+    assert_eq!(
+        forgebraid_core::canonicalize(origin.trim()).unwrap(),
+        forgebraid_core::canonicalize(&source).unwrap()
+    );
+    assert_eq!(
+        git_out(&created.path, &["remote", "get-url", "publish"]).trim(),
+        publish
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn clone_refuses_an_ignore_link_to_an_unrelated_file() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git_out(&source, &["init", "-q"]);
+    let outside = root.path().join("elsewhere");
+    std::fs::write(&outside, "untouched").unwrap();
+    std::os::unix::fs::symlink(&outside, source.join(".gitignore")).unwrap();
+    git_out(&source, &["add", "--", ".gitignore"]);
+    git_out(
+        &source,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    let new = request(
+        root.path(),
+        "copy",
+        Source::Clone(source.to_string_lossy().into_owned()),
+    );
+    assert!(matches!(create::create(&new), Err(CreateError::Io { .. })));
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "untouched");
+    assert!(!root.path().join("copy").exists());
+}

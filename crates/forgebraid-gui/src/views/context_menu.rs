@@ -40,7 +40,7 @@ pub(super) fn layer<'a>(
 ) -> Element<'a, Message> {
     let base = Element::new(Workspace {
         content,
-        menu_open: menu.is_some(),
+        menu_open: menu.is_some() || app.palette.is_some(),
     });
     let Some(menu) = menu else {
         return stack![base].into();

@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use forgebraid_core::Config;
+use forgebraid_core::config::same_root;
 use forgebraid_core::detect::{self, Choice, RemoteSuggestion};
 use iced::widget::combo_box;
 
@@ -33,6 +34,7 @@ impl fmt::Display for SocketChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderField {
     Projects,
+    Root,
     Source,
     Reference,
 }
@@ -41,6 +43,7 @@ impl FolderField {
     pub fn input_id(self) -> &'static str {
         match self {
             Self::Projects => "settings-projects-folder",
+            Self::Root => "settings-root-folder",
             Self::Source => "settings-source-folder",
             Self::Reference => "settings-reference-folder",
         }
@@ -49,10 +52,74 @@ impl FolderField {
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Projects => "Choose the projects folder",
+            Self::Root => "Add a project root",
             Self::Source => "Choose the ForgeBraid source folder",
             Self::Reference => "Add a reference folder",
         }
     }
+}
+
+/// The pages of the settings screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsCategory {
+    #[default]
+    General,
+    Projects,
+    Tools,
+    References,
+    Fleetwright,
+    Advanced,
+}
+
+impl SettingsCategory {
+    pub const ALL: [Self; 6] = [
+        Self::General,
+        Self::Projects,
+        Self::Tools,
+        Self::References,
+        Self::Fleetwright,
+        Self::Advanced,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Projects => "Projects",
+            Self::Tools => "Editor and terminal",
+            Self::References => "Reference search",
+            Self::Fleetwright => "Fleetwright",
+            Self::Advanced => "Advanced",
+        }
+    }
+
+    /// The config keys edited on this page, so its tab can flag their problems.
+    pub fn keys(self) -> &'static [&'static str] {
+        match self {
+            Self::General | Self::Fleetwright => &[],
+            Self::Projects => &["projects_root", "additional_roots", "personal_remotes"],
+            Self::Tools => &["editor", "terminal"],
+            Self::References => &["reference_roots"],
+            Self::Advanced => &[
+                "projects_root",
+                "tmux_socket",
+                "source_dir",
+                "upstream_remote",
+            ],
+        }
+    }
+}
+
+/// One row of the project root choices: the default root or a saved one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootChoice {
+    /// The path as written in the config. `None` is the default root.
+    pub path: Option<PathBuf>,
+    /// Where the catalogue would be read from.
+    pub resolved: Option<PathBuf>,
+    /// Whether the draft has this root as `projects_root`.
+    pub active: bool,
+    /// Whether the saved config already uses this root.
+    pub saved_active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +184,11 @@ impl SettingsChoices {
 impl Settings {
     pub(super) fn set_folder(&mut self, field: FolderField, path: PathBuf) {
         match field {
-            FolderField::Projects => self.config.projects_root = Some(path),
+            FolderField::Projects => self.config.switch_projects_root(Some(path)),
+            FolderField::Root => {
+                self.root_input = None;
+                self.config.add_root(path);
+            }
             FolderField::Source => self.config.source_dir = Some(path),
             FolderField::Reference => {
                 self.reference_input = None;
@@ -129,6 +200,43 @@ impl Settings {
         }
         self.error = None;
         self.folder_notice = None;
+    }
+
+    /// The default root followed by the saved roots, in a stable order.
+    pub fn root_choices(&self) -> Vec<RootChoice> {
+        let choice = |path: Option<PathBuf>| RootChoice {
+            resolved: Config {
+                projects_root: path.clone(),
+                ..Config::default()
+            }
+            .resolved_projects_root(),
+            active: uses_root(&self.config, path.as_deref()),
+            saved_active: self
+                .original
+                .as_ref()
+                .is_some_and(|original| uses_root(original, path.as_deref())),
+            path,
+        };
+        std::iter::once(None)
+            .chain(self.config.saved_roots().into_iter().map(Some))
+            .map(choice)
+            .collect()
+    }
+
+    /// Opens a settings page and closes the pickers of the page left behind.
+    pub(super) fn show(&mut self, category: SettingsCategory) {
+        if self.category != category {
+            self.category = category;
+            self.open_choices = None;
+            self.theme_picker = false;
+        }
+    }
+
+    pub fn has_problems(&self, category: SettingsCategory) -> bool {
+        category
+            .keys()
+            .iter()
+            .any(|key| self.problems_for(key).next().is_some())
     }
 
     pub fn suggests_pattern(&self, pattern: &str) -> bool {
@@ -154,6 +262,14 @@ impl Settings {
             parent = prefix;
         }
         false
+    }
+}
+
+fn uses_root(config: &Config, root: Option<&Path>) -> bool {
+    match (config.projects_root.as_deref(), root) {
+        (None, None) => true,
+        (Some(active), Some(root)) => same_root(active, root),
+        _ => false,
     }
 }
 
@@ -262,5 +378,106 @@ mod tests {
             assert_eq!(draft.config.editor_in_terminal, in_terminal);
             assert!(!draft.builtin);
         }
+    }
+
+    #[test]
+    fn root_choices_offer_the_default_and_every_saved_root_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let mut draft = Settings::draft(
+            None,
+            Some(Config {
+                projects_root: Some(first.clone()),
+                additional_roots: vec![second.clone(), second.join("")],
+                ..Config::default()
+            }),
+            None,
+        );
+        let rows = |draft: &Settings| -> Vec<(Option<PathBuf>, bool, bool)> {
+            draft
+                .root_choices()
+                .into_iter()
+                .map(|choice| (choice.path, choice.active, choice.saved_active))
+                .collect()
+        };
+        assert_eq!(
+            rows(&draft),
+            [
+                (None, false, false),
+                (Some(first.clone()), true, true),
+                (Some(second.clone()), false, false),
+            ]
+        );
+        assert_eq!(draft.root_choices()[1].resolved.as_ref(), Some(&first));
+
+        draft.edit(Edit::UseRoot(Some(second.clone())));
+        assert_eq!(
+            rows(&draft),
+            [
+                (None, false, false),
+                (Some(first.clone()), false, true),
+                (Some(second.clone()), true, false),
+            ]
+        );
+        draft.edit(Edit::UseRoot(None));
+        assert!(draft.config.projects_root.is_none());
+        assert_eq!(rows(&draft)[0], (None, true, false));
+        assert_eq!(rows(&draft).len(), 3);
+    }
+
+    #[test]
+    fn folder_choices_add_roots_once_and_browsing_keeps_the_previous_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let third = dir.path().join("third");
+        let mut draft = Settings::draft(
+            None,
+            Some(Config {
+                projects_root: Some(first.clone()),
+                ..Config::default()
+            }),
+            None,
+        );
+        draft.root_input = Some("typed".into());
+        for _ in 0..2 {
+            draft.set_folder(FolderField::Root, second.clone());
+        }
+        draft.set_folder(FolderField::Root, first.clone());
+        assert!(draft.root_input.is_none());
+        assert_eq!(draft.config.additional_roots, std::slice::from_ref(&second));
+        assert_eq!(draft.config.projects_root.as_ref(), Some(&first));
+
+        draft.set_folder(FolderField::Projects, third.clone());
+        assert_eq!(draft.config.projects_root.as_ref(), Some(&third));
+        assert_eq!(draft.config.additional_roots, [first, second]);
+    }
+
+    #[test]
+    fn pages_flag_the_problems_of_their_own_keys() {
+        let mut draft = Settings::draft(None, Some(Config::default()), None);
+        assert!(
+            SettingsCategory::ALL
+                .iter()
+                .all(|category| !draft.has_problems(*category))
+        );
+        draft.edit(Edit::Text(
+            crate::app::TextField::Terminal,
+            "term 'unfinished".into(),
+        ));
+        for category in SettingsCategory::ALL {
+            assert_eq!(
+                draft.has_problems(category),
+                category == SettingsCategory::Tools,
+                "{category:?}"
+            );
+        }
+        draft.open_choices = Some(CommandKind::Editor);
+        draft.theme_picker = true;
+        draft.show(SettingsCategory::Tools);
+        assert_eq!(draft.category, SettingsCategory::Tools);
+        assert!(draft.open_choices.is_none());
+        assert!(!draft.theme_picker);
     }
 }

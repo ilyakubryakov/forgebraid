@@ -125,6 +125,10 @@ impl ProcTable {
         self.source == Source::Native
     }
 
+    pub(super) fn incomplete_process_list(&self) -> bool {
+        self.unavailable || self.skipped
+    }
+
     /// Whether live sessions could be looked for at all. When they could not, a session
     /// without a live process may still be running.
     pub fn support(&self) -> crate::Support {

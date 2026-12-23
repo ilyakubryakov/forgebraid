@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::live::ProcTable;
 use super::read::{self, str_field};
-use super::{AgentHomes, Live, Session, attribute, time};
+use super::{AgentHomes, Attribution, Live, Session, attribute, time};
 use crate::agents::Agent;
 
 pub const HEAD_CAP: u64 = 256 * 1024;
@@ -50,14 +50,39 @@ pub fn rollout_reader<R: Read + 'static>(reader: R, compressed: bool) -> io::Res
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ParsedRollout {
+    Matched(Rollout),
+    Foreign(PathBuf),
+    Invalid,
+}
+
 pub fn parse_rollout<R: Read>(reader: R, wanted: impl Fn(&Path) -> bool) -> Option<Rollout> {
+    match parse_rollout_classified(reader, wanted) {
+        ParsedRollout::Matched(rollout) => Some(rollout),
+        ParsedRollout::Foreign(_) | ParsedRollout::Invalid => None,
+    }
+}
+
+pub(super) fn parse_rollout_classified<R: Read>(
+    reader: R,
+    mut wanted: impl FnMut(&Path) -> bool,
+) -> ParsedRollout {
     let mut rollout: Option<Rollout> = None;
+    let mut foreign: Option<PathBuf> = None;
     let mut fallback_prompt: Option<String> = None;
     let mut first = true;
     let _ = read::for_each_line(reader, HEAD_CAP, |line| {
         if std::mem::take(&mut first) {
-            rollout = meta(&line).filter(|meta| wanted(&meta.cwd));
-            return rollout.is_some();
+            let Some(found) = meta(&line) else {
+                return false;
+            };
+            if wanted(&found.cwd) {
+                rollout = Some(found);
+                return true;
+            }
+            foreign = Some(found.cwd);
+            return false;
         }
         let Some(found) = rollout.as_mut() else {
             return false;
@@ -85,11 +110,16 @@ pub fn parse_rollout<R: Read>(reader: R, wanted: impl Fn(&Path) -> bool) -> Opti
         }
         true
     });
-    let mut rollout = rollout?;
-    if rollout.first_prompt.is_none() {
-        rollout.first_prompt = fallback_prompt;
+    if let Some(mut rollout) = rollout {
+        if rollout.first_prompt.is_none() {
+            rollout.first_prompt = fallback_prompt;
+        }
+        ParsedRollout::Matched(rollout)
+    } else if let Some(cwd) = foreign {
+        ParsedRollout::Foreign(cwd)
+    } else {
+        ParsedRollout::Invalid
     }
-    Some(rollout)
 }
 
 fn item_text(item: &Value) -> Option<&str> {
@@ -217,31 +247,54 @@ pub fn sessions(homes: &AgentHomes, project: &Path, procs: &ProcTable) -> Vec<Se
         if sessions.iter().any(|session| session.id == rollout.id) {
             continue;
         }
-        let indexed = index.get(&rollout.id).cloned().unwrap_or_default();
-        let mut session = Session::new(Agent::Codex, rollout.id.clone(), attribution);
-        session.title = indexed.name.or_else(|| rollout.first_prompt.clone());
-        session.first_prompt = rollout.first_prompt;
-        session.started = rollout.timestamp;
-        session.updated = indexed.updated.or_else(|| {
-            std::fs::metadata(&file)
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(time::system_time)
-        });
-        session.interactive = rollout.source != Source::Exec;
-        session.cwd = Some(rollout.cwd);
-        session.branch = rollout.branch;
-        session.parent = rollout
-            .parent
-            .filter(|_| rollout.source == Source::Subagent);
-        session.live = lock_holder(homes, procs, &session.id);
-        session.file = Some(file);
+        let file_modified = std::fs::metadata(&file)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(time::system_time);
+        let live = lock_holder(homes, procs, &rollout.id);
+        let session = build_session(
+            &rollout,
+            attribution,
+            index.get(&rollout.id),
+            file_modified,
+            file,
+            live,
+        );
         sessions.push(session);
     }
     group_subagents(sessions)
 }
 
-fn lock_holder(homes: &AgentHomes, procs: &ProcTable, id: &str) -> Option<Live> {
+pub(super) fn build_session(
+    rollout: &Rollout,
+    attribution: Attribution,
+    indexed: Option<&IndexEntry>,
+    file_modified: Option<String>,
+    file: PathBuf,
+    live: Option<Live>,
+) -> Session {
+    let mut session = Session::new(Agent::Codex, rollout.id.clone(), attribution);
+    session.title = indexed
+        .and_then(|entry| entry.name.clone())
+        .or_else(|| rollout.first_prompt.clone());
+    session.first_prompt = rollout.first_prompt.clone();
+    session.started = rollout.timestamp.clone();
+    session.updated = indexed
+        .and_then(|entry| entry.updated.clone())
+        .or(file_modified);
+    session.interactive = rollout.source != Source::Exec;
+    session.cwd = Some(rollout.cwd.clone());
+    session.branch = rollout.branch.clone();
+    session.parent = rollout
+        .parent
+        .clone()
+        .filter(|_| rollout.source == Source::Subagent);
+    session.live = live;
+    session.file = Some(file);
+    session
+}
+
+pub(super) fn lock_holder(homes: &AgentHomes, procs: &ProcTable, id: &str) -> Option<Live> {
     let lock = homes
         .codex
         .join("thread-writer-locks")
@@ -258,7 +311,7 @@ fn lock_holder(homes: &AgentHomes, procs: &ProcTable, id: &str) -> Option<Live> 
         })
 }
 
-fn group_subagents(sessions: Vec<Session>) -> Vec<Session> {
+pub(super) fn group_subagents(sessions: Vec<Session>) -> Vec<Session> {
     let parents: HashMap<&str, &str> = sessions
         .iter()
         .filter_map(|session| Some((session.id.as_str(), session.parent.as_deref()?)))
@@ -381,5 +434,53 @@ mod tests {
         let text =
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"a\",\"cwd\":\"/elsewhere\"}}\n";
         assert!(parse_rollout(text.as_bytes(), |cwd| cwd == Path::new("/p")).is_none());
+    }
+
+    #[test]
+    fn classified_rollout_distinguishes_matched_foreign_and_invalid() {
+        let first_line = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"r1\",\"cwd\":\"/elsewhere\",\"source\":\"cli\"}}\n";
+        let tail = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"should not read\"}}\n";
+        let large_tail = "x".repeat(32 * 1024);
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let source = Counting {
+            inner: io::Cursor::new(format!("{first_line}{large_tail}\n").into_bytes()),
+            read: read.clone(),
+        };
+        assert_eq!(
+            parse_rollout_classified(source, |cwd| cwd == Path::new("/p")),
+            ParsedRollout::Foreign(PathBuf::from("/elsewhere"))
+        );
+        assert!(read.get() < 32 * 1024, "{}", read.get());
+
+        let matched_text = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"r2\",\"cwd\":\"/p\",\"source\":\"cli\",\"timestamp\":\"2026-05-01T10:00:00Z\"}}}}\n{tail}"
+        );
+        let ParsedRollout::Matched(rollout) =
+            parse_rollout_classified(matched_text.as_bytes(), |cwd| cwd == Path::new("/p"))
+        else {
+            panic!("expected matched rollout");
+        };
+        assert_eq!(rollout.id, "r2");
+        assert_eq!(rollout.first_prompt.as_deref(), Some("should not read"));
+
+        let session = build_session(
+            &rollout,
+            Attribution::Exact,
+            Some(&IndexEntry {
+                name: Some("Indexed title".into()),
+                updated: Some("2026-05-01T12:00:00.000Z".into()),
+            }),
+            Some("2026-05-01T11:00:00.000Z".into()),
+            PathBuf::from("/tmp/rollout-r2.jsonl"),
+            None,
+        );
+        assert_eq!(session.title.as_deref(), Some("Indexed title"));
+        assert_eq!(session.updated.as_deref(), Some("2026-05-01T12:00:00.000Z"));
+        assert!(session.interactive);
+
+        assert_eq!(
+            parse_rollout_classified(b"{\"type\":\"event_msg\"}\n".as_slice(), |_| true),
+            ParsedRollout::Invalid
+        );
     }
 }

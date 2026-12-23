@@ -324,8 +324,16 @@ pub fn spawn_detached(program: &OsString, args: &[OsString], dir: &Path) -> std:
 /// The whole group is killed when it finishes or when `timeout` passes; `None` means
 /// it timed out.
 pub fn run_killable(
+    command: Command,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    run_killable_limited(command, timeout, u64::MAX)
+}
+
+pub(crate) fn run_killable_limited(
     mut command: Command,
     timeout: Duration,
+    limit: u64,
 ) -> std::io::Result<Option<std::process::Output>> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
@@ -342,18 +350,17 @@ pub fn run_killable(
             libc::kill(-group, libc::SIGKILL);
         }
     };
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let out = std::thread::spawn(move || {
+    fn capture(mut stream: impl Read, limit: u64) -> Vec<u8> {
         let mut buffer = Vec::new();
-        let _ = stdout.read_to_end(&mut buffer);
+        let _ = stream.by_ref().take(limit).read_to_end(&mut buffer);
+        // Closing the pipe at the cap would interrupt a still-running writer.
+        let _ = std::io::copy(&mut stream, &mut std::io::sink());
         buffer
-    });
-    let err = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stderr.read_to_end(&mut buffer);
-        buffer
-    });
+    }
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let out = std::thread::spawn(move || capture(stdout, limit));
+    let err = std::thread::spawn(move || capture(stderr, limit));
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {

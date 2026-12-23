@@ -117,8 +117,9 @@ impl App {
                 .retain(|project| !project.starts_with(path));
         }
         self.prune_recent();
+        let shortcuts = self.relocate_shortcuts(path, None);
         self.rebuild_catalogue();
-        self.rescan_catalogue()
+        Task::batch([shortcuts, self.rescan_catalogue()])
     }
 }
 

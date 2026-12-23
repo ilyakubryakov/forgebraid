@@ -1,4 +1,5 @@
 mod git_actions;
+mod git_tools;
 mod hub;
 
 use std::path::Path;
@@ -37,7 +38,22 @@ pub(super) fn card<'a>(
     let header = column![
         row![
             heading(name(project), TITLE),
-            hub::shortcut(&project.path, activity),
+            action(
+                if app.favorite(&project.path) {
+                    Icon::Verify
+                } else {
+                    Icon::Stage
+                },
+                if app.favorite(&project.path) {
+                    "Favorited"
+                } else {
+                    "Favorite"
+                }
+            )
+            .on_press(Message::Navigation(
+                crate::app::navigation::Message::Favorite(project.path.clone())
+            )),
+            hub::shortcut(app, project, activity),
         ]
         .spacing(8)
         .align_y(Vertical::Center)
@@ -101,13 +117,12 @@ pub(super) fn card<'a>(
                     state.changes.conflicted,
                     Tone::Danger
                 )),
-            row(project.agents.iter().map(|setup| badge(
-                Icon::Agent,
-                setup.agent.name(),
-                Tone::Neutral
-            )))
-            .spacing(4)
-            .wrap(),
+            (app.fleet.questions.unwrap_or_default() > 0 && tab != ProjectTab::Agents)
+                .then(|| action(Icon::Conflict, "Fleetwright questions")
+                    .on_press(Message::Tab(ProjectTab::Agents))),
+            app.summary(&project.path)
+                .filter(|s| s.live > 0)
+                .map(|s| badge(Icon::Terminal, format!("{} live", s.live), Tone::Success)),
         ]
         .align_y(Vertical::Center)
         .spacing(8)
@@ -147,52 +162,114 @@ pub(super) fn card<'a>(
     .wrap();
     let body: Element<'a, Message> = match tab {
         ProjectTab::Overview => column![
+            activity
+                .opening
+                .then(|| status_line(Icon::Pending, "Opening…", SMALL)),
+            app.summary(&project.path)
+                .and_then(|s| s.last.as_ref())
+                .map(|session| section(
+                    "Last conversation",
+                    column![
+                        heading(
+                            display_error(
+                                session
+                                    .title
+                                    .as_deref()
+                                    .or(session.first_prompt.as_deref())
+                                    .unwrap_or("Untitled session")
+                            )
+                            .chars()
+                            .take(180)
+                            .collect::<String>(),
+                            BODY
+                        ),
+                        caption(
+                            format!("{} · {}", session.agent.name(), hub::timestamp(session)),
+                            SMALL
+                        ),
+                    ]
+                    .spacing(4)
+                    .into()
+                )),
+            status.map(|git| section(
+                "Changes",
+                column![
+                    if git.changes.is_clean() {
+                        status_line(Icon::Verify, "Working tree clean", BODY)
+                    } else {
+                        git_status(git)
+                    },
+                    action(Icon::Diff, "View changes").on_press(Message::Tab(ProjectTab::Git)),
+                ]
+                .spacing(8)
+                .into()
+            )),
             row![
-                without_agents.then(|| super::init_agents::action_for(app, &project.path)),
                 open_actions(&project.path, activity),
-                action(Icon::Move, "Move project…").on_press_maybe(
+                without_agents.then(|| super::init_agents::action_for(app, &project.path)),
+                action(Icon::References, "References")
+                    .on_press(Message::Tab(ProjectTab::References)),
+                action(Icon::Move, "Move…").on_press_maybe(
                     (!app.tag_state.saving())
                         .then(|| Message::Manage(Manage::Move(project.path.clone())))
+                ),
+                action(Icon::Folder, "Archive…").on_press_maybe(
+                    (!app.tag_state.saving())
+                        .then(|| Message::Manage(Manage::Archive(project.path.clone())))
                 ),
                 self_source.then(|| action(Icon::Build, "ForgeBraid builds")
                     .on_press(Message::Manage(Manage::Builds))),
             ]
             .spacing(4)
             .wrap(),
-            activity
-                .opening
-                .then(|| status_line(Icon::Pending, "Opening…", SMALL)),
             section("Tags", super::tags::project(&app.tag_state, &project.path)),
-            section(
-                "Project",
-                column![
-                    field("Group", group_label(group)),
-                    project
-                        .nested_in
-                        .as_ref()
-                        .map(|parent| field("Nested in", parent.display().to_string())),
-                    field(
-                        "Markers",
+            action(
+                if activity.hub.details_open {
+                    Icon::Expanded
+                } else {
+                    Icon::Collapsed
+                },
+                "Project details and remotes"
+            )
+            .on_press(Message::Project(
+                project.path.clone(),
+                ProjectMessage::ToggleDetails
+            )),
+            activity.hub.details_open.then(|| column![
+                section(
+                    "Project",
+                    column![
+                        field("Group", group_label(group)),
                         project
-                            .markers
-                            .iter()
-                            .map(marker_label)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                ]
-                .spacing(4)
-                .into()
-            ),
-            project.git.as_ref().map(|git| remotes(git, config)),
+                            .nested_in
+                            .as_ref()
+                            .map(|parent| field("Nested in", parent.display().to_string())),
+                        field(
+                            "Markers",
+                            project
+                                .markers
+                                .iter()
+                                .map(marker_label)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ]
+                    .spacing(4)
+                    .into()
+                ),
+                project.git.as_ref().map(|git| remotes(git, config)),
+            ]
+            .spacing(12)),
         ]
         .spacing(16)
         .into(),
         ProjectTab::Git => column![
-            project
-                .git
-                .as_ref()
-                .map(|git| git_actions::panel(&project.path, git, activity)),
+            project.git.as_ref().map(|git| git_actions::panel(
+                &project.path,
+                git,
+                activity,
+                app.projects()
+            )),
             git_section(project.git.as_ref()),
         ]
         .spacing(16)
@@ -202,8 +279,15 @@ pub(super) fn card<'a>(
                 "No agents",
                 super::init_agents::action_for(app, &project.path)
             )),
+            app.fleet
+                .runtime
+                .is_some()
+                .then(|| super::fleet_panel::project(app, &project.path)),
             hub::panel(project, activity, builtin),
-            agents(project),
+            app.fleet
+                .runtime
+                .is_none()
+                .then(|| super::fleet_panel::installation(app)),
         ]
         .spacing(16)
         .into(),
@@ -341,7 +425,21 @@ fn remotes<'a>(git: &'a GitState, config: &Config) -> Element<'a, Message> {
             column(
                 std::iter::once(heading(remote.name.as_str(), BODY).into())
                     .chain(std::iter::once(fetch))
-                    .chain(push),
+                    .chain(push)
+                    .chain(std::iter::once(
+                        row(remote.location.web_urls(&remote.url).into_iter().map(
+                            |(label, url)| {
+                                action(Icon::References, label)
+                                    .on_press(Message::Workspace(
+                                        crate::app::workspace::Event::Visit(url),
+                                    ))
+                                    .into()
+                            },
+                        ))
+                        .spacing(4)
+                        .wrap()
+                        .into(),
+                    )),
             )
             .spacing(4)
             .into()
@@ -376,29 +474,6 @@ fn remote_route(
     .into()
 }
 
-fn agents(project: &Project) -> Element<'_, Message> {
-    let body = if project.agents.is_empty() {
-        empty("No agent setup detected.", BODY)
-    } else {
-        column(project.agents.iter().map(|setup| {
-            column![
-                heading(setup.agent.name(), BODY),
-                column(setup.files.iter().map(|path| inline_path(
-                    path.display().to_string(),
-                    tooltip::Position::Bottom
-                )))
-                .spacing(4),
-            ]
-            .spacing(4)
-            .into()
-        }))
-        .spacing(8)
-        .into()
-    };
-
-    section("Coding agents", body)
-}
-
 fn open_actions(path: &Path, activity: &ProjectActivity) -> Element<'static, Message> {
     let ready = activity.can_open();
     row![
@@ -407,8 +482,13 @@ fn open_actions(path: &Path, activity: &ProjectActivity) -> Element<'static, Mes
             Icon::Editor,
             "Open in editor",
             ready.then_some(ProjectMessage::Open(OpenAction::Editor))
-        )
-        .style(primary),
+        ),
+        action_button(
+            path,
+            Icon::Terminal,
+            "Terminal",
+            ready.then_some(ProjectMessage::Open(OpenAction::Terminal))
+        ),
         action_button(
             path,
             Icon::FolderOpen,
@@ -446,7 +526,7 @@ fn incoming_references<'a>(path: &Path, activity: &'a ProjectActivity) -> Elemen
         Ok(report) => reference_results(report),
         Err(error) => error_notice("Reference search failed", error.as_str()),
     });
-    section("Referenced by", column![button, report].spacing(8).into())
+    section("Referenced by", column![activity.references.is_none().then(||caption("Search projects and configured reference folders for links to this project. The scan does not edit files.", BODY)),button, report].spacing(8).into())
 }
 
 pub(super) fn reference_results(report: &Report) -> Element<'_, Message> {
