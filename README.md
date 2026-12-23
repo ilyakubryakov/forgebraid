@@ -81,7 +81,7 @@ also use its own copy. **Install Fleetwright** downloads a pinned revision
 from GitHub, verifies its contents and stores it in the ForgeBraid data folder.
 Installation needs no administrator privileges and leaves your shell and scheduled jobs alone.
 
-[OniNix 0.5.1](https://github.com/ilyakubryakov/omnissiah-desktop/releases/tag/v0.5.1)
+[OniNix 0.5.1](https://github.com/ilyakubryakov/oninix/releases/tag/v0.5.1)
 packages an older Fleetwright without `agent-console`. If you only have that
 version, choose **Install Fleetwright** here. Your terminal commands stay in place.
 
@@ -147,6 +147,8 @@ click away, and closing the window can keep it in the tray (on Linux this needs 
 StatusNotifierItem host, such as KDE Plasma or Waybar).
 
 ## OniNix
+
+<img src="docs/assets/oninix-relay.svg" width="22" height="22" alt=""> Try the [OniNix repository](https://github.com/ilyakubryakov/oninix) as a sample project. Open a commit in ForgeBraid to inspect its diff.
 
 On [OniNix](https://oninix.k3lmiir.eu/), ForgeBraid follows the active Control Center palette on first launch. Switch palettes
 in Control Center and the open window updates automatically. If you already picked
@@ -329,4 +331,4 @@ MIT, see [LICENSE](LICENSE). Third-party assets: [THIRD_PARTY.md](THIRD_PARTY.md
 
 ---
 
-[Back to top](#top) · [Documentation](docs/README.md) · [OniNix](https://github.com/ilyakubryakov/omnissiah-desktop) · [Fleetwright](https://github.com/ilyakubryakov/fleetwright)
+[Back to top](#top) · [Documentation](docs/README.md) · [OniNix](https://github.com/ilyakubryakov/oninix) · [Fleetwright](https://github.com/ilyakubryakov/fleetwright)

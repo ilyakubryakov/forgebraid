@@ -34,4 +34,4 @@ Start with the [desktop workflow](../README.md#what-it-does). For a specific rel
 
 ---
 
-[Overview](../README.md) · [OniNix](https://github.com/ilyakubryakov/omnissiah-desktop) · [Fleetwright](https://github.com/ilyakubryakov/fleetwright)
+[Overview](../README.md) · [OniNix](https://github.com/ilyakubryakov/oninix) · [Fleetwright](https://github.com/ilyakubryakov/fleetwright)
